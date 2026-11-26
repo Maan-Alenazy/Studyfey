@@ -1,0 +1,9 @@
+{
+  "appId": "com.studyfey.app",
+  "appName": "StudyFey",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https"
+  }
+}

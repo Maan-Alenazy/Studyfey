@@ -1,0 +1,262 @@
+@import 'katex/dist/katex.min.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --color-bg: #09090b;
+    --color-panel: #121215;
+    --color-border: #27272a;
+    --color-text: #fafafa;
+  }
+
+  html {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: #09090b;
+    color: #fafafa;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+  }
+
+  /* Light mode override */
+  html:not(.dark) body {
+    background-color: #f8fafc;
+    color: #0f172a;
+  }
+
+  html:not(.dark) .bg-oled-bg {
+    background-color: #f8fafc !important;
+  }
+
+  html:not(.dark) .bg-oled-panel {
+    background-color: #ffffff !important;
+  }
+
+  html:not(.dark) .bg-oled-card {
+    background-color: #f1f5f9 !important;
+  }
+
+  html:not(.dark) .border-oled-border {
+    border-color: #e2e8f0 !important;
+  }
+
+  html:not(.dark) .text-oled-text {
+    color: #0f172a !important;
+  }
+
+  html:not(.dark) .text-oled-muted {
+    color: #64748b !important;
+  }
+}
+
+/* Custom Sleek Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}
+
+/* KaTeX custom sizing in dark mode */
+.katex {
+  font-size: 1.05em !important;
+}
+
+.katex-display {
+  margin: 0.8em 0 !important;
+}
+
+/* PDF.js Selectable Text Layer */
+.textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  transform-origin: 0 0;
+  z-index: 2;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.textLayer .markedContent {
+  display: contents;
+}
+
+.textLayer ::selection {
+  background: rgba(6, 182, 212, 0.35);
+}
+
+/* EPUB Reader Prose Styling */
+.epub-prose h1,
+.epub-prose h2,
+.epub-prose h3,
+.epub-prose h4 {
+  font-weight: 700;
+  line-height: 1.3;
+  margin-top: 1.35em;
+  margin-bottom: 0.6em;
+}
+
+.epub-prose h1 {
+  font-size: 1.65em;
+}
+
+.epub-prose h2 {
+  font-size: 1.35em;
+}
+
+.epub-prose h3 {
+  font-size: 1.15em;
+}
+
+.epub-prose p {
+  margin-bottom: 0.95em;
+  line-height: 1.75;
+}
+
+.epub-prose ul,
+.epub-prose ol {
+  margin: 0.75em 0 1em 1.5em;
+}
+
+.epub-prose ul {
+  list-style-type: disc;
+}
+
+.epub-prose ol {
+  list-style-type: decimal;
+}
+
+.epub-prose li {
+  margin-bottom: 0.4em;
+  line-height: 1.65;
+}
+
+.epub-prose blockquote {
+  border-left: 3px solid #06b6d4;
+  padding-left: 1em;
+  margin: 1em 0;
+  opacity: 0.85;
+  font-style: italic;
+}
+
+.epub-prose img,
+.epub-prose svg {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.75rem;
+  margin: 1em auto;
+  display: block;
+}
+
+.epub-prose pre,
+.epub-prose code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+/* E-Reader Surface Themes (Light / Sepia / Dark) & Font Scaling */
+.ebook-reader-surface .prose p,
+.ebook-reader-surface .prose li,
+.ebook-reader-surface .prose div {
+  font-size: inherit;
+}
+
+.ebook-reader-surface.reader-light {
+  background-color: #ffffff;
+  color: #18181b;
+}
+
+.ebook-reader-surface.reader-light h1,
+.ebook-reader-surface.reader-light h2,
+.ebook-reader-surface.reader-light h3,
+.ebook-reader-surface.reader-light p,
+.ebook-reader-surface.reader-light strong,
+.ebook-reader-surface.reader-light li {
+  color: #18181b !important;
+}
+
+.ebook-reader-surface.reader-light h2,
+.ebook-reader-surface.reader-light h3 {
+  color: #0e7490 !important;
+  border-color: #e4e4e7 !important;
+}
+
+.ebook-reader-surface.reader-light code {
+  background-color: #f4f4f5 !important;
+  color: #0369a1 !important;
+}
+
+.ebook-reader-surface.reader-sepia {
+  background-color: #f4ecd8;
+  color: #3d2e1e;
+}
+
+.ebook-reader-surface.reader-sepia h1,
+.ebook-reader-surface.reader-sepia h2,
+.ebook-reader-surface.reader-sepia h3,
+.ebook-reader-surface.reader-sepia p,
+.ebook-reader-surface.reader-sepia strong,
+.ebook-reader-surface.reader-sepia li {
+  color: #3d2e1e !important;
+}
+
+.ebook-reader-surface.reader-sepia h2,
+.ebook-reader-surface.reader-sepia h3 {
+  color: #7c4a1d !important;
+  border-color: #dfd3b8 !important;
+}
+
+.ebook-reader-surface.reader-sepia code {
+  background-color: #e8dcc0 !important;
+  color: #6b3f16 !important;
+}
+
+.ebook-reader-surface.reader-dark {
+  background-color: #09090b;
+  color: #e4e4e7;
+}
+
+

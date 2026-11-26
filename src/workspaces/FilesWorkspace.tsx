@@ -1,0 +1,921 @@
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  Folder,
+  FolderPlus,
+  FileText,
+  FilePlus,
+  ChevronRight,
+  ChevronDown,
+  Search,
+  Trash2,
+  Edit2,
+  PenTool,
+  Columns,
+  Eye,
+  Edit3,
+  Download,
+  Tag,
+  Sparkles,
+  Maximize2,
+  Minimize2,
+  Check,
+  X,
+  Sigma,
+  MoreVertical,
+  Upload,
+  Archive,
+  Paperclip,
+  Video,
+} from 'lucide-react';
+import { db } from '../db';
+import type { Folder as FolderType, Note as NoteType, NoteAttachment } from '../types';
+import { StylusCanvas } from './StylusCanvas';
+import { MarkdownWithMath } from '../utils/katex';
+import {
+  downloadFeyFile,
+  restoreNotebookFromFey,
+  serializeNotebookToFey,
+} from '../utils/feyBackup';
+
+interface FilesWorkspaceProps {
+  initialNoteId?: string;
+  onNavigateToFeynman?: (noteId: string) => void;
+  onNavigateToCards?: (noteId: string) => void;
+  onActiveNoteChange?: (noteId: string | undefined) => void;
+  attachmentRefreshTick?: number;
+}
+
+type EditorMode = 'split' | 'stylus' | 'edit' | 'preview';
+
+export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
+  initialNoteId,
+  onNavigateToFeynman,
+  onNavigateToCards,
+  onActiveNoteChange,
+  attachmentRefreshTick,
+}) => {
+  const [folders, setFolders] = useState<FolderType[]>([]);
+  const [notes, setNotes] = useState<NoteType[]>([]);
+  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
+  const [selectedNote, setSelectedNote] = useState<NoteType | null>(null);
+
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
+  const [searchQuery, setSearchQuery] = useState('');
+  const [editorMode, setEditorMode] = useState<EditorMode>('split');
+
+  // Inline folder creation / rename state
+  const [isCreatingFolder, setIsCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
+  const [editFolderName, setEditFolderName] = useState('');
+
+  // Note editing state
+  const [noteTitle, setNoteTitle] = useState('');
+  const [noteContent, setNoteContent] = useState('');
+  const [paperType, setPaperType] = useState<'grid' | 'lined' | 'blank'>('grid');
+
+  // Notebook menu, attachments drawer & .fey backup feedback state
+  const [isNotebookMenuOpen, setIsNotebookMenuOpen] = useState(false);
+  const [isAttachmentsOpen, setIsAttachmentsOpen] = useState(false);
+  const [feyNotice, setFeyNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const notebookMenuRef = useRef<HTMLDivElement | null>(null);
+  const feyImportInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Load folders & notes from IndexedDB
+  const refreshData = async () => {
+    try {
+      const fList = await db.folders.toArray();
+      const nList = await db.notes.toArray();
+      setFolders(fList);
+      setNotes(nList);
+
+      if (initialNoteId) {
+        const target = nList.find((n) => n.id === initialNoteId);
+        if (target) {
+          selectNote(target);
+          return;
+        }
+      }
+
+      // Select first note if none selected
+      if (!selectedNote && nList.length > 0) {
+        selectNote(nList[0]);
+      } else if (selectedNote) {
+        const refreshed = nList.find((n) => n.id === selectedNote.id);
+        if (refreshed) {
+          setSelectedNote(refreshed);
+        }
+      }
+    } catch (err) {
+      console.warn('Error fetching file tree:', err);
+    }
+  };
+
+  useEffect(() => {
+    refreshData();
+  }, [initialNoteId, attachmentRefreshTick]);
+
+  // Notify App of active notebook ID for workspace recording attachments
+  useEffect(() => {
+    onActiveNoteChange?.(selectedNote?.id);
+  }, [selectedNote?.id, onActiveNoteChange]);
+
+  // Close notebook menu on outside click
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        notebookMenuRef.current &&
+        !notebookMenuRef.current.contains(event.target as Node)
+      ) {
+        setIsNotebookMenuOpen(false);
+      }
+    };
+    if (isNotebookMenuOpen) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isNotebookMenuOpen]);
+
+  const selectNote = (note: NoteType) => {
+    setSelectedNote(note);
+    setNoteTitle(note.title);
+    setNoteContent(note.content);
+    setPaperType(note.paperType || 'grid');
+  };
+
+  // Debounced auto-save note
+  useEffect(() => {
+    if (!selectedNote) return;
+    if (selectedNote.title === noteTitle && selectedNote.content === noteContent && selectedNote.paperType === paperType) {
+      return;
+    }
+
+    const timer = setTimeout(async () => {
+      try {
+        const latest = await db.notes.get(selectedNote.id);
+        const updated = {
+          ...selectedNote,
+          ...(latest || {}),
+          title: noteTitle,
+          content: noteContent,
+          paperType: paperType,
+          updatedAt: Date.now(),
+        };
+        await db.notes.put(updated);
+        setSelectedNote(updated);
+        setNotes((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
+      } catch (err) {
+        console.warn('Failed to auto-save note:', err);
+      }
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [noteTitle, noteContent, paperType, selectedNote]);
+
+  // Create folder
+  const handleCreateFolder = async () => {
+    if (!newFolderName.trim()) return;
+    const newFolder: FolderType = {
+      id: `folder-${Date.now()}`,
+      name: newFolderName.trim(),
+      parentId: selectedFolderId,
+      createdAt: Date.now(),
+    };
+    await db.folders.add(newFolder);
+    setNewFolderName('');
+    setIsCreatingFolder(false);
+    refreshData();
+  };
+
+  // Rename folder
+  const handleRenameFolder = async (id: string) => {
+    if (!editFolderName.trim()) return;
+    await db.folders.update(id, { name: editFolderName.trim() });
+    setEditingFolderId(null);
+    setEditFolderName('');
+    refreshData();
+  };
+
+  // Delete folder & its contents
+  const handleDeleteFolder = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (window.confirm('Delete this folder and all notes inside it?')) {
+      await db.notes.where('folderId').equals(id).delete();
+      await db.folders.delete(id);
+      if (selectedFolderId === id) setSelectedFolderId(null);
+      refreshData();
+    }
+  };
+
+  // Create new note
+  const handleCreateNote = async () => {
+    const newNote: NoteType = {
+      id: `note-${Date.now()}`,
+      folderId: selectedFolderId,
+      title: 'Untitled Note',
+      content: '# Untitled Note\n\nWrite your thoughts, formulas ($E=mc^2$), and summaries here...',
+      paperType: 'grid',
+      tags: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    await db.notes.add(newNote);
+    await refreshData();
+    selectNote(newNote);
+    setEditorMode('split');
+  };
+
+  // Delete note
+  const handleDeleteNote = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (window.confirm('Delete this note permanently?')) {
+      await db.notes.delete(id);
+      await db.strokes.where('noteId').equals(id).delete();
+      if (selectedNote?.id === id) {
+        setSelectedNote(null);
+        setNoteTitle('');
+        setNoteContent('');
+      }
+      refreshData();
+    }
+  };
+
+  // Inject markdown tags into textarea
+  const injectMarkdown = (before: string, after: string = '', placeholder: string = '') => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const text = textarea.value;
+    const selected = text.slice(start, end) || placeholder;
+
+    const replacement = `${before}${selected}${after}`;
+    const newText = text.slice(0, start) + replacement + text.slice(end);
+
+    setNoteContent(newText);
+
+    setTimeout(() => {
+      textarea.focus();
+      textarea.setSelectionRange(start + before.length, start + before.length + selected.length);
+    }, 50);
+  };
+
+  // Export note as .md file
+  const handleExportNote = () => {
+    if (!selectedNote) return;
+    const blob = new Blob([noteContent], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${noteTitle.replace(/[^a-z0-9]/gi, '_').toLowerCase()}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const showFeyNotice = (text: string, type: 'success' | 'error') => {
+    setFeyNotice({ text, type });
+    setTimeout(() => setFeyNotice(null), 4000);
+  };
+
+  const handleDeleteAttachment = async (attachmentId: string) => {
+    if (!selectedNote) return;
+    const latest = await db.notes.get(selectedNote.id);
+    const current = latest || selectedNote;
+    const nextAttachments = (current.attachments || []).filter((a) => a.id !== attachmentId);
+    const updated: NoteType = {
+      ...current,
+      attachments: nextAttachments,
+      updatedAt: Date.now(),
+    };
+    await db.notes.put(updated);
+    setSelectedNote(updated);
+    setNotes((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
+  };
+
+  const handleDownloadAttachment = (att: NoteAttachment) => {
+    const a = document.createElement('a');
+    a.href = att.dataUrl;
+    a.download = att.name;
+    a.click();
+  };
+
+  // Export complete notebook state into downloadable .fey JSON file
+  const handleExportFeyBackup = async () => {
+    if (!selectedNote) return;
+    setIsNotebookMenuOpen(false);
+    try {
+      const bundle = await serializeNotebookToFey(selectedNote.id);
+      const safeName = (noteTitle || selectedNote.title || 'notebook')
+        .replace(/[^a-z0-9_-]/gi, '_')
+        .toLowerCase();
+      downloadFeyFile(bundle, `${safeName}.fey`);
+      showFeyNotice(`Exported "${noteTitle || selectedNote.title}.fey" backup.`, 'success');
+    } catch (err) {
+      showFeyNotice('Export failed: ' + (err as Error).message, 'error');
+    }
+  };
+
+  // Import .fey JSON backup cleanly without overwriting other notebooks
+  const handleImportFeyBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsNotebookMenuOpen(false);
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const raw = JSON.parse(event.target?.result as string);
+        const restoredNote = await restoreNotebookFromFey(raw);
+        const [fList, nList] = await Promise.all([
+          db.folders.toArray(),
+          db.notes.toArray(),
+        ]);
+        setFolders(fList);
+        setNotes(nList);
+        selectNote(restoredNote);
+        showFeyNotice(`Restored "${restoredNote.title}" without overwriting other notebooks.`, 'success');
+      } catch (err) {
+        showFeyNotice('Import failed: ' + (err as Error).message, 'error');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  // Filter notes by search query
+  const filteredNotes = notes.filter((n) => {
+    const matchesSearch =
+      n.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      n.content.toLowerCase().includes(searchQuery.toLowerCase());
+    if (selectedFolderId) {
+      return matchesSearch && n.folderId === selectedFolderId;
+    }
+    return matchesSearch;
+  });
+
+  return (
+    <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden">
+      {/* File Tree Left Sidebar */}
+      <aside className="w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full flex-shrink-0 select-none">
+        {/* Search & Actions Header */}
+        <div className="p-3 border-b border-oled-border space-y-2">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-oled-muted" />
+            <input
+              type="text"
+              placeholder="Search vault notes..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full bg-oled-card border border-oled-border rounded-xl pl-8 pr-3 py-1.5 text-xs text-white placeholder-oled-muted focus:outline-none focus:border-brand-500 transition"
+            />
+          </div>
+
+          <div className="flex items-center justify-between pt-1">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-oled-muted">
+              File Vault
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => feyImportInputRef.current?.click()}
+                className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition"
+                title="Import .fey Backup"
+              >
+                <Upload className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => setIsCreatingFolder(true)}
+                className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition"
+                title="New Folder"
+              >
+                <FolderPlus className="w-4 h-4" />
+              </button>
+              <button
+                onClick={handleCreateNote}
+                className="p-1 rounded-lg bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 transition"
+                title="New Note"
+              >
+                <FilePlus className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Hidden shared .fey file input */}
+        <input
+          ref={feyImportInputRef}
+          type="file"
+          accept=".fey,.json,application/json"
+          onChange={handleImportFeyBackup}
+          className="hidden"
+        />
+
+        {/* Inline Folder Creation */}
+        {isCreatingFolder && (
+          <div className="p-2 border-b border-oled-border bg-oled-card/50 flex items-center gap-1">
+            <input
+              type="text"
+              placeholder="Folder name..."
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && handleCreateFolder()}
+              autoFocus
+              className="flex-1 bg-oled-bg border border-oled-border rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-brand-500"
+            />
+            <button
+              onClick={handleCreateFolder}
+              className="p-1 rounded text-emerald-400 hover:bg-emerald-500/20"
+            >
+              <Check className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setIsCreatingFolder(false)}
+              className="p-1 rounded text-oled-muted hover:bg-oled-hover"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Folder & Notes Tree List */}
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          {/* "All Notes" Root Tab */}
+          <button
+            onClick={() => setSelectedFolderId(null)}
+            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs font-medium transition ${
+              selectedFolderId === null
+                ? 'bg-brand-500/15 text-brand-300'
+                : 'text-oled-muted hover:text-white hover:bg-oled-hover'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <Folder className="w-3.5 h-3.5" />
+              <span>All Vault Notes</span>
+            </div>
+            <span className="text-[10px] text-zinc-500 font-mono">{notes.length}</span>
+          </button>
+
+          {/* Folders List */}
+          {folders.map((folder) => {
+            const isSelected = selectedFolderId === folder.id;
+            const isEditing = editingFolderId === folder.id;
+            const folderNotesCount = notes.filter((n) => n.folderId === folder.id).length;
+
+            return (
+              <div key={folder.id} className="group relative">
+                {isEditing ? (
+                  <div className="flex items-center gap-1 p-1 bg-oled-card rounded-lg">
+                    <input
+                      type="text"
+                      value={editFolderName}
+                      onChange={(e) => setEditFolderName(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && handleRenameFolder(folder.id)}
+                      autoFocus
+                      className="flex-1 bg-oled-bg border border-oled-border rounded px-2 py-0.5 text-xs text-white"
+                    />
+                    <button
+                      onClick={() => handleRenameFolder(folder.id)}
+                      className="p-1 text-emerald-400"
+                    >
+                      <Check className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    onClick={() => setSelectedFolderId(folder.id)}
+                    className={`flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs font-medium cursor-pointer transition ${
+                      isSelected
+                        ? 'bg-brand-500/15 text-brand-300'
+                        : 'text-oled-muted hover:text-white hover:bg-oled-hover'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 truncate">
+                      <Folder className="w-3.5 h-3.5 text-brand-400 flex-shrink-0" />
+                      <span className="truncate">{folder.name}</span>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <span className="text-[10px] text-zinc-500 font-mono">{folderNotesCount}</span>
+                      <div className="hidden group-hover:flex items-center gap-0.5">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingFolderId(folder.id);
+                            setEditFolderName(folder.name);
+                          }}
+                          className="p-1 hover:text-white"
+                        >
+                          <Edit2 className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={(e) => handleDeleteFolder(folder.id, e)}
+                          className="p-1 hover:text-red-400"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          <div className="pt-2 pb-1 px-2 text-[10px] uppercase font-bold tracking-wider text-zinc-500">
+            Notes ({filteredNotes.length})
+          </div>
+
+          {/* Notes list under current selection */}
+          {filteredNotes.map((note) => {
+            const isSelected = selectedNote?.id === note.id;
+            return (
+              <div
+                key={note.id}
+                onClick={() => selectNote(note)}
+                className={`group flex items-center justify-between px-2.5 py-2 rounded-xl text-xs cursor-pointer transition ${
+                  isSelected
+                    ? 'bg-zinc-800 text-white font-medium border border-oled-border shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-oled-hover'
+                }`}
+              >
+                <div className="flex items-center gap-2 truncate">
+                  <FileText className={`w-3.5 h-3.5 flex-shrink-0 ${isSelected ? 'text-brand-400' : 'text-zinc-500'}`} />
+                  <span className="truncate">{note.title || 'Untitled Note'}</span>
+                </div>
+
+                <button
+                  onClick={(e) => handleDeleteNote(note.id, e)}
+                  className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition"
+                  title="Delete Note"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          })}
+
+          {filteredNotes.length === 0 && (
+            <div className="p-4 text-center text-xs text-oled-muted">
+              No notes found. Click <span className="text-brand-400 font-semibold">+</span> to create one!
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Studio Area */}
+      {selectedNote ? (
+        <main className="flex-1 flex flex-col h-full overflow-hidden bg-oled-bg">
+          {/* Top Note Studio Header */}
+          <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-oled-panel border-b border-oled-border">
+            {/* Note Title Input */}
+            <input
+              type="text"
+              value={noteTitle}
+              onChange={(e) => setNoteTitle(e.target.value)}
+              placeholder="Note Title..."
+              className="bg-transparent text-base sm:text-lg font-bold text-white focus:outline-none focus:ring-1 focus:ring-brand-500 rounded px-1.5 py-0.5 flex-1 min-w-[150px]"
+            />
+
+            {/* View Mode Switcher */}
+            <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border">
+              <button
+                onClick={() => setEditorMode('split')}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                  editorMode === 'split' ? 'bg-brand-500 text-white shadow-sm' : 'text-oled-muted hover:text-white'
+                }`}
+                title="Split Markdown & Math Preview"
+              >
+                <Columns className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Split</span>
+              </button>
+              <button
+                onClick={() => setEditorMode('stylus')}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                  editorMode === 'stylus' ? 'bg-accent-500 text-white shadow-sm' : 'text-oled-muted hover:text-white'
+                }`}
+                title="Stylus Drawing Canvas"
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Stylus</span>
+              </button>
+              <button
+                onClick={() => setEditorMode('edit')}
+                className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-medium transition ${
+                  editorMode === 'edit' ? 'bg-zinc-700 text-white' : 'text-oled-muted hover:text-white'
+                }`}
+                title="Markdown Editor Only"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => setEditorMode('preview')}
+                className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-medium transition ${
+                  editorMode === 'preview' ? 'bg-zinc-700 text-white' : 'text-oled-muted hover:text-white'
+                }`}
+                title="Live KaTeX Math Reading Mode"
+              >
+                <Eye className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Quick Actions */}
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handleExportNote}
+                className="p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition"
+                title="Download as Markdown (.md)"
+              >
+                <Download className="w-4 h-4" />
+              </button>
+
+              {onNavigateToFeynman && (
+                <button
+                  onClick={() => onNavigateToFeynman(selectedNote.id)}
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent-500/15 border border-accent-500/25 text-accent-300 hover:bg-accent-500/25 text-xs font-medium transition"
+                  title="Teach & review in Feynman Studio"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline">Feynman</span>
+                </button>
+              )}
+
+              {/* Compact Attachments Badge (only visible when notebook has saved recordings/attachments) */}
+              {selectedNote.attachments && selectedNote.attachments.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setIsAttachmentsOpen((prev) => !prev)}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-medium transition ${
+                    isAttachmentsOpen
+                      ? 'bg-rose-500/20 border-rose-500/40 text-rose-200'
+                      : 'bg-oled-card border-oled-border text-zinc-300 hover:text-white'
+                  }`}
+                  title="View notebook recording attachments"
+                >
+                  <Paperclip className="w-3.5 h-3.5 text-rose-400" />
+                  <span>{selectedNote.attachments.length}</span>
+                </button>
+              )}
+
+              {/* Notebook Menu (.fey Backup & Restore) */}
+              <div className="relative" ref={notebookMenuRef}>
+                <button
+                  onClick={() => setIsNotebookMenuOpen((prev) => !prev)}
+                  className={`p-1.5 rounded-lg border transition ${
+                    isNotebookMenuOpen
+                      ? 'bg-zinc-800 border-brand-500 text-white'
+                      : 'border-transparent text-oled-muted hover:text-white hover:bg-oled-hover'
+                  }`}
+                  title="Notebook Menu"
+                  aria-label="Notebook Menu"
+                >
+                  <MoreVertical className="w-4 h-4" />
+                </button>
+
+                {isNotebookMenuOpen && (
+                  <div className="absolute right-0 top-10 w-56 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs animate-in fade-in zoom-in-95">
+                    <div className="px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-oled-muted border-b border-oled-border mb-1 flex items-center gap-1.5">
+                      <Archive className="w-3 h-3 text-brand-400" />
+                      <span>Notebook Backup</span>
+                    </div>
+
+                    <button
+                      onClick={handleExportFeyBackup}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <Download className="w-3.5 h-3.5 text-brand-400 flex-shrink-0" />
+                      <span>Export .fey Backup</span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        setIsNotebookMenuOpen(false);
+                        feyImportInputRef.current?.click();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-accent-400 flex-shrink-0" />
+                      <span>Import .fey Backup</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </header>
+
+          {/* Expandable Notebook Attachments Strip (Recordings saved from workspace recorder) */}
+          {isAttachmentsOpen && selectedNote.attachments && selectedNote.attachments.length > 0 && (
+            <div className="px-4 py-3 bg-oled-card border-b border-oled-border space-y-2 max-h-56 overflow-y-auto">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] uppercase font-bold tracking-wider text-oled-muted flex items-center gap-1.5">
+                  <Video className="w-3.5 h-3.5 text-rose-400" />
+                  <span>Notebook Recording Attachments ({selectedNote.attachments.length})</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setIsAttachmentsOpen(false)}
+                  className="p-0.5 text-oled-muted hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {selectedNote.attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="p-2.5 rounded-xl bg-oled-panel border border-oled-border flex flex-col gap-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-white truncate">{att.name}</span>
+                      <div className="flex items-center gap-1 flex-shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadAttachment(att)}
+                          className="p-1 text-oled-muted hover:text-white rounded"
+                          title="Download recording"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteAttachment(att.id)}
+                          className="p-1 text-oled-muted hover:text-red-400 rounded"
+                          title="Delete attachment"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    <video
+                      src={att.dataUrl}
+                      controls
+                      preload="metadata"
+                      className="w-full max-h-32 rounded-lg bg-black"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* .fey Backup / Restore Toast Banner */}
+          {feyNotice && (
+            <div
+              className={`px-4 py-2 text-xs font-medium flex items-center justify-between border-b ${
+                feyNotice.type === 'success'
+                  ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                  : 'bg-red-500/10 border-red-500/20 text-red-300'
+              }`}
+            >
+              <span>{feyNotice.text}</span>
+              <button onClick={() => setFeyNotice(null)} className="p-0.5 hover:opacity-75">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Markdown Formatting Toolbar (Visible in edit and split modes) */}
+          {(editorMode === 'split' || editorMode === 'edit') && (
+            <div className="flex flex-wrap items-center gap-1 px-4 py-1.5 bg-oled-card border-b border-oled-border text-xs">
+              <button
+                onClick={() => injectMarkdown('**', '**', 'bold text')}
+                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-bold"
+                title="Bold"
+              >
+                B
+              </button>
+              <button
+                onClick={() => injectMarkdown('*', '*', 'italic text')}
+                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 italic"
+                title="Italic"
+              >
+                I
+              </button>
+              <div className="h-4 w-[1px] bg-oled-border mx-1" />
+              <button
+                onClick={() => injectMarkdown('# ', '', 'Heading 1')}
+                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-semibold"
+                title="Heading 1"
+              >
+                H1
+              </button>
+              <button
+                onClick={() => injectMarkdown('## ', '', 'Heading 2')}
+                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-semibold"
+                title="Heading 2"
+              >
+                H2
+              </button>
+              <button
+                onClick={() => injectMarkdown('### ', '', 'Heading 3')}
+                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-semibold"
+                title="Heading 3"
+              >
+                H3
+              </button>
+              <div className="h-4 w-[1px] bg-oled-border mx-1" />
+              {/* KaTeX Math Equations */}
+              <button
+                onClick={() => injectMarkdown('$$\n', '\n$$', '\\int_{a}^{b} f(x) dx')}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-brand-500/15 text-brand-300 hover:bg-brand-500/25 font-mono text-[11px]"
+                title="Insert Block KaTeX Equation"
+              >
+                <Sigma className="w-3.5 h-3.5" />
+                <span>$$ Math</span>
+              </button>
+              <button
+                onClick={() => injectMarkdown('$', '$', 'E = mc^2')}
+                className="px-2 py-1 rounded hover:bg-zinc-800 text-brand-300 font-mono text-[11px]"
+                title="Insert Inline Math ($...$)"
+              >
+                $x$
+              </button>
+              <div className="h-4 w-[1px] bg-oled-border mx-1" />
+              <button
+                onClick={() => injectMarkdown('- ', '', 'Bullet item')}
+                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300"
+                title="Bullet List"
+              >
+                • List
+              </button>
+              <button
+                onClick={() => injectMarkdown('```\n', '\n```', 'code here')}
+                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-mono text-[11px]"
+                title="Code Block"
+              >
+                {'</>'}
+              </button>
+              <button
+                onClick={() => injectMarkdown('> ', '', 'Quote here')}
+                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 italic"
+                title="Blockquote"
+              >
+                Quote
+              </button>
+            </div>
+          )}
+
+          {/* Editor / Canvas Content Container */}
+          <div className="flex-1 overflow-hidden relative">
+            {editorMode === 'stylus' ? (
+              <StylusCanvas
+                noteId={selectedNote.id}
+                paperType={paperType}
+                onChangePaperType={(type) => setPaperType(type)}
+              />
+            ) : editorMode === 'split' ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 h-full divide-y md:divide-y-0 md:divide-x divide-oled-border">
+                {/* Markdown Input Area */}
+                <div className="h-full flex flex-col p-4 bg-oled-bg">
+                  <textarea
+                    ref={textareaRef}
+                    value={noteContent}
+                    onChange={(e) => setNoteContent(e.target.value)}
+                    placeholder="Type markdown, equations ($E=mc^2$), and study notes..."
+                    className="w-full h-full bg-transparent text-sm text-zinc-200 font-mono leading-relaxed resize-none focus:outline-none"
+                    spellCheck="false"
+                  />
+                </div>
+
+                {/* KaTeX Live Math Preview Area */}
+                <div className="h-full overflow-y-auto p-6 bg-oled-card/30">
+                  <MarkdownWithMath content={noteContent} />
+                </div>
+              </div>
+            ) : editorMode === 'edit' ? (
+              <div className="h-full p-6 overflow-y-auto">
+                <textarea
+                  ref={textareaRef}
+                  value={noteContent}
+                  onChange={(e) => setNoteContent(e.target.value)}
+                  placeholder="Type notes and equations..."
+                  className="w-full h-full bg-transparent text-sm text-zinc-200 font-mono leading-relaxed resize-none focus:outline-none"
+                  spellCheck="false"
+                />
+              </div>
+            ) : (
+              <div className="h-full p-8 overflow-y-auto max-w-4xl mx-auto">
+                <MarkdownWithMath content={noteContent} />
+              </div>
+            )}
+          </div>
+        </main>
+      ) : (
+        <main className="flex-1 flex flex-col items-center justify-center text-center p-8 text-oled-muted">
+          <FileText className="w-12 h-12 text-zinc-700 mb-3" />
+          <h3 className="text-base font-semibold text-zinc-400">No Note Selected</h3>
+          <p className="text-xs text-zinc-500 mt-1 max-w-xs">
+            Select a note from the left sidebar or create a new one to begin your study session.
+          </p>
+          <button
+            onClick={handleCreateNote}
+            className="mt-4 px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-medium text-xs transition"
+          >
+            Create New Note
+          </button>
+        </main>
+      )}
+    </div>
+  );
+};

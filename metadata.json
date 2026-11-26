@@ -1,0 +1,6 @@
+{
+  "name": "StudyFey",
+  "description": "Offline-first personal study operating system with stylus note studio, mind-mapping, digital reader, spaced-repetition flashcards, Kanban focus board, and Feynman technique active recall.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

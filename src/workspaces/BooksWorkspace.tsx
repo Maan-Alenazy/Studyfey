@@ -1,0 +1,1522 @@
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import {
+  BookOpen,
+  Upload,
+  Bookmark,
+  Highlighter,
+  Plus,
+  Trash2,
+  FileText,
+  Sparkles,
+  Layers,
+  ChevronRight,
+  ChevronLeft,
+  Check,
+  X,
+  Type,
+  List,
+  Sun,
+  Moon,
+  Coffee,
+  Brain,
+  ExternalLink,
+  RefreshCw,
+} from 'lucide-react';
+import { db } from '../db';
+import type { Book, BookHighlight, Deck, FeynmanSession, Flashcard, Note } from '../types';
+import { MarkdownWithMath } from '../utils/katex';
+import { parseEpubFromDataUrl, type ParsedEpub } from '../utils/epubParser';
+import {
+  PdfReaderView,
+  type PdfTocEntry,
+  type ReaderTheme,
+} from '../components/PdfReaderView';
+import { extractTextToc, formatPlainTextParagraphs } from '../utils/textReaderUtils';
+
+interface BooksWorkspaceProps {
+  onNavigateToCards?: (deckId: string) => void;
+  onNavigateToNotes?: (noteId: string) => void;
+  onNavigateToFeynmanSession?: (sessionId: string) => void;
+}
+
+const DEFAULT_BOOK_CONTENT = `# Quantum Mechanics & Modern Physics: A Primer for Stylus Thinkers
+
+## Chapter 1: The Failure of Classical Physics
+
+Toward the close of the nineteenth century, physicists believed the fundamental laws of nature were largely understood. Newtonian mechanics accurately charted the orbits of the planets; Maxwell's equations bound electricity, magnetism, and optics into a symmetric electromagnetic theory; and thermodynamics governed energy transformations.
+
+Yet anomalous phenomena persisted at the microscale:
+1. **Blackbody Radiation**: Classical Rayleigh-Jeans theory predicted the "Ultraviolet Catastrophe"—infinite radiation power at short wavelengths. Max Planck solved this in 1900 by proposing that oscillators exchange energy only in discrete packets called quanta:
+   $$E = h\\nu = \\hbar\\omega$$
+   where $h \\approx 6.626 \\times 10^{-34} \\, \\text{J}\\cdot\\text{s}$.
+
+2. **The Photoelectric Effect**: Heinrich Hertz and Wilhelm Hallwachs observed that light striking clean metal ejects electrons. Classically, increasing light intensity should supply higher kinetic energy; experimentally, kinetic energy depends strictly on light *frequency*, and emission ceases below a threshold frequency $\\nu_0$. In 1905, Albert Einstein posited light consists of localized quanta (photons):
+   $$K_{\\max} = h\\nu - \\Phi$$
+   where $\\Phi$ is the material work function.
+
+---
+
+## Chapter 2: Wave-Particle Duality & De Broglie Waves
+
+In 1924, Louis de Broglie posed a radical symmetry: if electromagnetic waves possess particle-like momentum ($p = h/\\lambda$), then matter particles must possess wave properties:
+$$\\lambda = \\frac{h}{p}$$
+
+Davisson and Germer confirmed matter diffraction in 1927 using nickel crystals, inaugurating wave mechanics.
+
+---
+
+## Chapter 3: The Schrödinger Wave Equation
+
+Erwin Schrödinger formulated the fundamental wave equation describing how a quantum state evolves over time:
+
+### Time-Dependent Schrödinger Equation (TDSE)
+$$i\\hbar \\frac{\\partial}{\\partial t} \\Psi(\\mathbf{r}, t) = \\hat{H}\\Psi(\\mathbf{r}, t)$$
+
+where the Hamiltonian operator for a particle in potential $V(\\mathbf{r})$ is:
+$$\\hat{H} = -\\frac{\\hbar^2}{2m}\\nabla^2 + V(\\mathbf{r})$$
+
+### The Born Probability Interpretation
+Max Born demonstrated that the wave function $\\Psi$ itself is not directly physical, but its absolute square represents a probability density:
+$$P(\\mathbf{r}, t) = |\\Psi(\\mathbf{r}, t)|^2 = \\Psi^* \\Psi$$
+
+with normalization condition:
+$$\\int_{-\\infty}^{\\infty} |\\Psi(\\mathbf{r}, t)|^2 \\, d^3\\mathbf{r} = 1$$
+
+---
+
+## Chapter 4: Heisenberg's Uncertainty Principle
+
+Werner Heisenberg discovered that complementary non-commuting observables (such as position and momentum) cannot be simultaneously determined with arbitrary precision:
+$$\\Delta x \\cdot \\Delta p_x \\ge \\frac{\\hbar}{2}$$
+
+Similarly, energy and time satisfy:
+$$\\Delta E \\cdot \\Delta t \\ge \\frac{\\hbar}{2}$$
+`;
+
+const LS_READER_THEME = 'studyfey_reader_theme';
+const LS_READER_FONT_SIZE = 'studyfey_reader_font_size';
+
+function deriveShortConceptTitle(bookTitle: string, passage: string): string {
+  const cleaned = passage.replace(/\s+/g, ' ').trim();
+  const words = cleaned.split(' ').slice(0, 6).join(' ');
+  const prefix = bookTitle.split(':')[0].trim().slice(0, 26);
+  return `${prefix}: ${words}${cleaned.split(' ').length > 6 ? '...' : ''}`;
+}
+
+export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
+  onNavigateToCards,
+  onNavigateToFeynmanSession,
+}) => {
+  const [books, setBooks] = useState<Book[]>([]);
+  const [selectedBook, setSelectedBook] = useState<Book | null>(null);
+  const [decks, setDecks] = useState<Deck[]>([]);
+
+  // Parsed EPUB state
+  const [parsedEpub, setParsedEpub] = useState<ParsedEpub | null>(null);
+  const [epubLoading, setEpubLoading] = useState(false);
+  const [epubError, setEpubError] = useState<string | null>(null);
+
+  // PDF TOC outline state
+  const [pdfOutline, setPdfOutline] = useState<PdfTocEntry[]>([]);
+
+  // Reader UI controls
+  const [isTocOpen, setIsTocOpen] = useState(false);
+  const [isDrawerOpen, setIsDrawerOpen] = useState(true);
+  const [drawerTab, setDrawerTab] = useState<'card' | 'note' | 'highlights'>('card');
+
+  const [readerTheme, setReaderTheme] = useState<ReaderTheme>(() => {
+    if (typeof localStorage === 'undefined') return 'dark';
+    const saved = localStorage.getItem(LS_READER_THEME);
+    return saved === 'light' || saved === 'sepia' || saved === 'dark' ? saved : 'dark';
+  });
+
+  const [fontSize, setFontSize] = useState<number>(() => {
+    if (typeof localStorage === 'undefined') return 16;
+    const saved = parseInt(localStorage.getItem(LS_READER_FONT_SIZE) || '16', 10);
+    return Number.isFinite(saved) && saved >= 12 && saved <= 28 ? saved : 16;
+  });
+
+  // Active text selection floating action bar
+  const [selectedPassage, setSelectedPassage] = useState<string>('');
+  const [studyToast, setStudyToast] = useState<{
+    kind: 'highlight' | 'card' | 'feynman';
+    message: string;
+    targetId?: string;
+  } | null>(null);
+
+  // Quick Flashcard creation state
+  const [cardFront, setCardFront] = useState('');
+  const [cardBack, setCardBack] = useState('');
+  const [selectedDeckId, setSelectedDeckId] = useState<string>('');
+  const [cardCreatedMsg, setCardCreatedMsg] = useState(false);
+
+  // Quick Note creation state
+  const [noteTitle, setNoteTitle] = useState('');
+  const [noteContent, setNoteContent] = useState('');
+  const [noteCreatedMsg, setNoteCreatedMsg] = useState(false);
+
+  const contentAreaRef = useRef<HTMLDivElement | null>(null);
+  const scrollRestorePendingRef = useRef<boolean>(false);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback(
+    (kind: 'highlight' | 'card' | 'feynman', message: string, targetId?: string) => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      setStudyToast({ kind, message, targetId });
+      toastTimerRef.current = window.setTimeout(() => setStudyToast(null), 5000);
+    },
+    []
+  );
+
+  // Persist font size & theme
+  useEffect(() => {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LS_READER_THEME, readerTheme);
+    }
+  }, [readerTheme]);
+
+  useEffect(() => {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LS_READER_FONT_SIZE, String(fontSize));
+    }
+  }, [fontSize]);
+
+  // Load books & decks from IndexedDB
+  useEffect(() => {
+    loadBooks();
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const loadBooks = async () => {
+    try {
+      const [allBooks, allDecks] = await Promise.all([
+        db.books.toArray(),
+        db.decks.toArray(),
+      ]);
+
+      if (allBooks.length === 0) {
+        const starterBook: Book = {
+          id: 'book-primer',
+          title: 'Quantum Mechanics & Modern Physics: Primer',
+          type: 'md',
+          contentOrData: DEFAULT_BOOK_CONTENT,
+          fileSize: 4200,
+          progress: 15,
+          currentPage: 1,
+          totalPages: 12,
+          highlights: [
+            {
+              id: 'hl-1',
+              text: 'Planck proposed that oscillators exchange energy only in discrete packets called quanta: E = hν',
+              note: 'Crucial for flashcard creation',
+              page: 1,
+              createdAt: Date.now() - 3600000,
+            },
+          ],
+          bookmarks: [1, 3],
+          createdAt: Date.now(),
+        };
+        await db.books.add(starterBook);
+        setBooks([starterBook]);
+        setSelectedBook(starterBook);
+      } else {
+        setBooks(allBooks);
+        if (!selectedBook && allBooks.length > 0) {
+          setSelectedBook(allBooks[0]);
+        }
+      }
+
+      setDecks(allDecks);
+      if (allDecks.length > 0) setSelectedDeckId(allDecks[0].id);
+    } catch (err) {
+      console.warn('Error loading books:', err);
+    }
+  };
+
+  // Helper to update selectedBook & books list & IndexedDB in sync
+  const updateBookProgressState = useCallback(
+    async (bookId: string, patch: Partial<Book>) => {
+      setBooks((prev) => prev.map((b) => (b.id === bookId ? { ...b, ...patch } : b)));
+      setSelectedBook((prev) => (prev && prev.id === bookId ? { ...prev, ...patch } : prev));
+      try {
+        await db.books.update(bookId, patch);
+      } catch (err) {
+        console.warn('Failed to persist book progress:', err);
+      }
+    },
+    []
+  );
+
+  // Load EPUB chapters whenever an EPUB book is selected
+  useEffect(() => {
+    setSelectedPassage('');
+    setPdfOutline([]);
+    scrollRestorePendingRef.current = true;
+
+    if (!selectedBook || selectedBook.type !== 'epub') {
+      setParsedEpub(null);
+      setEpubError(null);
+      setEpubLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setEpubLoading(true);
+    setEpubError(null);
+
+    parseEpubFromDataUrl(selectedBook.contentOrData, selectedBook.id)
+      .then((parsed) => {
+        if (cancelled) return;
+        setParsedEpub(parsed);
+        setEpubLoading(false);
+        const chapterTotal = Math.max(1, parsed.chapters.length);
+        if (selectedBook.totalPages !== chapterTotal) {
+          updateBookProgressState(selectedBook.id, { totalPages: chapterTotal });
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setEpubError((err as Error).message || 'Failed to parse EPUB archive.');
+        setEpubLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBook?.id, selectedBook?.type]);
+
+  // Restore scroll position for .txt, .md, and .epub when book/chapter finishes loading
+  useEffect(() => {
+    if (!selectedBook || selectedBook.type === 'pdf') return;
+    if (selectedBook.type === 'epub' && epubLoading) return;
+    if (!scrollRestorePendingRef.current) return;
+
+    const area = contentAreaRef.current;
+    if (!area) return;
+
+    scrollRestorePendingRef.current = false;
+    const ratio = selectedBook.lastScrollRatio ?? 0;
+    if (ratio > 0.01) {
+      window.requestAnimationFrame(() => {
+        const maxScroll = Math.max(0, area.scrollHeight - area.clientHeight);
+        area.scrollTop = Math.round(maxScroll * Math.min(1, ratio));
+      });
+    } else {
+      area.scrollTop = 0;
+    }
+  }, [selectedBook?.id, selectedBook?.currentPage, epubLoading]);
+
+  // Multi-format import (.pdf, .epub, .txt, .md)
+  const handleUploadFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const extension = file.name.split('.').pop()?.toLowerCase();
+    const type: Book['type'] =
+      extension === 'pdf'
+        ? 'pdf'
+        : extension === 'epub'
+        ? 'epub'
+        : extension === 'md'
+        ? 'md'
+        : 'txt';
+
+    const reader = new FileReader();
+
+    if (type === 'pdf' || type === 'epub') {
+      reader.onload = async (event) => {
+        const base64Data = event.target?.result as string;
+        let resolvedTitle = file.name.replace(/\.[^/.]+$/, '');
+        let resolvedAuthor: string | undefined;
+        let totalPages = type === 'pdf' ? 1 : 1;
+        const bookId = `book-${Date.now()}`;
+
+        if (type === 'epub') {
+          try {
+            const parsed = await parseEpubFromDataUrl(base64Data, bookId);
+            if (parsed.title && parsed.title !== 'Untitled EPUB') {
+              resolvedTitle = parsed.title;
+            }
+            if (parsed.author) resolvedAuthor = parsed.author;
+            totalPages = Math.max(1, parsed.chapters.length);
+          } catch (err) {
+            console.warn('EPUB metadata pre-parse warning:', err);
+          }
+        }
+
+        const newBook: Book = {
+          id: bookId,
+          title: resolvedTitle,
+          author: resolvedAuthor,
+          type,
+          contentOrData: base64Data,
+          fileSize: file.size,
+          progress: 0,
+          currentPage: 1,
+          totalPages,
+          lastScrollRatio: 0,
+          highlights: [],
+          bookmarks: [],
+          createdAt: Date.now(),
+        };
+        await db.books.add(newBook);
+        setBooks((prev) => [newBook, ...prev]);
+        setSelectedBook(newBook);
+      };
+      reader.readAsDataURL(file);
+    } else {
+      reader.onload = async (event) => {
+        const textContent = event.target?.result as string;
+        const newBook: Book = {
+          id: `book-${Date.now()}`,
+          title: file.name.replace(/\.[^/.]+$/, ''),
+          type,
+          contentOrData: textContent,
+          fileSize: file.size,
+          progress: 0,
+          currentPage: 1,
+          totalPages: Math.max(1, Math.ceil(textContent.length / 1800)),
+          lastScrollRatio: 0,
+          highlights: [],
+          bookmarks: [],
+          createdAt: Date.now(),
+        };
+        await db.books.add(newBook);
+        setBooks((prev) => [newBook, ...prev]);
+        setSelectedBook(newBook);
+      };
+      reader.readAsText(file);
+    }
+
+    e.target.value = '';
+  };
+
+  // Delete book
+  const handleDeleteBook = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (window.confirm('Delete this book from your local library?')) {
+      await db.books.delete(id);
+      setBooks((prev) => prev.filter((b) => b.id !== id));
+      if (selectedBook?.id === id) setSelectedBook(null);
+    }
+  };
+
+  // Capture selection across .epub, .txt, .md, and .pdf
+  const handleCaptureSelection = useCallback(() => {
+    const selection = window.getSelection();
+    const selectedText = selection?.toString().replace(/\s+/g, ' ').trim();
+    if (selectedText && selectedText.length >= 2) {
+      setSelectedPassage(selectedText);
+      setCardBack(selectedText);
+      setCardFront(
+        `Explain from "${selectedBook?.title || 'Book'}": "${selectedText.slice(0, 55)}${
+          selectedText.length > 55 ? '...' : ''
+        }"`
+      );
+      setNoteContent(selectedText);
+    } else if (!selectedText) {
+      setSelectedPassage('');
+    }
+  }, [selectedBook?.title]);
+
+  // Ensure a target deck exists for 1-tap flashcards
+  const ensureTargetDeck = async (): Promise<Deck> => {
+    if (selectedDeckId) {
+      const found = decks.find((d) => d.id === selectedDeckId);
+      if (found) return found;
+    }
+    if (decks.length > 0) return decks[0];
+    const existing = await db.decks.toArray();
+    if (existing.length > 0) {
+      setDecks(existing);
+      setSelectedDeckId(existing[0].id);
+      return existing[0];
+    }
+    const created: Deck = {
+      id: `deck-reading-${Date.now()}`,
+      title: 'Reading Highlights',
+      description: 'Flashcards created directly from Digital Reader Hub highlights.',
+      createdAt: Date.now(),
+    };
+    await db.decks.add(created);
+    setDecks([created]);
+    setSelectedDeckId(created.id);
+    return created;
+  };
+
+  // Save highlight helper
+  const saveHighlight = async (text: string, noteLabel?: string): Promise<BookHighlight | null> => {
+    if (!selectedBook || !text.trim()) return null;
+    const hl: BookHighlight = {
+      id: `hl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      text: text.trim(),
+      note: noteLabel,
+      page: selectedBook.currentPage || 1,
+      createdAt: Date.now(),
+    };
+    const nextHighlights = [hl, ...selectedBook.highlights];
+    await updateBookProgressState(selectedBook.id, { highlights: nextHighlights });
+    return hl;
+  };
+
+  // 1-Tap Study Action 1: Save Highlight
+  const handleOneTapHighlight = async (passage = selectedPassage) => {
+    if (!passage.trim()) return;
+    await saveHighlight(passage, `Saved from page/section ${selectedBook?.currentPage || 1}`);
+    setSelectedPassage('');
+    window.getSelection()?.removeAllRanges();
+    showToast('highlight', 'Passage highlighted and saved to Marks.');
+  };
+
+  // 1-Tap Study Action 2: Send Highlight straight to new SM-2 Flashcard
+  const handleOneTapToFlashcard = async (passage = selectedPassage) => {
+    if (!selectedBook || !passage.trim()) return;
+    const deck = await ensureTargetDeck();
+    const now = Date.now();
+    const cleanPassage = passage.trim();
+    const snippet =
+      cleanPassage.length > 72 ? `${cleanPassage.slice(0, 72)}...` : cleanPassage;
+
+    const newCard: Flashcard = {
+      id: `card-book-${now}`,
+      deckId: deck.id,
+      front: `${selectedBook.title} (p.${selectedBook.currentPage || 1}): Explain "${snippet}"`,
+      back: cleanPassage,
+      interval: 1,
+      repetition: 0,
+      efactor: 2.5,
+      dueDate: now,
+    };
+
+    await db.cards.add(newCard);
+    await saveHighlight(cleanPassage, `Sent to SM-2 deck "${deck.title}"`);
+    setSelectedPassage('');
+    window.getSelection()?.removeAllRanges();
+    showToast('card', `SM-2 Flashcard added to "${deck.title}"!`, deck.id);
+  };
+
+  // 1-Tap Study Action 3: Send Highlight straight to new Feynman Workspace Node
+  const handleOneTapToFeynman = async (passage = selectedPassage) => {
+    if (!selectedBook || !passage.trim()) return;
+    const now = Date.now();
+    const cleanPassage = passage.trim();
+    const conceptTitle = deriveShortConceptTitle(selectedBook.title, cleanPassage);
+
+    const newSession: FeynmanSession = {
+      id: `feynman-book-${now}`,
+      conceptName: conceptTitle,
+      explanation: `> "${cleanPassage}"\n\n(From ${selectedBook.title}, ${
+        selectedBook.type === 'epub' ? 'Chapter' : 'Page'
+      } ${selectedBook.currentPage || 1})\n\nMy plain-language explanation:\n`,
+      gapNotes: [],
+      confusionPoints: [
+        `Break down the core mechanism behind: "${cleanPassage.slice(0, 110)}${
+          cleanPassage.length > 110 ? '...' : ''
+        }"`,
+      ],
+      simplifiedSummary: '',
+      status: 'draft',
+      masteryTag: 'Gap',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await db.feynmanSessions.add(newSession);
+    await saveHighlight(cleanPassage, 'Sent to Feynman Studio node');
+    setSelectedPassage('');
+    window.getSelection()?.removeAllRanges();
+    showToast('feynman', `Created Feynman node "${conceptTitle}"!`, newSession.id);
+  };
+
+  // Drawer Quick Flashcard creation
+  const handleCreateQuickCard = async () => {
+    if (!cardFront.trim() || !cardBack.trim()) return;
+    const deck = await ensureTargetDeck();
+
+    const newCard: Flashcard = {
+      id: `card-${Date.now()}`,
+      deckId: deck.id,
+      front: cardFront.trim(),
+      back: cardBack.trim(),
+      interval: 1,
+      repetition: 0,
+      efactor: 2.5,
+      dueDate: Date.now(),
+    };
+
+    await db.cards.add(newCard);
+    setCardCreatedMsg(true);
+    setCardFront('');
+    setCardBack('');
+    setTimeout(() => setCardCreatedMsg(false), 2500);
+  };
+
+  // Drawer Quick Note creation
+  const handleCreateQuickNote = async () => {
+    if (!noteTitle.trim()) return;
+
+    const newNote: Note = {
+      id: `note-${Date.now()}`,
+      folderId: null,
+      title: noteTitle.trim(),
+      content: `# ${noteTitle}\n\n*Captured from: ${selectedBook?.title}*\n\n${noteContent}`,
+      paperType: 'grid',
+      tags: ['Textbook Excerpt'],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    await db.notes.add(newNote);
+    setNoteCreatedMsg(true);
+    setNoteTitle('');
+    setNoteContent('');
+    setTimeout(() => setNoteCreatedMsg(false), 2500);
+  };
+
+  // Toggle bookmark on current page / chapter
+  const handleToggleBookmark = async () => {
+    if (!selectedBook) return;
+    const page = selectedBook.currentPage || 1;
+    const exists = selectedBook.bookmarks.includes(page);
+    const updatedBookmarks = exists
+      ? selectedBook.bookmarks.filter((p) => p !== page)
+      : [...selectedBook.bookmarks, page].sort((a, b) => a - b);
+
+    await updateBookProgressState(selectedBook.id, { bookmarks: updatedBookmarks });
+  };
+
+  // Jump to bookmark or chapter/page
+  const handleJumpToPageOrChapter = async (targetPage: number, scrollRatio?: number) => {
+    if (!selectedBook) return;
+    const clampedPage = Math.min(Math.max(1, targetPage), Math.max(1, selectedBook.totalPages));
+    const total = Math.max(1, selectedBook.totalPages);
+
+    if (selectedBook.type === 'epub') {
+      const pct = Math.round((clampedPage / total) * 100);
+      scrollRestorePendingRef.current = true;
+      await updateBookProgressState(selectedBook.id, {
+        currentPage: clampedPage,
+        progress: pct,
+        lastScrollRatio: scrollRatio ?? 0,
+      });
+    } else if (selectedBook.type === 'pdf') {
+      const pct = Math.round((clampedPage / total) * 100);
+      await updateBookProgressState(selectedBook.id, {
+        currentPage: clampedPage,
+        progress: pct,
+      });
+    } else {
+      const ratio =
+        scrollRatio !== undefined
+          ? scrollRatio
+          : total > 1
+          ? (clampedPage - 1) / (total - 1)
+          : 0;
+      const area = contentAreaRef.current;
+      if (area) {
+        const maxScroll = Math.max(0, area.scrollHeight - area.clientHeight);
+        area.scrollTo({ top: Math.round(maxScroll * ratio), behavior: 'smooth' });
+      }
+      await updateBookProgressState(selectedBook.id, {
+        currentPage: clampedPage,
+        progress: Math.round(ratio * 100),
+        lastScrollRatio: ratio,
+      });
+    }
+  };
+
+  // Handle EPUB internal link clicks
+  const handleEpubContainerClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!parsedEpub || !selectedBook) return;
+    const anchor = (e.target as HTMLElement).closest('[data-epub-href]');
+    if (!anchor) return;
+    const rawHref = anchor.getAttribute('data-epub-href') || '';
+    const [filePart] = rawHref.split('#');
+    if (!filePart) return;
+    const matchIdx = parsedEpub.chapters.findIndex(
+      (ch) => ch.href.endsWith(filePart) || filePart.endsWith(ch.href)
+    );
+    if (matchIdx >= 0) {
+      e.preventDefault();
+      handleJumpToPageOrChapter(matchIdx + 1, 0);
+    }
+  };
+
+  // Track automatic reading progress on scroll (.txt, .md, .epub)
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    if (!selectedBook || selectedBook.type === 'pdf') return;
+    const target = e.currentTarget;
+    const maxScroll = Math.max(1, target.scrollHeight - target.clientHeight);
+    const ratio = Math.min(1, Math.max(0, target.scrollTop / maxScroll));
+
+    if (selectedBook.type === 'epub') {
+      const totalCh = Math.max(1, parsedEpub?.chapters.length || selectedBook.totalPages || 1);
+      const currCh = Math.min(totalCh, Math.max(1, selectedBook.currentPage || 1));
+      const overallPct = Math.round((((currCh - 1) + ratio) / totalCh) * 100);
+      if (
+        Math.abs(selectedBook.progress - overallPct) >= 2 ||
+        Math.abs((selectedBook.lastScrollRatio || 0) - ratio) >= 0.08
+      ) {
+        updateBookProgressState(selectedBook.id, {
+          progress: overallPct,
+          lastScrollRatio: ratio,
+        });
+      }
+      return;
+    }
+
+    const scrollProgress = Math.round(ratio * 100);
+    const total = Math.max(1, selectedBook.totalPages || 1);
+    const computedPage = Math.min(total, Math.max(1, Math.round(ratio * (total - 1)) + 1));
+
+    if (
+      Math.abs(selectedBook.progress - scrollProgress) >= 2 ||
+      computedPage !== selectedBook.currentPage
+    ) {
+      updateBookProgressState(selectedBook.id, {
+        progress: scrollProgress,
+        currentPage: computedPage,
+        lastScrollRatio: ratio,
+      });
+    }
+  };
+
+  // Text TOC for .md and .txt books
+  const textTocItems = useMemo(() => {
+    if (!selectedBook || (selectedBook.type !== 'md' && selectedBook.type !== 'txt')) {
+      return [];
+    }
+    return extractTextToc(selectedBook.contentOrData, selectedBook.type);
+  }, [selectedBook?.id, selectedBook?.type, selectedBook?.contentOrData]);
+
+  // Plain text paragraphs
+  const plainTextParagraphs = useMemo(() => {
+    if (!selectedBook || selectedBook.type !== 'txt') return [];
+    return formatPlainTextParagraphs(selectedBook.contentOrData);
+  }, [selectedBook?.id, selectedBook?.type, selectedBook?.contentOrData]);
+
+  const activeEpubChapterIdx = useMemo(() => {
+    if (!parsedEpub || !selectedBook) return 0;
+    return Math.min(
+      Math.max(0, (selectedBook.currentPage || 1) - 1),
+      Math.max(0, parsedEpub.chapters.length - 1)
+    );
+  }, [parsedEpub, selectedBook?.currentPage]);
+
+  const activeEpubChapter = parsedEpub?.chapters[activeEpubChapterIdx] || null;
+  const isCurrentBookmarked = Boolean(
+    selectedBook && selectedBook.bookmarks.includes(selectedBook.currentPage || 1)
+  );
+
+  const surfaceThemeClass =
+    readerTheme === 'light'
+      ? 'reader-light bg-white text-zinc-900'
+      : readerTheme === 'sepia'
+      ? 'reader-sepia bg-[#f4ecd8] text-[#3d2e1e]'
+      : 'reader-dark bg-oled-bg text-zinc-200';
+
+  return (
+    <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden select-none">
+      {/* Books Left Sidebar */}
+      <aside className="w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full flex-shrink-0">
+        <div className="p-4 border-b border-oled-border flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <BookOpen className="w-5 h-5 text-brand-400" />
+            <h2 className="text-sm font-bold text-white">Digital Reader Hub</h2>
+          </div>
+
+          <label
+            className="p-1.5 rounded-xl bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 cursor-pointer transition"
+            title="Import PDF, EPUB, TXT, or MD book"
+          >
+            <Upload className="w-4 h-4" />
+            <input
+              type="file"
+              accept=".pdf,.epub,.txt,.md,application/pdf,application/epub+zip,text/plain,text/markdown"
+              onChange={handleUploadFile}
+              className="hidden"
+            />
+          </label>
+        </div>
+
+        {/* Supported formats hint */}
+        <div className="px-4 py-2 border-b border-oled-border text-[10px] text-oled-muted flex items-center justify-between">
+          <span>Offline Library ({books.length})</span>
+          <span className="font-mono text-zinc-400">.PDF • .EPUB • .MD • .TXT</span>
+        </div>
+
+        {/* Books List */}
+        <div className="flex-1 overflow-y-auto p-3 space-y-2">
+          {books.map((b) => {
+            const isSelected = selectedBook?.id === b.id;
+            return (
+              <div
+                key={b.id}
+                onClick={() => {
+                  scrollRestorePendingRef.current = true;
+                  setSelectedBook(b);
+                }}
+                className={`group p-3 rounded-2xl border cursor-pointer transition ${
+                  isSelected
+                    ? 'bg-zinc-800 border-brand-500 shadow-md'
+                    : 'bg-oled-card border-oled-border hover:border-zinc-600'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h4 className="text-xs font-bold text-white line-clamp-2 leading-snug">
+                      {b.title}
+                    </h4>
+                    {b.author && (
+                      <p className="text-[10px] text-oled-muted truncate mt-0.5">{b.author}</p>
+                    )}
+                  </div>
+                  <button
+                    onClick={(e) => handleDeleteBook(b.id, e)}
+                    className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition"
+                    title="Delete book"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between mt-2.5 text-[10px] text-oled-muted">
+                  <span
+                    className={`uppercase font-mono font-semibold px-1.5 py-0.5 rounded border ${
+                      b.type === 'epub'
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        : b.type === 'pdf'
+                        ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                        : 'bg-zinc-900 border-oled-border text-zinc-300'
+                    }`}
+                  >
+                    {b.type}
+                  </span>
+                  <span>
+                    {b.type === 'epub' ? 'Ch ' : 'p.'}
+                    {b.currentPage || 1}/{b.totalPages || 1} • {b.progress}%
+                  </span>
+                </div>
+
+                {/* Mini progress bar */}
+                <div className="w-full bg-zinc-900 h-1 rounded-full mt-1.5 overflow-hidden">
+                  <div
+                    className="bg-brand-500 h-full rounded-full transition-all"
+                    style={{ width: `${b.progress}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </aside>
+
+      {/* Main Reading View */}
+      {selectedBook ? (
+        <main className="flex-1 flex flex-col h-full overflow-hidden bg-oled-bg relative">
+          {/* Top Reader Controls Header */}
+          <header className="flex flex-wrap items-center justify-between gap-2 px-4 md:px-6 py-2.5 bg-oled-panel border-b border-oled-border z-20">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {/* TOC Toggle */}
+              <button
+                type="button"
+                onClick={() => setIsTocOpen((prev) => !prev)}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition ${
+                  isTocOpen
+                    ? 'bg-brand-500/20 border-brand-500 text-brand-300'
+                    : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
+                }`}
+                title="Table of Contents"
+              >
+                <List className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">TOC</span>
+              </button>
+
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-white truncate max-w-xs md:max-w-md">
+                  {selectedBook.title}
+                </h3>
+                <div className="flex items-center gap-2 text-[11px] font-mono">
+                  <span className="text-brand-400">{selectedBook.progress}% Read</span>
+                  <span className="text-zinc-600">•</span>
+                  <span className="text-oled-muted">
+                    {selectedBook.type === 'epub' ? 'Chapter' : 'Page'}{' '}
+                    {selectedBook.currentPage || 1} of {selectedBook.totalPages || 1}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Light / Sepia / Dark Reading Theme Switcher */}
+              <div
+                className="flex items-center gap-0.5 bg-oled-card p-1 rounded-xl border border-oled-border"
+                title="Reading Theme"
+              >
+                <button
+                  type="button"
+                  onClick={() => setReaderTheme('light')}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition ${
+                    readerTheme === 'light'
+                      ? 'bg-white text-zinc-950 shadow-sm'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title="Light Reading Theme"
+                >
+                  <Sun className="w-3 h-3" />
+                  <span className="hidden lg:inline">Light</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReaderTheme('sepia')}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition ${
+                    readerTheme === 'sepia'
+                      ? 'bg-[#e6d5b8] text-[#3d2e1e] shadow-sm'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title="Sepia Reading Theme"
+                >
+                  <Coffee className="w-3 h-3" />
+                  <span className="hidden lg:inline">Sepia</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReaderTheme('dark')}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition ${
+                    readerTheme === 'dark'
+                      ? 'bg-zinc-800 text-white shadow-sm'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title="Dark Reading Theme"
+                >
+                  <Moon className="w-3 h-3" />
+                  <span className="hidden lg:inline">Dark</span>
+                </button>
+              </div>
+
+              {/* Font scaling control */}
+              <div className="hidden sm:flex items-center gap-1.5 bg-oled-card px-2.5 py-1 rounded-xl border border-oled-border text-xs text-oled-muted">
+                <Type className="w-3.5 h-3.5" />
+                <button
+                  type="button"
+                  onClick={() => setFontSize((s) => Math.max(12, s - 2))}
+                  className="px-1.5 hover:text-white"
+                  title="Decrease font / zoom size"
+                >
+                  A-
+                </button>
+                <span className="font-mono text-zinc-300">{fontSize}px</span>
+                <button
+                  type="button"
+                  onClick={() => setFontSize((s) => Math.min(28, s + 2))}
+                  className="px-1.5 hover:text-white"
+                  title="Increase font / zoom size"
+                >
+                  A+
+                </button>
+              </div>
+
+              {/* Bookmark toggle */}
+              <button
+                type="button"
+                onClick={handleToggleBookmark}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition ${
+                  isCurrentBookmarked
+                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                    : 'bg-oled-card border-oled-border hover:bg-oled-hover text-amber-400'
+                }`}
+                title={isCurrentBookmarked ? 'Remove bookmark' : 'Bookmark current page/chapter'}
+              >
+                <Bookmark
+                  className={`w-4 h-4 ${isCurrentBookmarked ? 'fill-amber-400' : 'fill-amber-400/20'}`}
+                />
+                <span className="hidden sm:inline">
+                  {isCurrentBookmarked ? 'Bookmarked' : 'Bookmark'}
+                </span>
+              </button>
+
+              {/* Side capture drawer trigger */}
+              <button
+                type="button"
+                onClick={() => setIsDrawerOpen(!isDrawerOpen)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium transition ${
+                  isDrawerOpen
+                    ? 'bg-brand-500 text-white shadow-sm'
+                    : 'bg-zinc-800 text-zinc-300 hover:text-white border border-oled-border'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Quick Capture</span>
+              </button>
+            </div>
+          </header>
+
+          {/* Study Integration Notification Toast */}
+          {studyToast && (
+            <div className="absolute top-16 right-6 z-40 flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-oled-panel border border-brand-500/40 shadow-2xl text-xs text-white animate-in fade-in slide-in-from-top-2">
+              <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+              <span>{studyToast.message}</span>
+              {studyToast.kind === 'card' && studyToast.targetId && onNavigateToCards && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateToCards(studyToast.targetId!)}
+                  className="px-2 py-0.5 rounded-lg bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 font-semibold flex items-center gap-1"
+                >
+                  <span>Open Cards</span>
+                  <ExternalLink className="w-3 h-3" />
+                </button>
+              )}
+              {studyToast.kind === 'feynman' &&
+                studyToast.targetId &&
+                onNavigateToFeynmanSession && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateToFeynmanSession(studyToast.targetId!)}
+                    className="px-2 py-0.5 rounded-lg bg-accent-500/20 text-accent-300 hover:bg-accent-500/30 font-semibold flex items-center gap-1"
+                  >
+                    <span>Open Feynman</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </button>
+                )}
+            </div>
+          )}
+
+          {/* Reader Body + Optional TOC + Side Capture Drawer */}
+          <div className="flex-1 flex overflow-hidden relative">
+            {/* Table of Contents Slide-In Drawer */}
+            {isTocOpen && (
+              <aside className="w-64 bg-oled-panel border-r border-oled-border flex flex-col h-full z-20 flex-shrink-0 animate-in slide-in-from-left duration-150">
+                <div className="px-4 py-3 border-b border-oled-border flex items-center justify-between">
+                  <span className="text-xs font-bold uppercase tracking-wider text-oled-muted flex items-center gap-1.5">
+                    <List className="w-3.5 h-3.5 text-brand-400" />
+                    Table of Contents
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsTocOpen(false)}
+                    className="p-1 text-oled-muted hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-2 space-y-1">
+                  {selectedBook.type === 'epub' &&
+                    (parsedEpub?.toc || []).map((item) => {
+                      const active = activeEpubChapterIdx === item.chapterIndex;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            handleJumpToPageOrChapter(item.chapterIndex + 1, 0);
+                          }}
+                          style={{ paddingLeft: `${10 + item.depth * 12}px` }}
+                          className={`w-full text-left pr-2.5 py-2 rounded-xl text-xs transition flex items-center justify-between gap-2 ${
+                            active
+                              ? 'bg-brand-500/20 text-brand-300 font-semibold'
+                              : 'text-zinc-300 hover:bg-oled-hover hover:text-white'
+                          }`}
+                        >
+                          <span className="truncate">{item.label}</span>
+                          <span className="text-[10px] font-mono text-oled-muted">
+                            {item.chapterIndex + 1}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                  {selectedBook.type === 'pdf' &&
+                    (pdfOutline.length > 0 ? (
+                      pdfOutline.map((item) => {
+                        const active = selectedBook.currentPage === item.pageNumber;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => handleJumpToPageOrChapter(item.pageNumber)}
+                            style={{ paddingLeft: `${10 + item.depth * 12}px` }}
+                            className={`w-full text-left pr-2.5 py-2 rounded-xl text-xs transition flex items-center justify-between gap-2 ${
+                              active
+                                ? 'bg-brand-500/20 text-brand-300 font-semibold'
+                                : 'text-zinc-300 hover:bg-oled-hover hover:text-white'
+                            }`}
+                          >
+                            <span className="truncate">{item.label}</span>
+                            <span className="text-[10px] font-mono text-oled-muted">
+                              p.{item.pageNumber}
+                            </span>
+                          </button>
+                        );
+                      })
+                    ) : (
+                      Array.from({ length: Math.max(1, selectedBook.totalPages) }).map(
+                        (_, idx) => {
+                          const pageNum = idx + 1;
+                          const active = selectedBook.currentPage === pageNum;
+                          return (
+                            <button
+                              key={`pdf-p-${pageNum}`}
+                              type="button"
+                              onClick={() => handleJumpToPageOrChapter(pageNum)}
+                              className={`w-full text-left px-3 py-1.5 rounded-xl text-xs transition flex items-center justify-between ${
+                                active
+                                  ? 'bg-brand-500/20 text-brand-300 font-semibold'
+                                  : 'text-zinc-300 hover:bg-oled-hover hover:text-white'
+                              }`}
+                            >
+                              <span>Page {pageNum}</span>
+                              {selectedBook.bookmarks.includes(pageNum) && (
+                                <Bookmark className="w-3 h-3 text-amber-400 fill-amber-400" />
+                              )}
+                            </button>
+                          );
+                        }
+                      )
+                    ))}
+
+                  {(selectedBook.type === 'md' || selectedBook.type === 'txt') &&
+                    textTocItems.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          const total = Math.max(1, selectedBook.totalPages);
+                          const approxPage = Math.min(
+                            total,
+                            Math.max(1, Math.round(item.ratio * (total - 1)) + 1)
+                          );
+                          handleJumpToPageOrChapter(approxPage, item.ratio);
+                        }}
+                        style={{ paddingLeft: `${10 + item.depth * 12}px` }}
+                        className="w-full text-left pr-2.5 py-2 rounded-xl text-xs text-zinc-300 hover:bg-oled-hover hover:text-white transition flex items-center justify-between gap-2"
+                      >
+                        <span className="truncate">{item.label}</span>
+                        <span className="text-[10px] font-mono text-oled-muted">
+                          {Math.round(item.ratio * 100)}%
+                        </span>
+                      </button>
+                    ))}
+                </div>
+              </aside>
+            )}
+
+            {/* Main Reading Surface (PDF / EPUB / MD / TXT) */}
+            <div
+              ref={contentAreaRef}
+              onScroll={handleScroll}
+              onMouseUp={handleCaptureSelection}
+              onTouchEnd={handleCaptureSelection}
+              className={`ebook-reader-surface ${surfaceThemeClass} flex-1 overflow-y-auto p-6 md:p-10 transition-colors duration-200 selection:bg-brand-500/40 select-text`}
+              style={{ fontSize: `${fontSize}px` }}
+            >
+              <div className="max-w-3xl mx-auto">
+                {/* 1. PDF Reader */}
+                {selectedBook.type === 'pdf' && (
+                  <PdfReaderView
+                    bookId={selectedBook.id}
+                    title={selectedBook.title}
+                    contentOrData={selectedBook.contentOrData}
+                    currentPage={selectedBook.currentPage || 1}
+                    readerTheme={readerTheme}
+                    fontSize={fontSize}
+                    onPageChange={(page, total) => {
+                      const pct = Math.round((page / Math.max(1, total)) * 100);
+                      updateBookProgressState(selectedBook.id, {
+                        currentPage: page,
+                        totalPages: total,
+                        progress: pct,
+                      });
+                    }}
+                    onOutlineLoaded={setPdfOutline}
+                    onSelectionCapture={handleCaptureSelection}
+                  />
+                )}
+
+                {/* 2. EPUB Reader */}
+                {selectedBook.type === 'epub' && (
+                  <div className="space-y-6">
+                    {epubLoading ? (
+                      <div className="py-24 flex flex-col items-center gap-3 text-xs opacity-70">
+                        <RefreshCw className="w-6 h-6 animate-spin text-brand-400" />
+                        <span>Unpacking EPUB chapters...</span>
+                      </div>
+                    ) : epubError ? (
+                      <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs text-red-400">
+                        {epubError}
+                      </div>
+                    ) : activeEpubChapter ? (
+                      <>
+                        {/* Chapter Header */}
+                        <div className="pb-4 border-b border-current/15 flex items-center justify-between gap-3">
+                          <div>
+                            <span className="text-[11px] uppercase tracking-wider font-mono opacity-60 block">
+                              Chapter {activeEpubChapterIdx + 1} of{' '}
+                              {parsedEpub?.chapters.length || 1}
+                            </span>
+                            <h1 className="text-xl font-bold mt-0.5">
+                              {activeEpubChapter.title}
+                            </h1>
+                          </div>
+                        </div>
+
+                        {/* Chapter XHTML Body */}
+                        <article
+                          onClick={handleEpubContainerClick}
+                          className="epub-prose leading-relaxed font-serif"
+                          dangerouslySetInnerHTML={{ __html: activeEpubChapter.html }}
+                        />
+
+                        {/* Chapter Prev / Next Footer */}
+                        <div className="pt-8 mt-8 border-t border-current/15 flex items-center justify-between gap-4">
+                          <button
+                            type="button"
+                            disabled={activeEpubChapterIdx <= 0}
+                            onClick={() =>
+                              handleJumpToPageOrChapter(activeEpubChapterIdx, 0)
+                            }
+                            className="px-4 py-2 rounded-xl border border-current/20 hover:bg-current/5 disabled:opacity-30 text-xs font-semibold flex items-center gap-1.5 transition"
+                          >
+                            <ChevronLeft className="w-4 h-4" />
+                            <span>Previous Chapter</span>
+                          </button>
+
+                          <span className="text-xs font-mono opacity-70">
+                            {activeEpubChapterIdx + 1} / {parsedEpub?.chapters.length || 1}
+                          </span>
+
+                          <button
+                            type="button"
+                            disabled={
+                              !parsedEpub ||
+                              activeEpubChapterIdx >= parsedEpub.chapters.length - 1
+                            }
+                            onClick={() =>
+                              handleJumpToPageOrChapter(activeEpubChapterIdx + 2, 0)
+                            }
+                            className="px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white disabled:opacity-30 text-xs font-semibold flex items-center gap-1.5 transition"
+                          >
+                            <span>Next Chapter</span>
+                            <ChevronRight className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="text-xs opacity-60">No readable chapters found in EPUB.</p>
+                    )}
+                  </div>
+                )}
+
+                {/* 3. Markdown Reader */}
+                {selectedBook.type === 'md' && (
+                  <article className="leading-relaxed font-sans">
+                    <MarkdownWithMath content={selectedBook.contentOrData} />
+                  </article>
+                )}
+
+                {/* 4. Formatted Plain Text Reader */}
+                {selectedBook.type === 'txt' && (
+                  <article className="leading-relaxed font-serif space-y-5">
+                    {plainTextParagraphs.map((para, idx) => (
+                      <p key={idx} className="leading-[1.8] whitespace-pre-wrap">
+                        {para}
+                      </p>
+                    ))}
+                  </article>
+                )}
+              </div>
+            </div>
+
+            {/* 1-Tap Study Selection Action Bar (works across .epub, .txt, .md, and .pdf) */}
+            {selectedPassage && (
+              <div className="fixed md:absolute bottom-5 left-1/2 -translate-x-1/2 z-40 max-w-[92vw] bg-oled-panel/95 backdrop-blur-md border border-brand-500/40 rounded-2xl shadow-2xl px-3 py-2 flex flex-wrap items-center gap-2 animate-in fade-in slide-in-from-bottom-2 select-none">
+                <span className="hidden sm:inline text-[11px] text-oled-muted max-w-[180px] truncate italic border-r border-oled-border pr-2">
+                  "{selectedPassage}"
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => handleOneTapHighlight()}
+                  className="px-2.5 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold flex items-center gap-1.5 transition"
+                >
+                  <Highlighter className="w-3.5 h-3.5" />
+                  <span>Highlight</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleOneTapToFlashcard()}
+                  className="px-2.5 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold flex items-center gap-1.5 transition shadow-sm"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>→ SM-2 Flashcard</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleOneTapToFeynman()}
+                  className="px-2.5 py-1.5 rounded-xl bg-accent-500 hover:bg-accent-600 text-white text-xs font-semibold flex items-center gap-1.5 transition shadow-sm"
+                >
+                  <Brain className="w-3.5 h-3.5" />
+                  <span>→ Feynman Node</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedPassage('')}
+                  className="p-1 text-oled-muted hover:text-white"
+                  title="Dismiss"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Side-by-Side Quick Note / Flashcard Capture Drawer */}
+            {isDrawerOpen && (
+              <aside className="w-80 md:w-96 bg-oled-panel border-l border-oled-border flex flex-col h-full z-20 shadow-2xl animate-in slide-in-from-right duration-200 select-none">
+                {/* Tabs */}
+                <div className="flex border-b border-oled-border bg-oled-card">
+                  <button
+                    type="button"
+                    onClick={() => setDrawerTab('card')}
+                    className={`flex-1 py-3 text-xs font-bold uppercase tracking-wider transition border-b-2 flex items-center justify-center gap-1.5 ${
+                      drawerTab === 'card'
+                        ? 'border-brand-500 text-brand-400 bg-oled-panel'
+                        : 'border-transparent text-oled-muted hover:text-white'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    Flashcard
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDrawerTab('note')}
+                    className={`flex-1 py-3 text-xs font-bold uppercase tracking-wider transition border-b-2 flex items-center justify-center gap-1.5 ${
+                      drawerTab === 'note'
+                        ? 'border-brand-500 text-brand-400 bg-oled-panel'
+                        : 'border-transparent text-oled-muted hover:text-white'
+                    }`}
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    Note
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDrawerTab('highlights')}
+                    className={`flex-1 py-3 text-xs font-bold uppercase tracking-wider transition border-b-2 flex items-center justify-center gap-1.5 ${
+                      drawerTab === 'highlights'
+                        ? 'border-brand-500 text-brand-400 bg-oled-panel'
+                        : 'border-transparent text-oled-muted hover:text-white'
+                    }`}
+                  >
+                    <Bookmark className="w-3.5 h-3.5" />
+                    Marks
+                  </button>
+                </div>
+
+                {/* Tab 1: Quick Flashcard Drawer */}
+                {drawerTab === 'card' && (
+                  <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                    <div className="text-xs text-oled-muted">
+                      Select any passage in <strong className="text-zinc-300">.epub</strong>,{' '}
+                      <strong className="text-zinc-300">.pdf</strong>,{' '}
+                      <strong className="text-zinc-300">.md</strong>, or{' '}
+                      <strong className="text-zinc-300">.txt</strong> for 1-tap Flashcard or Feynman Node creation.
+                    </div>
+
+                    {cardCreatedMsg && (
+                      <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/25 text-emerald-300 text-xs flex items-center gap-2">
+                        <Check className="w-4 h-4" />
+                        Card added to deck!
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="text-[11px] uppercase font-bold text-oled-muted block mb-1">
+                        Target Deck
+                      </label>
+                      <select
+                        value={selectedDeckId}
+                        onChange={(e) => setSelectedDeckId(e.target.value)}
+                        className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+                      >
+                        {decks.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.title}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] uppercase font-bold text-oled-muted block mb-1">
+                        Front (Prompt / Equation)
+                      </label>
+                      <textarea
+                        value={cardFront}
+                        onChange={(e) => setCardFront(e.target.value)}
+                        placeholder="e.g. State Planck's constant quantum formula"
+                        rows={2}
+                        className="w-full bg-oled-card border border-oled-border rounded-xl p-2.5 text-xs text-white focus:outline-none focus:border-brand-500 resize-none font-mono"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] uppercase font-bold text-oled-muted block mb-1">
+                        Back (Answer / Explanation)
+                      </label>
+                      <textarea
+                        value={cardBack}
+                        onChange={(e) => setCardBack(e.target.value)}
+                        placeholder="e.g. $$E = h\nu$$"
+                        rows={4}
+                        className="w-full bg-oled-card border border-oled-border rounded-xl p-2.5 text-xs text-white focus:outline-none focus:border-brand-500 resize-none font-mono"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleCreateQuickCard}
+                      disabled={!cardFront.trim() || !cardBack.trim()}
+                      className="w-full py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-40 text-white font-medium text-xs transition flex items-center justify-center gap-2 shadow-sm"
+                    >
+                      <Plus className="w-4 h-4" />
+                      Add to SM-2 Deck
+                    </button>
+                  </div>
+                )}
+
+                {/* Tab 2: Quick Note Drawer */}
+                {drawerTab === 'note' && (
+                  <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                    {noteCreatedMsg && (
+                      <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/25 text-emerald-300 text-xs flex items-center gap-2">
+                        <Check className="w-4 h-4" />
+                        Note saved to Files vault!
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="text-[11px] uppercase font-bold text-oled-muted block mb-1">
+                        Note Title
+                      </label>
+                      <input
+                        type="text"
+                        value={noteTitle}
+                        onChange={(e) => setNoteTitle(e.target.value)}
+                        placeholder="e.g. Planck Quanta Derivation"
+                        className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] uppercase font-bold text-oled-muted block mb-1">
+                        Content Excerpt / Thoughts
+                      </label>
+                      <textarea
+                        value={noteContent}
+                        onChange={(e) => setNoteContent(e.target.value)}
+                        placeholder="Captured text, formulas, or summaries..."
+                        rows={6}
+                        className="w-full bg-oled-card border border-oled-border rounded-xl p-2.5 text-xs text-white focus:outline-none focus:border-brand-500 resize-none font-mono leading-relaxed"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleCreateQuickNote}
+                      disabled={!noteTitle.trim()}
+                      className="w-full py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-40 text-white font-medium text-xs transition flex items-center justify-center gap-2 shadow-sm"
+                    >
+                      <Plus className="w-4 h-4" />
+                      Save to Vault
+                    </button>
+                  </div>
+                )}
+
+                {/* Tab 3: Highlights & Bookmarks */}
+                {drawerTab === 'highlights' && (
+                  <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                    <h4 className="text-[11px] uppercase font-bold text-oled-muted">
+                      Bookmarks ({selectedBook.bookmarks.length})
+                    </h4>
+                    {selectedBook.bookmarks.length === 0 ? (
+                      <p className="text-xs text-zinc-500 italic">No bookmarks saved yet.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {selectedBook.bookmarks.map((bm) => (
+                          <button
+                            key={bm}
+                            type="button"
+                            onClick={() => handleJumpToPageOrChapter(bm, 0)}
+                            className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/25 hover:bg-amber-500/25 text-amber-300 text-xs font-mono font-bold transition"
+                            title={`Jump to ${selectedBook.type === 'epub' ? 'Chapter' : 'Page'} ${bm}`}
+                          >
+                            {selectedBook.type === 'epub' ? `Ch ${bm}` : `Page ${bm}`}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <h4 className="text-[11px] uppercase font-bold text-oled-muted pt-3 border-t border-oled-border">
+                      Saved Highlights ({selectedBook.highlights.length})
+                    </h4>
+                    {selectedBook.highlights.length === 0 ? (
+                      <p className="text-xs text-zinc-500 italic">
+                        Highlight any passage in the book to convert it to a flashcard or Feynman node.
+                      </p>
+                    ) : (
+                      selectedBook.highlights.map((hl) => (
+                        <div
+                          key={hl.id}
+                          className="p-2.5 rounded-xl bg-oled-card border border-oled-border text-xs space-y-2"
+                        >
+                          <p className="text-zinc-300 italic border-l-2 border-brand-400 pl-2">
+                            "{hl.text}"
+                          </p>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] text-oled-muted font-mono">
+                              {hl.page ? `${selectedBook.type === 'epub' ? 'Ch' : 'p.'} ${hl.page}` : ''}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleOneTapToFlashcard(hl.text)}
+                                className="px-2 py-0.5 rounded-lg bg-brand-500/15 border border-brand-500/30 text-brand-300 hover:bg-brand-500/25 text-[10px] font-semibold"
+                              >
+                                → Card
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleOneTapToFeynman(hl.text)}
+                                className="px-2 py-0.5 rounded-lg bg-accent-500/15 border border-accent-500/30 text-accent-300 hover:bg-accent-500/25 text-[10px] font-semibold"
+                              >
+                                → Feynman
+                              </button>
+                            </div>
+                          </div>
+                          {hl.note && <p className="text-brand-300 text-[11px]">{hl.note}</p>}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </aside>
+            )}
+          </div>
+        </main>
+      ) : (
+        <main className="flex-1 flex flex-col items-center justify-center text-center p-8 text-oled-muted">
+          <BookOpen className="w-12 h-12 text-zinc-700 mb-3" />
+          <h3 className="text-base font-semibold text-zinc-400">No Book Selected</h3>
+          <p className="text-xs text-zinc-500 mt-1 max-w-xs">
+            Import a .pdf, .epub, .md, or .txt file or choose one from your offline library to begin reading.
+          </p>
+        </main>
+      )}
+    </div>
+  );
+};
