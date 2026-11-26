@@ -22,8 +22,16 @@ jobs:
           npm install --legacy-peer-deps
           npm run build
 
-      - name: Sync Capacitor
-        run: npx cap sync android
+      - name: Copy Web Assets to Root Android Project
+        run: |
+          WEB_DIR="dist"
+          if [ -d "build" ]; then WEB_DIR="build"; fi
+          rm -rf app/src/main/assets/public
+          mkdir -p app/src/main/assets/public
+          cp -r $WEB_DIR/* app/src/main/assets/public/
+          if [ -f "capacitor.config.json" ]; then
+            cp capacitor.config.json app/src/main/assets/capacitor.config.json
+          fi
 
       - name: Compile APK
         uses: gradle/actions/setup-gradle@v4
