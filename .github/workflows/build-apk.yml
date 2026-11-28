@@ -1,4 +1,5 @@
 name: Build StudyFey APK
+
 on:
   workflow_dispatch:
   push:
@@ -56,13 +57,14 @@ jobs:
 
       - name: Compile APK with Auto-Incremented versionCode
         env:
-          VERSION_CODE: ${{ 10 + github.run_number }}
-          VERSION_NAME: "1.0.${{ 10 + github.run_number }}"
+          RUN_NUM: ${{ github.run_number }}
         run: |
+          VERSION_CODE=$((10 + RUN_NUM))
+          VERSION_NAME="1.0.$VERSION_CODE"
           echo "Building StudyFey APK versionCode=$VERSION_CODE versionName=$VERSION_NAME"
           gradle assembleDebug -PversionCode=$VERSION_CODE -PversionName=$VERSION_NAME
 
       - uses: actions/upload-artifact@v4
         with:
-          name: studyfey-apk-v${{ 10 + github.run_number }}
+          name: studyfey-apk-run-${{ github.run_number }}
           path: app/build/outputs/apk/debug/app-debug.apk
