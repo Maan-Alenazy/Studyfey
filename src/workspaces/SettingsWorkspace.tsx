@@ -21,7 +21,8 @@ import {
   PenTool,
 } from 'lucide-react';
 import { db } from '../db';
-import { seedDatabaseIfEmpty } from '../db/seed';
+import { deleteAllSampleData, seedDatabaseIfEmpty } from '../db/seed';
+import { APP_SCHEMA_VERSION } from '../db/migration';
 import {
   downloadFeyFile,
   restoreNotebookFromFey,
@@ -328,6 +329,31 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     e.target.value = '';
   };
 
+  const handleDeleteAllSampleData = async () => {
+    if (
+      window.confirm(
+        'Delete all starter sample notes, folders, mind maps, flashcards, decks, books, tasks, and Feynman sessions? Your own created and imported content will be kept safe.'
+      )
+    ) {
+      try {
+        const { deletedCount } = await deleteAllSampleData();
+        await loadStats();
+        setStatusMessage({
+          text:
+            deletedCount > 0
+              ? `Deleted ${deletedCount} starter sample item${deletedCount === 1 ? '' : 's'} across all workspaces. Your personal content was kept intact.`
+              : 'All starter sample content is already cleared.',
+          type: 'success',
+        });
+      } catch (err) {
+        setStatusMessage({
+          text: 'Failed to delete sample content: ' + (err as Error).message,
+          type: 'error',
+        });
+      }
+    }
+  };
+
   const handleResetToSampleData = async () => {
     if (
       window.confirm(
@@ -336,7 +362,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     ) {
       await db.delete();
       await db.open();
-      await seedDatabaseIfEmpty();
+      await seedDatabaseIfEmpty({ force: true });
       await loadStats();
       setStatusMessage({
         text: 'Vault reseeded with default sample content.',
@@ -873,7 +899,12 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               <HardDrive className="w-4 h-4 text-emerald-400" />
               <span>Local IndexedDB Vault Diagnostics</span>
             </h2>
-            <span className="text-xs text-oled-muted font-mono">{storageUsage}</span>
+            <div className="flex items-center gap-2">
+              <span className="px-2 py-0.5 rounded-md bg-oled-card border border-oled-border text-[10px] font-mono text-zinc-400">
+                Schema v{APP_SCHEMA_VERSION}
+              </span>
+              <span className="text-xs text-oled-muted font-mono">{storageUsage}</span>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
@@ -895,6 +926,23 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                 </span>
               </div>
             ))}
+          </div>
+
+          <div className="pt-3 border-t border-oled-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-white">Starter Sample Content Cleanup</p>
+              <p className="text-[11px] text-oled-muted leading-relaxed">
+                Remove all built-in sample notes, flashcards, decks, mind maps, books, tasks, and Feynman sessions without affecting your own files.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleDeleteAllSampleData}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 font-semibold text-xs transition flex-shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete All Sample Content</span>
+            </button>
           </div>
 
           <div className="pt-3 border-t border-oled-border flex flex-wrap items-center justify-between gap-3">

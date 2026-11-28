@@ -14,11 +14,31 @@
     <div id="root" class="h-screen w-screen overflow-hidden"></div>
     <script type="module" src="./src/main.tsx"></script>
     <script>
-      if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
-        window.addEventListener('load', () => {
-          navigator.serviceWorker.register('./sw.js').catch(() => {});
-        });
-      }
+      (function () {
+        var host = window.location.hostname || '';
+        var proto = window.location.protocol || '';
+        var ua = navigator.userAgent || '';
+        var isNativeWebView =
+          host === 'appassets.androidplatform.net' ||
+          proto === 'file:' ||
+          proto === 'capacitor:' ||
+          ua.indexOf('; wv)') !== -1 ||
+          Boolean(window.StudyFeyAndroid) ||
+          Boolean(window.Capacitor);
+
+        if ('serviceWorker' in navigator) {
+          if (isNativeWebView) {
+            navigator.serviceWorker
+              .getRegistrations()
+              .then(function (regs) {
+                regs.forEach(function (reg) {
+                  reg.unregister().catch(function () {});
+                });
+              })
+              .catch(function () {});
+          }
+        }
+      })();
     </script>
   </body>
 </html>

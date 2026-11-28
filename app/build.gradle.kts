@@ -16,8 +16,15 @@ android {
     applicationId = "com.aistudio.studyfey.rktqvm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val resolvedVersionCode = System.getenv("VERSION_CODE")?.toIntOrNull()
+      ?: (project.findProperty("versionCode") as? String)?.toIntOrNull()
+      ?: 2
+    val resolvedVersionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() }
+      ?: (project.findProperty("versionName") as? String)?.takeIf { it.isNotBlank() }
+      ?: "1.0.$resolvedVersionCode"
+
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

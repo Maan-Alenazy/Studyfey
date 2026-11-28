@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import type { MascotCelebrationReason, WorkspaceTab } from './types';
-import { seedDatabaseIfEmpty } from './db/seed';
+import {
+  exportEmergencyAndResetDatabase,
+  runStartupMigration,
+} from './db/migration';
 import { NavigationRail } from './components/NavigationRail';
 import { PomodoroTimer } from './components/PomodoroTimer';
 import { GlobalSearchPalette } from './components/GlobalSearchPalette';
@@ -13,7 +16,18 @@ import { CardsWorkspace } from './workspaces/CardsWorkspace';
 import { TasksWorkspace } from './workspaces/TasksWorkspace';
 import { FeynmanWorkspace } from './workspaces/FeynmanWorkspace';
 import { SettingsWorkspace } from './workspaces/SettingsWorkspace';
-import { Tablet, Search, PanelLeftClose, PanelLeftOpen, CheckCircle2, AlertCircle, X } from 'lucide-react';
+import {
+  Tablet,
+  Search,
+  PanelLeftClose,
+  PanelLeftOpen,
+  CheckCircle2,
+  AlertCircle,
+  AlertTriangle,
+  RotateCcw,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { importExternalStudyFile } from './utils/fileExport';
 import {
   cleanupIncomingNativeFile,
@@ -69,6 +83,11 @@ export const App: React.FC = () => {
   // Offline status
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
 
+  // Resilient Startup Boot & Auto-Migration State
+  const [bootState, setBootState] = useState<'booting' | 'ready' | 'error'>('booting');
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [isRecoveringDb, setIsRecoveringDb] = useState(false);
+
   // Persistent storage protection status
   const [isStorageProtected, setIsStorageProtected] = useState<boolean | null>(null);
 
@@ -108,9 +127,36 @@ export const App: React.FC = () => {
     []
   );
 
+  const runBootSequence = useCallback(async () => {
+    setBootState('booting');
+    setBootError(null);
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      setBootError('Database initialization took too long. Your local store may be locked or corrupted.');
+      setBootState('error');
+    }, 8000);
+
+    try {
+      await runStartupMigration();
+      if (!timedOut) {
+        window.clearTimeout(timeoutId);
+        setBootState('ready');
+      }
+    } catch (err) {
+      window.clearTimeout(timeoutId);
+      if (!timedOut) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('Startup migration failed:', err);
+        setBootError(msg || 'Unexpected database error during startup.');
+        setBootState('error');
+      }
+    }
+  }, []);
+
   useEffect(() => {
-    // 1. Seed database with starter content if empty
-    seedDatabaseIfEmpty().catch((err) => console.warn('Seeding check:', err));
+    // 1. Run non-destructive startup schema migration & cache cleanup
+    void runBootSequence();
 
     // 1b. Request persistent storage automatically on startup
     const requestPersistence = async () => {
@@ -167,7 +213,7 @@ export const App: React.FC = () => {
       if (mascotTimerRef.current) window.clearTimeout(mascotTimerRef.current);
       if (incomingToastTimerRef.current) window.clearTimeout(incomingToastTimerRef.current);
     };
-  }, []);
+  }, [runBootSequence]);
 
   // Process incoming files opened via Android "Open with StudyFey" or "Share to StudyFey"
   useEffect(() => {
@@ -274,6 +320,86 @@ export const App: React.FC = () => {
     setTargetBookId(bookId);
     handleSelectTab('books');
   };
+
+  if (bootState === 'booting') {
+    return (
+      <div className="h-screen w-screen bg-oled-bg text-oled-text flex flex-col items-center justify-center p-6 select-none">
+        <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-brand-500 via-accent-500 to-cyan-400 p-[1.5px] shadow-lg shadow-brand-500/20 mb-4">
+          <div className="w-full h-full bg-oled-bg rounded-[14px] flex items-center justify-center">
+            <span className="font-extrabold text-base tracking-tight bg-gradient-to-r from-brand-300 to-accent-300 bg-clip-text text-transparent">
+              SF
+            </span>
+          </div>
+        </div>
+        <p className="text-sm font-semibold text-white">Preparing your StudyFey vault...</p>
+        <p className="text-xs text-oled-muted mt-1">Checking schema &amp; syncing local storage</p>
+      </div>
+    );
+  }
+
+  if (bootState === 'error') {
+    return (
+      <div className="h-screen w-screen bg-oled-bg text-oled-text flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-oled-panel border border-oled-border rounded-2xl p-6 shadow-2xl space-y-4">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 flex-shrink-0">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold text-white">Startup Recovery Mode</h1>
+              <p className="text-xs text-oled-muted">
+                StudyFey paused before opening to protect your local notes.
+              </p>
+            </div>
+          </div>
+
+          {bootError && (
+            <div className="p-3 rounded-xl bg-oled-card border border-oled-border text-xs font-mono text-red-300 break-words">
+              {bootError}
+            </div>
+          )}
+
+          <div className="flex flex-col gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => void runBootSequence()}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-xs transition"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Retry Database Startup</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setBootState('ready')}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-oled-card hover:bg-oled-hover border border-oled-border text-zinc-200 font-semibold text-xs transition"
+            >
+              <span>Continue to App Anyway (Safe Mode)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isRecoveringDb}
+              onClick={async () => {
+                if (
+                  window.confirm(
+                    'Attempt to export any readable data, clear stale caches, and reset the corrupted local database?'
+                  )
+                ) {
+                  setIsRecoveringDb(true);
+                  await exportEmergencyAndResetDatabase();
+                }
+              }}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 font-semibold text-xs transition disabled:opacity-50"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>{isRecoveringDb ? 'Recovering...' : 'Backup & Reset Corrupted Store'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-oled-bg text-oled-text font-sans antialiased">

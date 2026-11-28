@@ -24,6 +24,7 @@ import {
   Download,
 } from 'lucide-react';
 import { db } from '../db';
+import { hasUserClearedSamples } from '../db/seed';
 import type { Book, BookHighlight, Deck, FeynmanSession, Flashcard, Note } from '../types';
 import { MarkdownWithMath } from '../utils/katex';
 import { parseEpubFromDataUrl, type ParsedEpub } from '../utils/epubParser';
@@ -201,30 +202,35 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
       ]);
 
       if (allBooks.length === 0) {
-        const starterBook: Book = {
-          id: 'book-primer',
-          title: 'Quantum Mechanics & Modern Physics: Primer',
-          type: 'md',
-          contentOrData: DEFAULT_BOOK_CONTENT,
-          fileSize: 4200,
-          progress: 15,
-          currentPage: 1,
-          totalPages: 12,
-          highlights: [
-            {
-              id: 'hl-1',
-              text: 'Planck proposed that oscillators exchange energy only in discrete packets called quanta: E = hν',
-              note: 'Crucial for flashcard creation',
-              page: 1,
-              createdAt: Date.now() - 3600000,
-            },
-          ],
-          bookmarks: [1, 3],
-          createdAt: Date.now(),
-        };
-        await db.books.add(starterBook);
-        setBooks([starterBook]);
-        setSelectedBook(starterBook);
+        if (hasUserClearedSamples()) {
+          setBooks([]);
+          setSelectedBook(null);
+        } else {
+          const starterBook: Book = {
+            id: 'book-primer',
+            title: 'Quantum Mechanics & Modern Physics: Primer',
+            type: 'md',
+            contentOrData: DEFAULT_BOOK_CONTENT,
+            fileSize: 4200,
+            progress: 15,
+            currentPage: 1,
+            totalPages: 12,
+            highlights: [
+              {
+                id: 'hl-1',
+                text: 'Planck proposed that oscillators exchange energy only in discrete packets called quanta: E = hν',
+                note: 'Crucial for flashcard creation',
+                page: 1,
+                createdAt: Date.now() - 3600000,
+              },
+            ],
+            bookmarks: [1, 3],
+            createdAt: Date.now(),
+          };
+          await db.books.add(starterBook);
+          setBooks([starterBook]);
+          setSelectedBook(starterBook);
+        }
       } else {
         setBooks(allBooks);
         if (initialBookId) {

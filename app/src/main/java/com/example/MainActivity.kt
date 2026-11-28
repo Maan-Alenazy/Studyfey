@@ -3,6 +3,7 @@ package com.example
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -244,8 +245,13 @@ class MainActivity : ComponentActivity() {
                 builtInZoomControls = false
                 setSupportZoom(false)
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                cacheMode = WebSettings.LOAD_DEFAULT
+                // Assets are bundled locally in the APK; disable HTTP cache so APK updates never serve stale JS
+                cacheMode = WebSettings.LOAD_NO_CACHE
             }
+
+            // If APK versionCode or install update timestamp changed, wipe stale WebView disk cache
+            // (preserves IndexedDB & localStorage completely so all user notes & cards stay intact)
+            clearStaleWebViewCacheOnAppUpdate(this)
 
             addJavascriptInterface(StudyFeyAndroidBridge(), "StudyFeyAndroid")
 
@@ -327,6 +333,32 @@ class MainActivity : ComponentActivity() {
 
         // Handle cold-launch "Open with StudyFey" or "Share to StudyFey" intent
         handleIncomingIntent(intent)
+    }
+
+    private fun clearStaleWebViewCacheOnAppUpdate(targetWebView: WebView) {
+        try {
+            val prefs = getSharedPreferences("studyfey_boot_prefs", Context.MODE_PRIVATE)
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            val currentVersionCode = BuildConfig.VERSION_CODE
+            val currentUpdateTime = pkgInfo.lastUpdateTime
+            val savedVersionCode = prefs.getInt("last_version_code", -1)
+            val savedUpdateTime = prefs.getLong("last_update_time", -1L)
+
+            if (savedVersionCode != currentVersionCode || savedUpdateTime != currentUpdateTime) {
+                targetWebView.clearCache(true)
+                prefs.edit()
+                    .putInt("last_version_code", currentVersionCode)
+                    .putLong("last_update_time", currentUpdateTime)
+                    .apply()
+            }
+        } catch (_: Exception) {
+            // Safe fallback: never block startup
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

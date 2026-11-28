@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build && mkdir -p app/src/main/assets && cp -r dist app/src/main/assets/",
+    "build": "tsc && vite build && rm -rf app/src/main/assets/dist && mkdir -p app/src/main/assets && cp -r dist app/src/main/assets/",
     "preview": "vite preview"
   },
   "dependencies": {
