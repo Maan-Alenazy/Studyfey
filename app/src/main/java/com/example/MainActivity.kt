@@ -2,27 +2,84 @@ package com.example
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Parcelable
+import android.provider.OpenableColumns
+import android.util.Base64
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.URLDecoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
 
+    private data class PendingImport(
+        val id: String,
+        val name: String,
+        val mimeType: String,
+        val size: Long,
+        val storedFileName: String,
+        val url: String
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("id", id)
+            put("name", name)
+            put("mimeType", mimeType)
+            put("size", size)
+            put("url", url)
+        }
+    }
+
+    private data class StagedExport(
+        val token: String,
+        val fileName: String,
+        val mimeType: String,
+        val tempFile: File
+    )
+
     private lateinit var webView: WebView
+    private lateinit var incomingDir: File
+    private lateinit var exportStagingDir: File
+
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
     private var pendingPermissionRequest: PermissionRequest? = null
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    @Volatile
+    private var isWebReady: Boolean = false
+
+    private val pendingImports = mutableListOf<PendingImport>()
+    private val incomingFileMap = ConcurrentHashMap<String, File>()
+    private val stagedExports = ConcurrentHashMap<String, StagedExport>()
+    private var activeExportToken: String? = null
 
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -38,9 +95,135 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback == null) return@registerForActivityResult
+
+        if (result.resultCode != Activity.RESULT_OK || result.data == null) {
+            callback.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+
+        val data = result.data!!
+        val uris = mutableListOf<Uri>()
+        val clipData = data.clipData
+        if (clipData != null && clipData.itemCount > 0) {
+            for (i in 0 until clipData.itemCount) {
+                clipData.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        } else {
+            data.data?.let { uris.add(it) }
+        }
+
+        callback.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+    }
+
+    private val createDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val token = activeExportToken
+        activeExportToken = null
+        val staged = if (token != null) stagedExports.remove(token) else null
+        val targetUri = result.data?.data
+
+        if (result.resultCode == Activity.RESULT_OK && targetUri != null && staged != null) {
+            ioExecutor.execute {
+                var succeeded = false
+                var errorMsg = ""
+                try {
+                    contentResolver.openOutputStream(targetUri, "wt")?.use { outStream ->
+                        FileInputStream(staged.tempFile).use { inStream ->
+                            inStream.copyTo(outStream, bufferSize = 64 * 1024)
+                            outStream.flush()
+                        }
+                    } ?: throw IllegalStateException("Could not open output stream for destination file.")
+                    succeeded = true
+                } catch (e: Exception) {
+                    errorMsg = e.message ?: "Failed to save file."
+                } finally {
+                    staged.tempFile.delete()
+                }
+
+                runOnUiThread {
+                    if (succeeded) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Saved ${staged.fileName}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Export failed: $errorMsg",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    dispatchExportResultToWeb(
+                        token = staged.token,
+                        success = succeeded,
+                        cancelled = false,
+                        fileName = staged.fileName,
+                        error = errorMsg
+                    )
+                }
+            }
+        } else {
+            staged?.tempFile?.delete()
+            if (token != null) {
+                dispatchExportResultToWeb(
+                    token = token,
+                    success = false,
+                    cancelled = true,
+                    fileName = staged?.fileName ?: "",
+                    error = ""
+                )
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        incomingDir = File(cacheDir, "incoming_files").apply { mkdirs() }
+        exportStagingDir = File(cacheDir, "export_staging").apply { mkdirs() }
+
+        // Clean up any orphaned temp export files from previous sessions
+        exportStagingDir.listFiles()?.forEach { it.delete() }
+
+        val incomingPathHandler = WebViewAssetLoader.PathHandler { path ->
+            try {
+                val decoded = URLDecoder.decode(path, "UTF-8")
+                val candidate = File(incomingDir, decoded).canonicalFile
+                val root = incomingDir.canonicalFile
+                if (!candidate.path.startsWith(root.path + File.separator) || !candidate.isFile) {
+                    return@PathHandler null
+                }
+                val mimeType = guessMimeTypeFromName(candidate.name)
+                val headers = mapOf(
+                    "Access-Control-Allow-Origin" to "https://appassets.androidplatform.net",
+                    "Cache-Control" to "no-store"
+                )
+                WebResourceResponse(
+                    mimeType,
+                    null,
+                    200,
+                    "OK",
+                    headers,
+                    FileInputStream(candidate)
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this@MainActivity))
+            .addPathHandler("/incoming/", incomingPathHandler)
+            .build()
 
         webView = WebView(this).apply {
             layoutParams = ViewGroup.LayoutParams(
@@ -64,9 +247,7 @@ class MainActivity : ComponentActivity() {
                 cacheMode = WebSettings.LOAD_DEFAULT
             }
 
-            val assetLoader = WebViewAssetLoader.Builder()
-                .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this@MainActivity))
-                .build()
+            addJavascriptInterface(StudyFeyAndroidBridge(), "StudyFeyAndroid")
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
@@ -97,6 +278,35 @@ class MainActivity : ComponentActivity() {
                         audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    this@MainActivity.filePathCallback?.onReceiveValue(null)
+                    this@MainActivity.filePathCallback = filePathCallback
+
+                    val allowMultiple =
+                        fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+
+                    val openIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        // Use "*/*" so Android file managers never gray out .fey, .md, or .epub files
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+
+                    return try {
+                        fileChooserLauncher.launch(openIntent)
+                        true
+                    } catch (_: Exception) {
+                        this@MainActivity.filePathCallback?.onReceiveValue(null)
+                        this@MainActivity.filePathCallback = null
+                        false
+                    }
+                }
             }
 
             loadUrl("https://appassets.androidplatform.net/assets/dist/index.html")
@@ -114,10 +324,369 @@ class MainActivity : ComponentActivity() {
                 }
             }
         })
+
+        // Handle cold-launch "Open with StudyFey" or "Share to StudyFey" intent
+        handleIncomingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+
+        when (action) {
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: return
+                ingestIncomingUri(uri, intent.type)
+            }
+
+            Intent.ACTION_SEND -> {
+                val streamUri = getParcelableExtraCompat(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                if (streamUri != null) {
+                    ingestIncomingUri(streamUri, intent.type)
+                } else {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!sharedText.isNullOrBlank()) {
+                        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                        ingestIncomingSharedText(sharedText, subject)
+                    }
+                }
+            }
+
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = getParcelableArrayListExtraCompat(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                uris?.forEach { uri ->
+                    ingestIncomingUri(uri, intent.type)
+                }
+            }
+        }
+    }
+
+    private fun ingestIncomingUri(uri: Uri, fallbackMime: String?) {
+        ioExecutor.execute {
+            try {
+                val rawDisplayName = queryDisplayName(uri)
+                    ?: uri.lastPathSegment?.substringAfterLast('/')
+                    ?: "imported_file"
+                val mimeType = contentResolver.getType(uri)
+                    ?: fallbackMime
+                    ?: guessMimeTypeFromName(rawDisplayName)
+                val finalDisplayName = ensureFileExtension(rawDisplayName, mimeType)
+
+                val id = UUID.randomUUID().toString().replace("-", "").take(12)
+                val sanitizedLeaf = finalDisplayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val storedFileName = "${id}_${sanitizedLeaf}"
+                val destFile = File(incomingDir, storedFileName)
+
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                } ?: throw IllegalStateException("Unable to open input stream for selected file.")
+
+                val url = "https://appassets.androidplatform.net/incoming/${Uri.encode(storedFileName)}"
+                val item = PendingImport(
+                    id = id,
+                    name = finalDisplayName,
+                    mimeType = mimeType,
+                    size = destFile.length(),
+                    storedFileName = storedFileName,
+                    url = url
+                )
+
+                incomingFileMap[id] = destFile
+                enqueueOrDispatchImport(item)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Could not open file in StudyFey: ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun ingestIncomingSharedText(text: String, subject: String?) {
+        ioExecutor.execute {
+            try {
+                val base = (subject?.takeIf { it.isNotBlank() } ?: "Shared Note")
+                    .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                    .trim()
+                val finalDisplayName = if (base.endsWith(".txt", ignoreCase = true) || base.endsWith(".md", ignoreCase = true)) {
+                    base
+                } else {
+                    "$base.txt"
+                }
+                val id = UUID.randomUUID().toString().replace("-", "").take(12)
+                val sanitizedLeaf = finalDisplayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val storedFileName = "${id}_${sanitizedLeaf}"
+                val destFile = File(incomingDir, storedFileName)
+                destFile.writeText(text, Charsets.UTF_8)
+
+                val url = "https://appassets.androidplatform.net/incoming/${Uri.encode(storedFileName)}"
+                val item = PendingImport(
+                    id = id,
+                    name = finalDisplayName,
+                    mimeType = "text/plain",
+                    size = destFile.length(),
+                    storedFileName = storedFileName,
+                    url = url
+                )
+
+                incomingFileMap[id] = destFile
+                enqueueOrDispatchImport(item)
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+    }
+
+    private fun enqueueOrDispatchImport(item: PendingImport) {
+        if (isWebReady) {
+            runOnUiThread {
+                val payload = item.toJson().toString()
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('studyfey-incoming-file', { detail: $payload }));",
+                    null
+                )
+            }
+        } else {
+            synchronized(pendingImports) {
+                pendingImports.add(item)
+            }
+        }
+    }
+
+    private fun dispatchExportResultToWeb(
+        token: String,
+        success: Boolean,
+        cancelled: Boolean,
+        fileName: String,
+        error: String
+    ) {
+        val payload = JSONObject().apply {
+            put("token", token)
+            put("success", success)
+            put("cancelled", cancelled)
+            put("fileName", fileName)
+            put("error", error)
+        }.toString()
+        webView.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('studyfey-export-complete', { detail: $payload }));",
+            null
+        )
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        if (uri.scheme == "content") {
+            try {
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            val name = cursor.getString(idx)
+                            if (!name.isNullOrBlank()) return name
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Fallback below
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    private fun ensureFileExtension(name: String, mimeType: String): String {
+        val cleanName = name.trim().ifEmpty { "imported_file" }
+        val dotIndex = cleanName.lastIndexOf('.')
+        if (dotIndex > 0 && dotIndex < cleanName.length - 1) {
+            return cleanName
+        }
+        val cleanMime = mimeType.substringBefore(';').trim().lowercase()
+        val ext = when (cleanMime) {
+            "application/pdf" -> ".pdf"
+            "application/epub+zip", "application/epub" -> ".epub"
+            "text/markdown", "text/x-markdown" -> ".md"
+            "text/plain" -> ".txt"
+            "text/html" -> ".html"
+            "application/json" -> ".json"
+            else -> ""
+        }
+        return "$cleanName$ext"
+    }
+
+    private fun guessMimeTypeFromName(name: String): String {
+        return when (name.substringAfterLast('.', "").lowercase()) {
+            "pdf" -> "application/pdf"
+            "epub" -> "application/epub+zip"
+            "md", "markdown" -> "text/markdown"
+            "txt" -> "text/plain"
+            "html", "htm" -> "text/html"
+            "json" -> "application/json"
+            "fey" -> "application/octet-stream"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webm" -> "video/webm"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun normalizeExportMimeType(fileName: String, rawMime: String?): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        // Use application/octet-stream for .fey so Android's Save-As dialog preserves the .fey extension
+        if (ext == "fey") return "application/octet-stream"
+        val cleaned = rawMime?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        if (cleaned.isNotEmpty() && cleaned != "*/*") {
+            return cleaned
+        }
+        return guessMimeTypeFromName(fileName)
+    }
+
+    private fun <T : Parcelable> getParcelableExtraCompat(intent: Intent, key: String, clazz: Class<T>): T? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(key, clazz)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(key)
+        }
+    }
+
+    private fun <T : Parcelable> getParcelableArrayListExtraCompat(
+        intent: Intent,
+        key: String,
+        clazz: Class<T>
+    ): ArrayList<T>? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(key, clazz)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableArrayListExtra(key)
+        }
+    }
+
+    inner class StudyFeyAndroidBridge {
+
+        @JavascriptInterface
+        fun isAvailable(): Boolean = true
+
+        @JavascriptInterface
+        fun notifyWebReady() {
+            isWebReady = true
+            val queued: List<PendingImport>
+            synchronized(pendingImports) {
+                queued = pendingImports.toList()
+                pendingImports.clear()
+            }
+            if (queued.isNotEmpty()) {
+                runOnUiThread {
+                    queued.forEach { item ->
+                        val payload = item.toJson().toString()
+                        webView.evaluateJavascript(
+                            "window.dispatchEvent(new CustomEvent('studyfey-incoming-file', { detail: $payload }));",
+                            null
+                        )
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun consumePendingImports(): String {
+            val arr = JSONArray()
+            synchronized(pendingImports) {
+                pendingImports.forEach { arr.put(it.toJson()) }
+                pendingImports.clear()
+            }
+            isWebReady = true
+            return arr.toString()
+        }
+
+        @JavascriptInterface
+        fun cleanupIncomingFile(id: String) {
+            val file = incomingFileMap.remove(id)
+            file?.delete()
+        }
+
+        @JavascriptInterface
+        fun startExport(fileName: String, mimeType: String): String {
+            val token = UUID.randomUUID().toString().replace("-", "").take(12)
+            val safeName = fileName.trim().ifEmpty { "studyfey_export.txt" }
+            val normalizedMime = normalizeExportMimeType(safeName, mimeType)
+            val tempFile = File(exportStagingDir, "export_${token}.tmp")
+            if (tempFile.exists()) tempFile.delete()
+            tempFile.createNewFile()
+            stagedExports[token] = StagedExport(
+                token = token,
+                fileName = safeName,
+                mimeType = normalizedMime,
+                tempFile = tempFile
+            )
+            return token
+        }
+
+        @JavascriptInterface
+        fun appendExportChunk(token: String, base64Chunk: String): Boolean {
+            val staged = stagedExports[token] ?: return false
+            return try {
+                val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+                FileOutputStream(staged.tempFile, true).use { out ->
+                    out.write(bytes)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun finishExport(token: String): Boolean {
+            val staged = stagedExports[token] ?: return false
+            runOnUiThread {
+                activeExportToken = token
+                val createIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = staged.mimeType
+                    putExtra(Intent.EXTRA_TITLE, staged.fileName)
+                }
+                try {
+                    createDocumentLauncher.launch(createIntent)
+                } catch (e: Exception) {
+                    activeExportToken = null
+                    stagedExports.remove(token)?.tempFile?.delete()
+                    dispatchExportResultToWeb(
+                        token = token,
+                        success = false,
+                        cancelled = false,
+                        fileName = staged.fileName,
+                        error = e.message ?: "Unable to open Save dialog."
+                    )
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun cancelExport(token: String) {
+            stagedExports.remove(token)?.tempFile?.delete()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        ioExecutor.shutdownNow()
         webView.destroy()
     }
 }

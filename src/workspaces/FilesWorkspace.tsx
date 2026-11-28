@@ -29,6 +29,8 @@ import {
   BookOpen,
   FileCode2,
   Infinity as InfinityIcon,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import { db } from '../db';
 import type {
@@ -54,6 +56,7 @@ import {
   exportNoteAsText,
   importExternalStudyFile,
 } from '../utils/fileExport';
+import { saveDataUrlToDevice } from '../utils/nativeBridge';
 import { NewNoteModal, type NewNoteConfig } from '../components/NewNoteModal';
 
 interface FilesWorkspaceProps {
@@ -108,6 +111,15 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const [isNotebookMenuOpen, setIsNotebookMenuOpen] = useState(false);
   const [isAttachmentsOpen, setIsAttachmentsOpen] = useState(false);
   const [feyNotice, setFeyNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+
+  // Collapsible File Vault left sidebar for wider writing & typing canvas
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem('studyfey_files_sidebar_collapsed') === 'true';
+  });
+
+  useEffect(() => {
+    localStorage.setItem('studyfey_files_sidebar_collapsed', String(isSidebarCollapsed));
+  }, [isSidebarCollapsed]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const notebookMenuRef = useRef<HTMLDivElement | null>(null);
@@ -357,18 +369,21 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     setIsExportMenuOpen(false);
     setIsNotebookMenuOpen(false);
     try {
+      let res: { saved: boolean; cancelled?: boolean } = { saved: true };
       if (format === 'md') {
-        exportNoteAsMarkdown(snapshot);
+        res = await exportNoteAsMarkdown(snapshot);
       } else if (format === 'txt') {
-        exportNoteAsText(snapshot);
+        res = await exportNoteAsText(snapshot);
       } else if (format === 'html') {
-        exportNoteAsHtml(snapshot);
+        res = await exportNoteAsHtml(snapshot);
       } else if (format === 'pdf') {
-        await exportNoteAsPdf(snapshot);
+        res = await exportNoteAsPdf(snapshot);
       } else if (format === 'epub') {
-        await exportNoteAsEpub(snapshot);
+        res = await exportNoteAsEpub(snapshot);
       }
-      showFeyNotice(`Exported "${snapshot.title || 'note'}.${format}" successfully.`, 'success');
+      if (!res.cancelled) {
+        showFeyNotice(`Exported "${snapshot.title || 'note'}.${format}" successfully.`, 'success');
+      }
     } catch (err) {
       showFeyNotice(`Export to .${format} failed: ${(err as Error).message}`, 'error');
     }
@@ -394,11 +409,12 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     setNotes((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
   };
 
-  const handleDownloadAttachment = (att: NoteAttachment) => {
-    const a = document.createElement('a');
-    a.href = att.dataUrl;
-    a.download = att.name;
-    a.click();
+  const handleDownloadAttachment = async (att: NoteAttachment) => {
+    try {
+      await saveDataUrlToDevice(att.dataUrl, att.name);
+    } catch (err) {
+      showFeyNotice(`Download failed: ${(err as Error).message}`, 'error');
+    }
   };
 
   // Export complete notebook state into downloadable .fey JSON file
@@ -411,8 +427,10 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
       const safeName = (noteTitle || selectedNote.title || 'notebook')
         .replace(/[^a-z0-9_-]/gi, '_')
         .toLowerCase();
-      downloadFeyFile(bundle, `${safeName}.fey`);
-      showFeyNotice(`Exported "${noteTitle || selectedNote.title}.fey" backup.`, 'success');
+      const res = await downloadFeyFile(bundle, `${safeName}.fey`);
+      if (!res.cancelled) {
+        showFeyNotice(`Exported "${noteTitle || selectedNote.title}.fey" backup.`, 'success');
+      }
     } catch (err) {
       showFeyNotice('Export failed: ' + (err as Error).message, 'error');
     }
@@ -457,7 +475,17 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
 
   return (
     <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden">
-      {/* File Tree Left Sidebar */}
+      {/* Hidden multi-format file import input */}
+      <input
+        ref={feyImportInputRef}
+        type="file"
+        accept=".pdf,.epub,.txt,.md,.markdown,.html,.htm,.fey,.json,application/pdf,application/epub+zip,text/plain,text/markdown,text/html,application/json"
+        onChange={handleImportExternalFile}
+        className="hidden"
+      />
+
+      {/* Collapsible File Tree Left Sidebar */}
+      {!isSidebarCollapsed && (
       <aside className="w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full flex-shrink-0 select-none">
         {/* Search & Actions Header */}
         <div className="p-3 border-b border-oled-border space-y-2">
@@ -498,18 +526,18 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
               >
                 <FilePlus className="w-4 h-4" />
               </button>
+              <button
+                type="button"
+                onClick={() => setIsSidebarCollapsed(true)}
+                className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition"
+                title="Collapse File Vault Sidebar"
+                aria-label="Collapse File Vault Sidebar"
+              >
+                <PanelLeftClose className="w-4 h-4" />
+              </button>
             </div>
           </div>
         </div>
-
-        {/* Hidden multi-format file import input */}
-        <input
-          ref={feyImportInputRef}
-          type="file"
-          accept=".pdf,.epub,.txt,.md,.markdown,.html,.htm,.fey,.json,application/pdf,application/epub+zip,text/plain,text/markdown,text/html,application/json"
-          onChange={handleImportExternalFile}
-          className="hidden"
-        />
 
         {/* Inline Folder Creation */}
         {isCreatingFolder && (
@@ -673,20 +701,40 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           )}
         </div>
       </aside>
+      )}
 
       {/* Main Studio Area */}
       {selectedNote ? (
         <main className="flex-1 flex flex-col h-full overflow-hidden bg-oled-bg">
           {/* Top Note Studio Header */}
           <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-oled-panel border-b border-oled-border">
-            {/* Note Title Input */}
-            <input
-              type="text"
-              value={noteTitle}
-              onChange={(e) => setNoteTitle(e.target.value)}
-              placeholder="Note Title..."
-              className="bg-transparent text-base sm:text-lg font-bold text-white focus:outline-none focus:ring-1 focus:ring-brand-500 rounded px-1.5 py-0.5 flex-1 min-w-[150px]"
-            />
+            {/* Sidebar Collapse / Expand Toggle + Note Title Input */}
+            <div className="flex items-center gap-2 flex-1 min-w-[170px]">
+              <button
+                type="button"
+                onClick={() => setIsSidebarCollapsed((prev) => !prev)}
+                className={`p-1.5 rounded-lg border transition flex-shrink-0 ${
+                  isSidebarCollapsed
+                    ? 'bg-brand-500/15 border-brand-500/30 text-brand-300 hover:bg-brand-500/25'
+                    : 'border-transparent text-oled-muted hover:text-white hover:bg-oled-hover'
+                }`}
+                title={isSidebarCollapsed ? 'Show File Vault Sidebar' : 'Hide File Vault Sidebar for Wider Workspace'}
+                aria-label={isSidebarCollapsed ? 'Show File Vault Sidebar' : 'Hide File Vault Sidebar'}
+              >
+                {isSidebarCollapsed ? (
+                  <PanelLeftOpen className="w-4 h-4" />
+                ) : (
+                  <PanelLeftClose className="w-4 h-4" />
+                )}
+              </button>
+              <input
+                type="text"
+                value={noteTitle}
+                onChange={(e) => setNoteTitle(e.target.value)}
+                placeholder="Note Title..."
+                className="bg-transparent text-base sm:text-lg font-bold text-white focus:outline-none focus:ring-1 focus:ring-brand-500 rounded px-1.5 py-0.5 flex-1 min-w-[120px]"
+              />
+            </div>
 
             {/* View Mode Switcher */}
             <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border">
@@ -1135,7 +1183,18 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           </div>
         </main>
       ) : (
-        <main className="flex-1 flex flex-col items-center justify-center text-center p-8 text-oled-muted">
+        <main className="flex-1 flex flex-col items-center justify-center text-center p-8 text-oled-muted relative">
+          {isSidebarCollapsed && (
+            <button
+              type="button"
+              onClick={() => setIsSidebarCollapsed(false)}
+              className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-oled-panel border border-oled-border text-xs text-brand-300 hover:bg-oled-hover transition"
+              title="Show File Vault Sidebar"
+            >
+              <PanelLeftOpen className="w-4 h-4" />
+              <span>Show Vault</span>
+            </button>
+          )}
           <FileText className="w-12 h-12 text-zinc-700 mb-3" />
           <h3 className="text-base font-semibold text-zinc-400">No Note Selected</h3>
           <p className="text-xs text-zinc-500 mt-1 max-w-xs">

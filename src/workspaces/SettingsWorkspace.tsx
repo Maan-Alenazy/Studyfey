@@ -201,14 +201,16 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   const handleExportVault = async () => {
     try {
       const vaultBundle = await serializeVaultToFeyBundle();
-      downloadFeyFile(
+      const res = await downloadFeyFile(
         vaultBundle,
         `studyfey-vault-backup-${new Date().toISOString().slice(0, 10)}.fey`
       );
-      setStatusMessage({
-        text: 'Full Vault .fey backup exported successfully!',
-        type: 'success',
-      });
+      if (!res.cancelled) {
+        setStatusMessage({
+          text: 'Full Vault .fey backup exported successfully!',
+          type: 'success',
+        });
+      }
     } catch (err) {
       setStatusMessage({
         text: 'Failed to export vault: ' + (err as Error).message,

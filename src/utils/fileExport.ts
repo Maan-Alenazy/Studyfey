@@ -11,6 +11,7 @@ import {
   loadNoteDefaults,
   PAGE_DIMENSIONS,
 } from './noteDefaults';
+import { saveBlobToDevice } from './nativeBridge';
 
 function sanitizeFilename(name: string, fallback = 'studyfey_file'): string {
   const clean = (name || fallback)
@@ -22,14 +23,7 @@ function sanitizeFilename(name: string, fallback = 'studyfey_file'): string {
 }
 
 function triggerBlobDownload(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return saveBlobToDevice(blob, filename);
 }
 
 function escapeXml(str: string): string {
@@ -455,7 +449,7 @@ export function exportNoteAsMarkdown(note: Pick<Note, 'title' | 'content'>) {
   const blob = new Blob([note.content || ''], {
     type: 'text/markdown;charset=utf-8',
   });
-  triggerBlobDownload(blob, `${sanitizeFilename(note.title, 'note')}.md`);
+  return triggerBlobDownload(blob, `${sanitizeFilename(note.title, 'note')}.md`);
 }
 
 export function exportNoteAsText(note: Pick<Note, 'title' | 'content'>) {
@@ -463,7 +457,7 @@ export function exportNoteAsText(note: Pick<Note, 'title' | 'content'>) {
     Math.min(60, (note.title || 'Untitled Note').length)
   )}\n\n${stripMarkdownToPlainText(note.content || '')}\n`;
   const blob = new Blob([plain], { type: 'text/plain;charset=utf-8' });
-  triggerBlobDownload(blob, `${sanitizeFilename(note.title, 'note')}.txt`);
+  return triggerBlobDownload(blob, `${sanitizeFilename(note.title, 'note')}.txt`);
 }
 
 export function exportNoteAsHtml(note: Pick<Note, 'title' | 'content'>) {
@@ -492,7 +486,7 @@ ${paragraphs}
 </html>`;
 
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-  triggerBlobDownload(blob, `${sanitizeFilename(note.title, 'note')}.html`);
+  return triggerBlobDownload(blob, `${sanitizeFilename(note.title, 'note')}.html`);
 }
 
 export async function exportNoteAsPdf(note: Note, strokes?: Stroke[]) {
@@ -516,7 +510,7 @@ export async function exportNoteAsPdf(note: Note, strokes?: Stroke[]) {
   }
 
   const pdfBlob = buildPdfBlobFromCanvases(canvases);
-  triggerBlobDownload(pdfBlob, `${sanitizeFilename(note.title, 'note')}.pdf`);
+  return await triggerBlobDownload(pdfBlob, `${sanitizeFilename(note.title, 'note')}.pdf`);
 }
 
 export async function exportNoteAsEpub(note: Note, strokes?: Stroke[]) {
@@ -636,7 +630,7 @@ ${imageManifestItems.join('\n')}
     type: 'blob',
     mimeType: 'application/epub+zip',
   });
-  triggerBlobDownload(blob, `${sanitizeFilename(title, 'note')}.epub`);
+  return await triggerBlobDownload(blob, `${sanitizeFilename(title, 'note')}.epub`);
 }
 
 /**
@@ -650,8 +644,7 @@ export function exportBookFile(book: Book) {
       book.type === 'pdf' ? 'application/pdf' : 'application/epub+zip';
     const bytes = dataUrlToUint8Array(book.contentOrData);
     const blob = new Blob([bytes as BlobPart], { type: mime });
-    triggerBlobDownload(blob, `${baseName}.${book.type}`);
-    return;
+    return triggerBlobDownload(blob, `${baseName}.${book.type}`);
   }
 
   const mime =
@@ -659,7 +652,7 @@ export function exportBookFile(book: Book) {
       ? 'text/markdown;charset=utf-8'
       : 'text/plain;charset=utf-8';
   const blob = new Blob([book.contentOrData || ''], { type: mime });
-  triggerBlobDownload(blob, `${baseName}.${book.type}`);
+  return triggerBlobDownload(blob, `${baseName}.${book.type}`);
 }
 
 export function exportBookHighlights(book: Book, format: 'md' | 'txt' = 'md') {
@@ -710,7 +703,7 @@ export function exportBookHighlights(book: Book, format: 'md' | 'txt' = 'md') {
         ? 'text/markdown;charset=utf-8'
         : 'text/plain;charset=utf-8',
   });
-  triggerBlobDownload(
+  return triggerBlobDownload(
     blob,
     `${sanitizeFilename(book.title, 'book')}_highlights.${format}`
   );

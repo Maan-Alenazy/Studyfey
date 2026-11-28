@@ -24,6 +24,9 @@ import {
   ChevronUp,
   ChevronDown,
   FilePlus,
+  Lasso,
+  Copy,
+  X,
 } from 'lucide-react';
 import { db } from '../db';
 import type {
@@ -53,6 +56,16 @@ import {
   PAGE_TOP_MARGIN,
 } from '../utils/noteDefaults';
 import {
+  clampPointToRect,
+  doesSegmentIntersectStroke,
+  findContainingPageRect,
+  getStrokesSelectionBounds,
+  isStrokeSelectedByLasso,
+  translateStroke,
+  type PageRect,
+} from '../utils/lassoGeometry';
+import { saveDataUrlToDevice } from '../utils/nativeBridge';
+import {
   HideTapeOverlay,
   type HideTapeInteractionMode,
 } from '../components/HideTapeOverlay';
@@ -79,7 +92,15 @@ type CanvasTool =
   | 'pencil'
   | 'highlighter'
   | 'eraser'
+  | 'lasso'
   | 'hidetape';
+
+type EraserMode = 'partial' | 'stroke';
+
+type CanvasHistoryEntry =
+  | { type: 'add'; strokes: Stroke[] }
+  | { type: 'remove'; strokes: Stroke[] }
+  | { type: 'replace'; before: Stroke[]; after: Stroke[] };
 
 const DEFAULT_INK_COLOR = '#06b6d4';
 const DEFAULT_HIGHLIGHTER_COLOR = '#facc15';
@@ -103,6 +124,7 @@ const DEFAULT_HIGHLIGHTER_SWATCHES = [
 ];
 
 const LS_STYLUS_ONLY = 'studyfey_stylus_only';
+const LS_ERASER_MODE = 'studyfey_eraser_mode';
 const LS_INK_COLOR = 'studyfey_ink_color';
 const LS_HIGHLIGHTER_COLOR = 'studyfey_highlighter_color';
 const LS_INK_SWATCHES = 'studyfey_ink_swatches';
@@ -160,6 +182,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   const inkLayerRef = useRef<HTMLCanvasElement | null>(null);
 
   const [activeTool, setActiveTool] = useState<CanvasTool>('ballpoint');
+  const [eraserMode, setEraserMode] = useState<EraserMode>(() => {
+    if (typeof localStorage === 'undefined') return 'partial';
+    return localStorage.getItem(LS_ERASER_MODE) === 'stroke' ? 'stroke' : 'partial';
+  });
   const lastWritingToolRef = useRef<'ballpoint' | 'fountain' | 'pencil'>('ballpoint');
 
   // True Palm Rejection & Touch Lock — enabled by default
@@ -184,7 +210,33 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
   const [strokeSize, setStrokeSize] = useState<number>(3);
   const [strokes, setStrokes] = useState<Stroke[]>([]);
-  const [undoStack, setUndoStack] = useState<Stroke[]>([]);
+  const strokesRef = useRef<Stroke[]>([]);
+  const [historyUndoStack, setHistoryUndoStack] = useState<CanvasHistoryEntry[]>([]);
+  const [historyRedoStack, setHistoryRedoStack] = useState<CanvasHistoryEntry[]>([]);
+
+  // Lasso selection state
+  const [selectedStrokeIds, setSelectedStrokeIds] = useState<Set<string>>(() => new Set());
+  const selectedStrokeIdsRef = useRef<Set<string>>(new Set());
+  const lassoPathRef = useRef<Array<{ x: number; y: number }>>([]);
+  const lassoDragStartRef = useRef<{
+    worldX: number;
+    worldY: number;
+    initialStrokes: Stroke[];
+  } | null>(null);
+  const lassoDragDeltaRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+
+  // Stroke Eraser state
+  const strokeEraserLastWorldRef = useRef<{ x: number; y: number } | null>(null);
+  const strokeEraserCursorRef = useRef<{ x: number; y: number } | null>(null);
+  const strokeEraserErasedRef = useRef<Stroke[]>([]);
+
+  // Active page bounds lock for Normal Paged Notes
+  const activeStrokePageRectRef = useRef<PageRect | null>(null);
+
+  // Auto-add page feedback toast & cooldown
+  const [autoPageToast, setAutoPageToast] = useState<string | null>(null);
+  const lastAutoAddPageTimeRef = useRef<number>(0);
+  const autoPageToastTimerRef = useRef<number | null>(null);
 
   // Hide Tape state
   const [hideTapeBoxes, setHideTapeBoxes] = useState<HideTapeRegion[]>([]);
@@ -212,8 +264,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   const currentPointsRef = useRef<StrokePoint[]>([]);
   const tapeDragStartRef = useRef<{ x: number; y: number } | null>(null);
 
-  // Touch & middle-mouse pan/pinch tracking
+  // Touch & middle-mouse pan/pinch tracking (1-finger scroll + 2-finger pinch/pan)
   const navPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const singleTouchLastRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const mousePanPointerIdRef = useRef<number | null>(null);
   const mousePanLastRef = useRef<{ x: number; y: number } | null>(null);
   const pinchStartRef = useRef<{
@@ -222,6 +275,22 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     midWorldX: number;
     midWorldY: number;
   } | null>(null);
+
+  useEffect(() => {
+    strokesRef.current = strokes;
+  }, [strokes]);
+
+  useEffect(() => {
+    selectedStrokeIdsRef.current = selectedStrokeIds;
+  }, [selectedStrokeIds]);
+
+  useEffect(() => {
+    return () => {
+      if (autoPageToastTimerRef.current) {
+        window.clearTimeout(autoPageToastTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeColorGroup: ColorTargetGroup =
     activeTool === 'highlighter' ? 'highlighter' : 'ink';
@@ -271,7 +340,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         ]);
         if (isMounted) {
           setStrokes(loadedStrokes);
-          setUndoStack([]);
+          strokesRef.current = loadedStrokes;
+          setHistoryUndoStack([]);
+          setHistoryRedoStack([]);
+          setSelectedStrokeIds(new Set());
           setHideTapeBoxes(loadedBoxes);
         }
       } catch (err) {
@@ -421,6 +493,115 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     [canvasMode, pageBackground, pageSize, paperType, safePageCount]
   );
 
+  // Apply a clipping path covering all valid pages in 'paged' mode so ink NEVER bleeds outside page edges
+  const applyPagedClipIfNeeded = useCallback(
+    (ctx: CanvasRenderingContext2D, dpr: number, cam: CameraState) => {
+      if (canvasMode !== 'paged') return;
+      ctx.setTransform(
+        dpr * cam.zoom,
+        0,
+        0,
+        dpr * cam.zoom,
+        cam.x * dpr,
+        cam.y * dpr
+      );
+      ctx.beginPath();
+      for (let i = 0; i < safePageCount; i++) {
+        const p = getPageRect(i, pageSize);
+        ctx.rect(p.x, p.y, p.width, p.height);
+      }
+      ctx.clip();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    },
+    [canvasMode, pageSize, safePageCount]
+  );
+
+  // Draw Lasso selection bounding box, active freeform lasso polygon, and stroke eraser ring overlay
+  const drawToolOverlays = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      dpr: number,
+      cam: CameraState,
+      strokeList: Stroke[]
+    ) => {
+      const selIds = selectedStrokeIdsRef.current;
+      const dragDelta = lassoDragDeltaRef.current;
+      const lassoPts = lassoPathRef.current;
+      const eraserCursor = strokeEraserCursorRef.current;
+
+      ctx.save();
+      ctx.setTransform(
+        dpr * cam.zoom,
+        0,
+        0,
+        dpr * cam.zoom,
+        cam.x * dpr,
+        cam.y * dpr
+      );
+
+      // 1. Active Lasso Freeform Polygon
+      if (lassoPts.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(lassoPts[0].x, lassoPts[0].y);
+        for (let i = 1; i < lassoPts.length; i++) {
+          ctx.lineTo(lassoPts[i].x, lassoPts[i].y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(6, 182, 212, 0.12)';
+        ctx.fill();
+        ctx.strokeStyle = '#06b6d4';
+        ctx.lineWidth = 2 / Math.max(0.4, cam.zoom);
+        ctx.setLineDash([6 / cam.zoom, 4 / cam.zoom]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // 2. Selected Strokes Bounding Box
+      if (selIds.size > 0) {
+        const bounds = getStrokesSelectionBounds(strokeList, selIds);
+        if (bounds) {
+          const x = bounds.minX + dragDelta.dx;
+          const y = bounds.minY + dragDelta.dy;
+          const w = bounds.maxX - bounds.minX;
+          const h = bounds.maxY - bounds.minY;
+
+          ctx.fillStyle = 'rgba(6, 182, 212, 0.08)';
+          ctx.fillRect(x, y, w, h);
+          ctx.strokeStyle = '#22d3ee';
+          ctx.lineWidth = 1.75 / Math.max(0.4, cam.zoom);
+          ctx.setLineDash([7 / cam.zoom, 4 / cam.zoom]);
+          ctx.strokeRect(x, y, w, h);
+          ctx.setLineDash([]);
+
+          // Corner handles
+          const hs = 5 / Math.max(0.5, cam.zoom);
+          ctx.fillStyle = '#06b6d4';
+          ctx.fillRect(x - hs / 2, y - hs / 2, hs, hs);
+          ctx.fillRect(x + w - hs / 2, y - hs / 2, hs, hs);
+          ctx.fillRect(x - hs / 2, y + h - hs / 2, hs, hs);
+          ctx.fillRect(x + w - hs / 2, y + h - hs / 2, hs, hs);
+        }
+      }
+
+      // 3. Stroke Eraser active cursor indicator ring
+      if (eraserCursor) {
+        const r = Math.max(8, strokeSize * 2.5);
+        ctx.beginPath();
+        ctx.arc(eraserCursor.x, eraserCursor.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.14)';
+        ctx.fill();
+        ctx.strokeStyle = '#fb7185';
+        ctx.lineWidth = 1.6 / Math.max(0.4, cam.zoom);
+        ctx.setLineDash([4 / cam.zoom, 3 / cam.zoom]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      ctx.restore();
+    },
+    [strokeSize]
+  );
+
   // Redraw visible strokes using viewport culling + layered highlighter/ink compositing
   const redrawAll = useCallback(
     (strokeList: Stroke[], cam: CameraState) => {
@@ -466,30 +647,44 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       // Compute visible world-space bounds for culling
       const viewBounds = getViewportBounds(viewWidth, viewHeight, cam);
+      const selIds = selectedStrokeIdsRef.current;
+      const dragDelta = lassoDragDeltaRef.current;
+      const isDraggingSelection = Boolean(lassoDragStartRef.current) && (dragDelta.dx !== 0 || dragDelta.dy !== 0);
 
       for (const stroke of strokeList) {
         if (!stroke.points || stroke.points.length < 2) continue;
-        const bbox = getStrokeBoundingBox(stroke);
+        const renderTarget =
+          isDraggingSelection && selIds.has(stroke.id)
+            ? translateStroke(stroke, dragDelta.dx, dragDelta.dy)
+            : stroke;
+
+        const bbox = getStrokeBoundingBox(renderTarget);
         if (!intersectsBoundingBox(bbox, viewBounds)) continue;
 
-        if (stroke.tool === 'highlighter') {
-          renderSingleStroke(hCtx, stroke, { taperEnd: true });
-        } else if (stroke.tool === 'eraser') {
-          renderSingleStroke(hCtx, stroke);
-          renderSingleStroke(iCtx, stroke);
+        if (renderTarget.tool === 'highlighter') {
+          renderSingleStroke(hCtx, renderTarget, { taperEnd: true });
+        } else if (renderTarget.tool === 'eraser') {
+          renderSingleStroke(hCtx, renderTarget);
+          renderSingleStroke(iCtx, renderTarget);
         } else {
-          renderSingleStroke(iCtx, stroke, { taperEnd: true });
+          renderSingleStroke(iCtx, renderTarget, { taperEnd: true });
         }
       }
 
-      // Composite paged sheets first (when paged), then highlight layer, then crisp ink layer on top
+      // Composite paged sheets first (when paged), then clipped highlight & ink layers, then tool overlays
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       drawPagedSheets(ctx, dpr, cam, viewWidth, viewHeight);
+
+      ctx.save();
+      applyPagedClipIfNeeded(ctx, dpr, cam);
       ctx.drawImage(layers.highlightCanvas, 0, 0);
       ctx.drawImage(layers.inkCanvas, 0, 0);
+      ctx.restore();
+
+      drawToolOverlays(ctx, dpr, cam, strokeList);
     },
-    [ensureLayerBuffers, drawPagedSheets]
+    [ensureLayerBuffers, drawPagedSheets, applyPagedClipIfNeeded, drawToolOverlays]
   );
 
   // Render active in-progress stroke over cached layers for zero-jitter smooth live ink
@@ -508,52 +703,74 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       const viewHeight = canvas.height / dpr;
       const pts = currentPointsRef.current;
       const tool: StrokeTool =
-        activeTool === 'hidetape' ? lastWritingToolRef.current : activeTool;
+        activeTool === 'hidetape' || activeTool === 'lasso'
+          ? lastWritingToolRef.current
+          : activeTool;
 
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       drawPagedSheets(ctx, dpr, cam, viewWidth, viewHeight);
 
-      if (tool === 'highlighter') {
-        ctx.drawImage(layers.highlightCanvas, 0, 0);
-        if (pts.length >= 2) {
-          ctx.setTransform(
-            dpr * cam.zoom,
-            0,
-            0,
-            dpr * cam.zoom,
-            cam.x * dpr,
-            cam.y * dpr
-          );
-          renderSingleStroke(
-            ctx,
-            { points: pts, tool: 'highlighter', color: currentColor, size: strokeSize },
-            { taperEnd: false }
-          );
-          ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.save();
+      applyPagedClipIfNeeded(ctx, dpr, cam);
+
+      if (activeTool !== 'lasso' && !(activeTool === 'eraser' && eraserMode === 'stroke')) {
+        if (tool === 'highlighter') {
+          ctx.drawImage(layers.highlightCanvas, 0, 0);
+          if (pts.length >= 2) {
+            ctx.setTransform(
+              dpr * cam.zoom,
+              0,
+              0,
+              dpr * cam.zoom,
+              cam.x * dpr,
+              cam.y * dpr
+            );
+            renderSingleStroke(
+              ctx,
+              { points: pts, tool: 'highlighter', color: currentColor, size: strokeSize },
+              { taperEnd: false }
+            );
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+          }
+          ctx.drawImage(layers.inkCanvas, 0, 0);
+        } else {
+          ctx.drawImage(layers.highlightCanvas, 0, 0);
+          ctx.drawImage(layers.inkCanvas, 0, 0);
+          if (pts.length >= 2) {
+            ctx.setTransform(
+              dpr * cam.zoom,
+              0,
+              0,
+              dpr * cam.zoom,
+              cam.x * dpr,
+              cam.y * dpr
+            );
+            renderSingleStroke(
+              ctx,
+              { points: pts, tool, color: currentColor, size: strokeSize },
+              { taperEnd: false }
+            );
+          }
         }
-        ctx.drawImage(layers.inkCanvas, 0, 0);
       } else {
         ctx.drawImage(layers.highlightCanvas, 0, 0);
         ctx.drawImage(layers.inkCanvas, 0, 0);
-        if (pts.length >= 2) {
-          ctx.setTransform(
-            dpr * cam.zoom,
-            0,
-            0,
-            dpr * cam.zoom,
-            cam.x * dpr,
-            cam.y * dpr
-          );
-          renderSingleStroke(
-            ctx,
-            { points: pts, tool, color: currentColor, size: strokeSize },
-            { taperEnd: false }
-          );
-        }
       }
+
+      ctx.restore();
+      drawToolOverlays(ctx, dpr, cam, strokesRef.current);
     },
-    [activeTool, currentColor, drawPagedSheets, ensureLayerBuffers, strokeSize]
+    [
+      activeTool,
+      eraserMode,
+      currentColor,
+      drawPagedSheets,
+      applyPagedClipIfNeeded,
+      drawToolOverlays,
+      ensureLayerBuffers,
+      strokeSize,
+    ]
   );
 
   // Adjust canvas size to container
@@ -570,8 +787,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     canvas.width = Math.max(1, Math.round(rect.width * dpr));
     canvas.height = Math.max(1, Math.round(rect.height * dpr));
 
-    redrawAll(strokes, cameraRef.current);
-  }, [strokes, redrawAll]);
+    redrawAll(strokesRef.current, cameraRef.current);
+  }, [redrawAll]);
 
   useEffect(() => {
     resizeCanvas();
@@ -581,7 +798,35 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
   useEffect(() => {
     redrawAll(strokes, camera);
-  }, [strokes, camera, redrawAll]);
+  }, [strokes, camera, selectedStrokeIds, redrawAll]);
+
+  // Auto-add a new page in Normal Notes mode when the user scrolls down far enough past the last page (StarNote style)
+  const maybeAutoAddPage = useCallback(
+    (nextCam: CameraState, scrollingDown: boolean) => {
+      if (canvasMode !== 'paged' || !onChangePageCount || !scrollingDown) return;
+      const now = Date.now();
+      if (now - lastAutoAddPageTimeRef.current < 750) return;
+
+      const areaHeight = canvasAreaRef.current?.clientHeight || 600;
+      const lastPage = getPageRect(safePageCount - 1, pageSize);
+      const lastPageBottomScreenY =
+        (lastPage.y + lastPage.height) * nextCam.zoom + nextCam.y;
+
+      if (lastPageBottomScreenY < areaHeight - 75) {
+        lastAutoAddPageTimeRef.current = now;
+        const nextCount = safePageCount + 1;
+        onChangePageCount(nextCount);
+        setAutoPageToast(`Page ${nextCount} added`);
+        if (autoPageToastTimerRef.current) {
+          window.clearTimeout(autoPageToastTimerRef.current);
+        }
+        autoPageToastTimerRef.current = window.setTimeout(() => {
+          setAutoPageToast(null);
+        }, 1800);
+      }
+    },
+    [canvasMode, onChangePageCount, pageSize, safePageCount]
+  );
 
   // Helper to update Hide Tape boxes and auto-sync SM-2 occlusion flashcards
   const persistHideTapeBoxes = useCallback(
@@ -596,7 +841,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     [noteId]
   );
 
-  // Track 2-finger pinch / pan touch pointers
+  // Track 1-finger scroll & 2-finger pinch/pan touch pointers
   const registerTouchNavPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -606,7 +851,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     navPointersRef.current.set(e.pointerId, { x: sx, y: sy });
 
-    if (navPointersRef.current.size === 2) {
+    if (navPointersRef.current.size === 1) {
+      singleTouchLastRef.current = { pointerId: e.pointerId, x: sx, y: sy };
+      pinchStartRef.current = null;
+    } else if (navPointersRef.current.size === 2) {
+      singleTouchLastRef.current = null;
       const pts = Array.from(navPointersRef.current.values());
       const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
       const midScreenX = (pts[0].x + pts[1].x) / 2;
@@ -622,7 +871,46 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   };
 
-  // Pointer Handlers with True Palm Rejection, Stylus-Only Lock, and 2-Finger Pinch/Pan
+  // Stroke Eraser sweep helper: deletes any stroke intersected by segment (x1,y1)->(x2,y2)
+  const sweepStrokeEraser = useCallback(
+    (x1: number, y1: number, x2: number, y2: number) => {
+      const eraserRadius = Math.max(8, strokeSize * 2.5);
+      const current = strokesRef.current;
+      const hitStrokes: Stroke[] = [];
+
+      for (const s of current) {
+        if (doesSegmentIntersectStroke(x1, y1, x2, y2, s, eraserRadius)) {
+          hitStrokes.push(s);
+        }
+      }
+
+      if (hitStrokes.length > 0) {
+        const hitIds = new Set(hitStrokes.map((s) => s.id));
+        const remaining = current.filter((s) => !hitIds.has(s.id));
+        strokesRef.current = remaining;
+        setStrokes(remaining);
+        strokeEraserErasedRef.current.push(...hitStrokes);
+
+        if (selectedStrokeIdsRef.current.size > 0) {
+          setSelectedStrokeIds((prev) => {
+            const next = new Set(prev);
+            hitIds.forEach((id) => next.delete(id));
+            return next;
+          });
+        }
+
+        db.strokes.bulkDelete(Array.from(hitIds)).catch((err) => {
+          console.warn('Failed to stroke-erase strokes:', err);
+        });
+        redrawAll(remaining, cameraRef.current);
+      } else {
+        renderLiveFrame(cameraRef.current);
+      }
+    },
+    [redrawAll, renderLiveFrame, strokeSize]
+  );
+
+  // Pointer Handlers with True Palm Rejection, 1-Finger Scroll, 2-Finger Pinch/Pan, Page Bounds, Lasso & 2-Mode Eraser
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -632,7 +920,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // 2. Ignore stray touch touches while an active stylus stroke is in progress
+    // 2. Ignore stray touch events while an active stylus stroke is in progress
     if (e.pointerType === 'touch' && activePenPointerIdRef.current !== null) {
       return;
     }
@@ -654,31 +942,36 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       }
     }
 
-    // 4. Handle Touch Events: allow 2-finger pinch/pan while keeping single-finger/palm blocked when Stylus Only is ON
+    // 4. Touch Events:
+    //    - In Stylus Only Mode: 1-finger touch scrolls/pans smoothly AND 2-finger pinch/zooms (never draws ink!)
+    //    - When Stylus Only is OFF: 1-finger draws, landing a 2nd finger cancels drawing and starts 2-finger pinch/pan
     if (e.pointerType === 'touch') {
       if (stylusOnlyMode) {
-        // Strictly ignore non-pen drawing; only register touch for 2-finger pinch/pan navigation
         canvas.setPointerCapture(e.pointerId);
         registerTouchNavPointer(e);
         return;
       }
 
-      // Even when Stylus Only is OFF, landing a 2nd finger cancels drawing and starts 2-finger pinch/pan
       if (navPointersRef.current.size >= 1) {
         if (isDrawingRef.current) {
           isDrawingRef.current = false;
           activeDrawPointerIdRef.current = null;
+          activeStrokePageRectRef.current = null;
           currentPointsRef.current = [];
           tapeDragStartRef.current = null;
+          lassoPathRef.current = [];
+          lassoDragStartRef.current = null;
+          lassoDragDeltaRef.current = { dx: 0, dy: 0 };
+          strokeEraserLastWorldRef.current = null;
+          strokeEraserCursorRef.current = null;
           setDraftTapeBox(null);
-          redrawAll(strokes, cameraRef.current);
+          redrawAll(strokesRef.current, cameraRef.current);
         }
         canvas.setPointerCapture(e.pointerId);
         registerTouchNavPointer(e);
         return;
       }
 
-      // Track first finger in case a 2nd finger lands right after
       const rect = canvas.getBoundingClientRect();
       navPointersRef.current.set(e.pointerId, {
         x: e.clientX - rect.left,
@@ -695,12 +988,84 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       activePenPointerIdRef.current = e.pointerId;
     }
 
-    canvas.setPointerCapture(e.pointerId);
     const rect = canvas.getBoundingClientRect();
     const screenX = e.clientX - rect.left;
     const screenY = e.clientY - rect.top;
     const world = screenToWorld(screenX, screenY, cameraRef.current);
 
+    // 6. Lasso Tool (StarNote style): drag inside selection box to move, or draw freeform loop to select strokes
+    if (activeTool === 'lasso') {
+      canvas.setPointerCapture(e.pointerId);
+      isDrawingRef.current = true;
+      activeDrawPointerIdRef.current = e.pointerId;
+
+      const selIds = selectedStrokeIdsRef.current;
+      const selBounds = getStrokesSelectionBounds(strokesRef.current, selIds);
+      if (
+        selBounds &&
+        world.x >= selBounds.minX - 8 &&
+        world.x <= selBounds.maxX + 8 &&
+        world.y >= selBounds.minY - 8 &&
+        world.y <= selBounds.maxY + 8
+      ) {
+        const initialStrokes = strokesRef.current.filter((s) => selIds.has(s.id));
+        lassoDragStartRef.current = {
+          worldX: world.x,
+          worldY: world.y,
+          initialStrokes,
+        };
+        lassoDragDeltaRef.current = { dx: 0, dy: 0 };
+        lassoPathRef.current = [];
+      } else {
+        setSelectedStrokeIds(new Set());
+        selectedStrokeIdsRef.current = new Set();
+        lassoDragStartRef.current = null;
+        lassoDragDeltaRef.current = { dx: 0, dy: 0 };
+        lassoPathRef.current = [{ x: world.x, y: world.y }];
+      }
+      renderLiveFrame(cameraRef.current);
+      return;
+    }
+
+    // Clear lasso selection if user switches to drawing/erasing
+    if (selectedStrokeIdsRef.current.size > 0) {
+      setSelectedStrokeIds(new Set());
+      selectedStrokeIdsRef.current = new Set();
+    }
+
+    // 7. Normal Paged Notes: strictly disallow starting ink/eraser/hidetape outside page bounds
+    if (canvasMode === 'paged') {
+      const containingPage = findContainingPageRect(
+        world.x,
+        world.y,
+        safePageCount,
+        pageSize
+      );
+      if (!containingPage) {
+        if (e.pointerType === 'pen') {
+          activePenPointerIdRef.current = null;
+        }
+        return;
+      }
+      activeStrokePageRectRef.current = containingPage;
+    } else {
+      activeStrokePageRectRef.current = null;
+    }
+
+    canvas.setPointerCapture(e.pointerId);
+
+    // 8. Stroke Eraser Mode (StarNote whole-stroke deletion)
+    if (activeTool === 'eraser' && eraserMode === 'stroke') {
+      isDrawingRef.current = true;
+      activeDrawPointerIdRef.current = e.pointerId;
+      strokeEraserLastWorldRef.current = { x: world.x, y: world.y };
+      strokeEraserCursorRef.current = { x: world.x, y: world.y };
+      strokeEraserErasedRef.current = [];
+      sweepStrokeEraser(world.x, world.y, world.x, world.y);
+      return;
+    }
+
+    // 9. Hide Tape Box Drag
     if (activeTool === 'hidetape') {
       isDrawingRef.current = true;
       activeDrawPointerIdRef.current = e.pointerId;
@@ -709,6 +1074,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
+    // 10. Ink / Partial Eraser Stroke Start
     isDrawingRef.current = true;
     activeDrawPointerIdRef.current = e.pointerId;
     const pressure = e.pressure && e.pressure > 0 ? e.pressure : 0.5;
@@ -742,15 +1108,17 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       const dx = sx - mousePanLastRef.current.x;
       const dy = sy - mousePanLastRef.current.y;
       mousePanLastRef.current = { x: sx, y: sy };
-      updateCamera({
+      const nextCam = {
         ...cameraRef.current,
         x: cameraRef.current.x + dx,
         y: cameraRef.current.y + dy,
-      });
+      };
+      updateCamera(nextCam);
+      maybeAutoAddPage(nextCam, dy < -2);
       return;
     }
 
-    // 2-Finger Pinch & Pan Navigation
+    // Touch Navigation: 2-Finger Pinch/Pan AND 1-Finger Scrolling (Normal & Infinite notes)
     if (navPointersRef.current.has(e.pointerId)) {
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -769,13 +1137,34 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         const midScreenY = (pts[0].y + pts[1].y) / 2;
         const nextX = midScreenX - pinchStartRef.current.midWorldX * nextZoom;
         const nextY = midScreenY - pinchStartRef.current.midWorldY * nextZoom;
+        const prevY = cameraRef.current.y;
 
-        updateCamera({ x: nextX, y: nextY, zoom: nextZoom });
+        const nextCam = { x: nextX, y: nextY, zoom: nextZoom };
+        updateCamera(nextCam);
+        maybeAutoAddPage(nextCam, nextY < prevY - 1);
         return;
       }
 
-      // Single finger in Stylus Only Mode must NEVER pan or draw
-      if (stylusOnlyMode) {
+      // 1-Finger Scrolling in Stylus Only Mode (both Normal Paged and Infinite notes)
+      if (stylusOnlyMode && navPointersRef.current.size === 1) {
+        if (
+          singleTouchLastRef.current &&
+          singleTouchLastRef.current.pointerId === e.pointerId
+        ) {
+          const dx = sx - singleTouchLastRef.current.x;
+          const dy = sy - singleTouchLastRef.current.y;
+          singleTouchLastRef.current = { pointerId: e.pointerId, x: sx, y: sy };
+          const prevCam = cameraRef.current;
+          const nextCam: CameraState = {
+            ...prevCam,
+            x: prevCam.x + dx,
+            y: prevCam.y + dy,
+          };
+          updateCamera(nextCam);
+          maybeAutoAddPage(nextCam, dy < -1);
+        } else {
+          singleTouchLastRef.current = { pointerId: e.pointerId, x: sx, y: sy };
+        }
         return;
       }
     }
@@ -785,13 +1174,61 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     // Enforce Stylus Only Mode strictly during pointermove
     if (stylusOnlyMode && e.pointerType !== 'pen') return;
 
-    // Hide Tape drag preview
+    const cam = cameraRef.current;
+
+    // Lasso Drag or Loop Drawing
+    if (activeTool === 'lasso') {
+      const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+      if (lassoDragStartRef.current) {
+        let dx = world.x - lassoDragStartRef.current.worldX;
+        const dy = world.y - lassoDragStartRef.current.worldY;
+        if (canvasMode === 'paged') {
+          const selBounds = getStrokesSelectionBounds(
+            lassoDragStartRef.current.initialStrokes,
+            selectedStrokeIdsRef.current
+          );
+          if (selBounds) {
+            const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+            const minDx = -selBounds.minX;
+            const maxDx = dim.width - selBounds.maxX;
+            if (minDx <= maxDx) {
+              dx = Math.min(maxDx, Math.max(minDx, dx));
+            }
+          }
+        }
+        lassoDragDeltaRef.current = { dx, dy };
+        redrawAll(strokesRef.current, cam);
+      } else {
+        const prev = lassoPathRef.current[lassoPathRef.current.length - 1];
+        if (!prev || Math.hypot(world.x - prev.x, world.y - prev.y) >= 3) {
+          lassoPathRef.current.push({ x: world.x, y: world.y });
+          renderLiveFrame(cam);
+        }
+      }
+      return;
+    }
+
+    // Stroke Eraser sweep
+    if (activeTool === 'eraser' && eraserMode === 'stroke') {
+      const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+      const clamped =
+        canvasMode === 'paged' && activeStrokePageRectRef.current
+          ? clampPointToRect(world.x, world.y, activeStrokePageRectRef.current)
+          : world;
+      const prev = strokeEraserLastWorldRef.current || clamped;
+      strokeEraserLastWorldRef.current = clamped;
+      strokeEraserCursorRef.current = clamped;
+      sweepStrokeEraser(prev.x, prev.y, clamped.x, clamped.y);
+      return;
+    }
+
+    // Hide Tape drag preview (clamped inside active page when paged)
     if (activeTool === 'hidetape' && tapeDragStartRef.current) {
-      const world = screenToWorld(
-        e.clientX - rect.left,
-        e.clientY - rect.top,
-        cameraRef.current
-      );
+      const rawWorld = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+      const world =
+        canvasMode === 'paged' && activeStrokePageRectRef.current
+          ? clampPointToRect(rawWorld.x, rawWorld.y, activeStrokePageRectRef.current)
+          : rawWorld;
       const start = tapeDragStartRef.current;
       setDraftTapeBox({
         x: Math.min(start.x, world.x),
@@ -802,14 +1239,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // Read high-frequency coalesced stylus events + apply smoothing
+    // Read high-frequency coalesced stylus events + apply smoothing (clamped inside active page in paged mode)
     const nativeEvt = e.nativeEvent as PointerEvent;
     const rawCoalesced =
       typeof nativeEvt.getCoalescedEvents === 'function'
         ? nativeEvt.getCoalescedEvents()
         : [];
     const eventsToProcess = rawCoalesced.length > 0 ? rawCoalesced : [nativeEvt];
-    const cam = cameraRef.current;
 
     let addedAny = false;
     for (const evt of eventsToProcess) {
@@ -818,7 +1254,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       const sx = evt.clientX - rect.left;
       const sy = evt.clientY - rect.top;
-      const world = screenToWorld(sx, sy, cam);
+      const rawWorld = screenToWorld(sx, sy, cam);
+      const world =
+        canvasMode === 'paged' && activeStrokePageRectRef.current
+          ? clampPointToRect(rawWorld.x, rawWorld.y, activeStrokePageRectRef.current)
+          : rawWorld;
       const pressure = evt.pressure && evt.pressure > 0 ? evt.pressure : 0.5;
       const prevPt = currentPointsRef.current[currentPointsRef.current.length - 1];
 
@@ -831,11 +1271,19 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         tiltY: evt.tiltY,
       });
 
+      const finalPt =
+        canvasMode === 'paged' && activeStrokePageRectRef.current
+          ? {
+              ...smoothed,
+              ...clampPointToRect(smoothed.x, smoothed.y, activeStrokePageRectRef.current),
+            }
+          : smoothed;
+
       if (
         !prevPt ||
-        Math.hypot(smoothed.x - prevPt.x, smoothed.y - prevPt.y) >= 0.35
+        Math.hypot(finalPt.x - prevPt.x, finalPt.y - prevPt.y) >= 0.35
       ) {
-        currentPointsRef.current.push(smoothed);
+        currentPointsRef.current.push(finalPt);
         addedAny = true;
       }
     }
@@ -866,6 +1314,12 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       if (navPointersRef.current.size < 2) {
         pinchStartRef.current = null;
       }
+      if (navPointersRef.current.size === 1) {
+        const [remId, remPos] = Array.from(navPointersRef.current.entries())[0];
+        singleTouchLastRef.current = { pointerId: remId, x: remPos.x, y: remPos.y };
+      } else {
+        singleTouchLastRef.current = null;
+      }
     }
 
     // Strict Stylus Only Mode & Palm Contact gate on pointerup
@@ -873,8 +1327,14 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       if (activeDrawPointerIdRef.current === e.pointerId) {
         isDrawingRef.current = false;
         activeDrawPointerIdRef.current = null;
+        activeStrokePageRectRef.current = null;
         currentPointsRef.current = [];
         tapeDragStartRef.current = null;
+        lassoPathRef.current = [];
+        lassoDragStartRef.current = null;
+        lassoDragDeltaRef.current = { dx: 0, dy: 0 };
+        strokeEraserLastWorldRef.current = null;
+        strokeEraserCursorRef.current = null;
         setDraftTapeBox(null);
       }
       return;
@@ -883,6 +1343,75 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     if (!isDrawingRef.current || activeDrawPointerIdRef.current !== e.pointerId) return;
     isDrawingRef.current = false;
     activeDrawPointerIdRef.current = null;
+    activeStrokePageRectRef.current = null;
+
+    // Finalize Lasso selection or move
+    if (activeTool === 'lasso') {
+      if (lassoDragStartRef.current) {
+        const { dx, dy } = lassoDragDeltaRef.current;
+        const before = lassoDragStartRef.current.initialStrokes;
+        lassoDragStartRef.current = null;
+        lassoDragDeltaRef.current = { dx: 0, dy: 0 };
+
+        if (Math.hypot(dx, dy) >= 1) {
+          const selIds = selectedStrokeIdsRef.current;
+          const afterMap = new Map<string, Stroke>();
+          const after: Stroke[] = [];
+          for (const s of before) {
+            const moved = translateStroke(s, dx, dy);
+            afterMap.set(moved.id, moved);
+            after.push(moved);
+          }
+
+          const updatedAll = strokesRef.current.map((s) =>
+            selIds.has(s.id) && afterMap.has(s.id) ? afterMap.get(s.id)! : s
+          );
+          strokesRef.current = updatedAll;
+          setStrokes(updatedAll);
+          setHistoryUndoStack((prev) => [...prev, { type: 'replace', before, after }]);
+          setHistoryRedoStack([]);
+
+          try {
+            await db.strokes.bulkPut(after);
+          } catch (err) {
+            console.warn('Failed to persist moved lasso strokes:', err);
+          }
+        } else {
+          redrawAll(strokesRef.current, cameraRef.current);
+        }
+        return;
+      }
+
+      // Finalize freeform lasso polygon selection
+      const polygon = [...lassoPathRef.current];
+      lassoPathRef.current = [];
+      if (polygon.length >= 3) {
+        const matched = new Set<string>();
+        for (const s of strokesRef.current) {
+          if (isStrokeSelectedByLasso(s, polygon)) {
+            matched.add(s.id);
+          }
+        }
+        selectedStrokeIdsRef.current = matched;
+        setSelectedStrokeIds(matched);
+      }
+      redrawAll(strokesRef.current, cameraRef.current);
+      return;
+    }
+
+    // Finalize Stroke Eraser batch for Undo support
+    if (activeTool === 'eraser' && eraserMode === 'stroke') {
+      strokeEraserLastWorldRef.current = null;
+      strokeEraserCursorRef.current = null;
+      const erasedBatch = [...strokeEraserErasedRef.current];
+      strokeEraserErasedRef.current = [];
+      if (erasedBatch.length > 0) {
+        setHistoryUndoStack((prev) => [...prev, { type: 'remove', strokes: erasedBatch }]);
+        setHistoryRedoStack([]);
+      }
+      redrawAll(strokesRef.current, cameraRef.current);
+      return;
+    }
 
     // Finalize Hide Tape box
     if (activeTool === 'hidetape' && tapeDragStartRef.current) {
@@ -931,9 +1460,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       createdAt: Date.now(),
     };
 
-    const updatedStrokes = [...strokes, newStroke];
+    const updatedStrokes = [...strokesRef.current, newStroke];
+    strokesRef.current = updatedStrokes;
     setStrokes(updatedStrokes);
-    setUndoStack([]);
+    setHistoryUndoStack((prev) => [...prev, { type: 'add', strokes: [newStroke] }]);
+    setHistoryRedoStack([]);
 
     try {
       await db.strokes.add(newStroke);
@@ -960,19 +1491,28 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       if (navPointersRef.current.size < 2) {
         pinchStartRef.current = null;
       }
+      if (navPointersRef.current.size === 0) {
+        singleTouchLastRef.current = null;
+      }
     }
     if (activeDrawPointerIdRef.current === e.pointerId) {
       isDrawingRef.current = false;
       activeDrawPointerIdRef.current = null;
+      activeStrokePageRectRef.current = null;
       currentPointsRef.current = [];
       tapeDragStartRef.current = null;
+      lassoPathRef.current = [];
+      lassoDragStartRef.current = null;
+      lassoDragDeltaRef.current = { dx: 0, dy: 0 };
+      strokeEraserLastWorldRef.current = null;
+      strokeEraserCursorRef.current = null;
       setDraftTapeBox(null);
-      redrawAll(strokes, cameraRef.current);
+      redrawAll(strokesRef.current, cameraRef.current);
     }
   };
 
   // Mouse wheel / trackpad navigation:
-  // In Paged mode: scroll vertically through pages; Ctrl/Cmd + wheel zooms at cursor.
+  // In Paged mode: scroll vertically through pages (auto-adding a new page when scrolled far enough down); Ctrl/Cmd + wheel zooms at cursor.
   // In Infinite mode: wheel zooms at cursor.
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const canvas = canvasRef.current;
@@ -989,11 +1529,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         PAGE_TOP_MARGIN * 2 +
         safePageCount * dim.height +
         Math.max(0, safePageCount - 1) * PAGE_GAP;
-      const minY = Math.min(24, rect.height - totalWorldHeight * cam.zoom - 100);
+      const minY = Math.min(24, rect.height - totalWorldHeight * cam.zoom - 240);
       const maxY = 120;
       const nextY = Math.min(maxY, Math.max(minY, cam.y - e.deltaY));
       const nextX = cam.x - e.deltaX;
-      updateCamera({ ...cam, x: nextX, y: nextY });
+      const nextCam = { ...cam, x: nextX, y: nextY };
+      updateCamera(nextCam);
+      maybeAutoAddPage(nextCam, e.deltaY > 0);
       return;
     }
 
@@ -1052,8 +1594,20 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   // Tool & Color Helpers
   const selectTool = (tool: CanvasTool) => {
     setActiveTool(tool);
+    if (tool !== 'lasso' && selectedStrokeIdsRef.current.size > 0) {
+      selectedStrokeIdsRef.current = new Set();
+      setSelectedStrokeIds(new Set());
+    }
     if (tool === 'ballpoint' || tool === 'fountain' || tool === 'pencil') {
       lastWritingToolRef.current = tool;
+    }
+  };
+
+  const handleSelectEraserMode = (mode: EraserMode) => {
+    setEraserMode(mode);
+    setActiveTool('eraser');
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LS_ERASER_MODE, mode);
     }
   };
 
@@ -1104,14 +1658,121 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   };
 
-  // Undo / Redo / Clear / Export
-  const handleUndo = async () => {
-    if (strokes.length === 0) return;
-    const last = strokes[strokes.length - 1];
-    const newStrokes = strokes.slice(0, -1);
-    setStrokes(newStrokes);
-    setUndoStack((prev) => [...prev, last]);
+  // Lasso Selection Actions (Duplicate, Recolor, Delete, Deselect)
+  const handleDuplicateLassoSelection = async () => {
+    const selIds = selectedStrokeIdsRef.current;
+    if (selIds.size === 0) return;
+    const now = Date.now();
+    const originals = strokesRef.current.filter((s) => selIds.has(s.id));
+    const clones: Stroke[] = originals.map((s, idx) => ({
+      ...translateStroke(s, 24, 24),
+      id: `stroke-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: now + idx,
+    }));
+    const updatedAll = [...strokesRef.current, ...clones];
+    const nextSel = new Set(clones.map((c) => c.id));
+    strokesRef.current = updatedAll;
+    setStrokes(updatedAll);
+    selectedStrokeIdsRef.current = nextSel;
+    setSelectedStrokeIds(nextSel);
+    setHistoryUndoStack((prev) => [...prev, { type: 'add', strokes: clones }]);
+    setHistoryRedoStack([]);
+    try {
+      await db.strokes.bulkAdd(clones);
+    } catch (err) {
+      console.warn('Failed to duplicate lasso strokes:', err);
+    }
+  };
 
+  const handleRecolorLassoSelection = async (hex: string) => {
+    const selIds = selectedStrokeIdsRef.current;
+    if (selIds.size === 0) return;
+    const before = strokesRef.current.filter((s) => selIds.has(s.id));
+    const afterMap = new Map<string, Stroke>();
+    const after: Stroke[] = before.map((s) => {
+      const updated = { ...s, color: hex };
+      afterMap.set(updated.id, updated);
+      return updated;
+    });
+    const updatedAll = strokesRef.current.map((s) => afterMap.get(s.id) || s);
+    strokesRef.current = updatedAll;
+    setStrokes(updatedAll);
+    setHistoryUndoStack((prev) => [...prev, { type: 'replace', before, after }]);
+    setHistoryRedoStack([]);
+    try {
+      await db.strokes.bulkPut(after);
+    } catch (err) {
+      console.warn('Failed to recolor lasso strokes:', err);
+    }
+  };
+
+  const handleDeleteLassoSelection = async () => {
+    const selIds = selectedStrokeIdsRef.current;
+    if (selIds.size === 0) return;
+    const removed = strokesRef.current.filter((s) => selIds.has(s.id));
+    const remaining = strokesRef.current.filter((s) => !selIds.has(s.id));
+    strokesRef.current = remaining;
+    setStrokes(remaining);
+    selectedStrokeIdsRef.current = new Set();
+    setSelectedStrokeIds(new Set());
+    setHistoryUndoStack((prev) => [...prev, { type: 'remove', strokes: removed }]);
+    setHistoryRedoStack([]);
+    try {
+      await db.strokes.bulkDelete(removed.map((s) => s.id));
+    } catch (err) {
+      console.warn('Failed to delete lasso strokes:', err);
+    }
+  };
+
+  // Full Undo / Redo / Clear / Export (supports draw, stroke-erase, and lasso edits)
+  const canUndo = historyUndoStack.length > 0 || strokes.length > 0;
+
+  const handleUndo = async () => {
+    if (historyUndoStack.length > 0) {
+      const entry = historyUndoStack[historyUndoStack.length - 1];
+      setHistoryUndoStack((prev) => prev.slice(0, -1));
+      setHistoryRedoStack((prev) => [...prev, entry]);
+
+      if (entry.type === 'add') {
+        const removeIds = new Set(entry.strokes.map((s) => s.id));
+        const next = strokesRef.current.filter((s) => !removeIds.has(s.id));
+        strokesRef.current = next;
+        setStrokes(next);
+        try {
+          await db.strokes.bulkDelete(Array.from(removeIds));
+        } catch (err) {
+          console.warn('Failed to undo added strokes:', err);
+        }
+      } else if (entry.type === 'remove') {
+        const next = [...strokesRef.current, ...entry.strokes];
+        strokesRef.current = next;
+        setStrokes(next);
+        try {
+          await db.strokes.bulkPut(entry.strokes);
+        } catch (err) {
+          console.warn('Failed to undo removed strokes:', err);
+        }
+      } else if (entry.type === 'replace') {
+        const beforeMap = new Map(entry.before.map((s) => [s.id, s]));
+        const next = strokesRef.current.map((s) => beforeMap.get(s.id) || s);
+        strokesRef.current = next;
+        setStrokes(next);
+        try {
+          await db.strokes.bulkPut(entry.before);
+        } catch (err) {
+          console.warn('Failed to undo transformed strokes:', err);
+        }
+      }
+      return;
+    }
+
+    // Fallback for strokes loaded from IndexedDB before this session
+    if (strokesRef.current.length === 0) return;
+    const last = strokesRef.current[strokesRef.current.length - 1];
+    const newStrokes = strokesRef.current.slice(0, -1);
+    strokesRef.current = newStrokes;
+    setStrokes(newStrokes);
+    setHistoryRedoStack((prev) => [...prev, { type: 'add', strokes: [last] }]);
     try {
       await db.strokes.delete(last.id);
     } catch (err) {
@@ -1120,24 +1781,52 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   };
 
   const handleRedo = async () => {
-    if (undoStack.length === 0) return;
-    const restored = undoStack[undoStack.length - 1];
-    setUndoStack((prev) => prev.slice(0, -1));
-    const newStrokes = [...strokes, restored];
-    setStrokes(newStrokes);
+    if (historyRedoStack.length === 0) return;
+    const entry = historyRedoStack[historyRedoStack.length - 1];
+    setHistoryRedoStack((prev) => prev.slice(0, -1));
+    setHistoryUndoStack((prev) => [...prev, entry]);
 
-    try {
-      await db.strokes.add(restored);
-    } catch (err) {
-      console.warn('Failed to redo stroke:', err);
+    if (entry.type === 'add') {
+      const next = [...strokesRef.current, ...entry.strokes];
+      strokesRef.current = next;
+      setStrokes(next);
+      try {
+        await db.strokes.bulkPut(entry.strokes);
+      } catch (err) {
+        console.warn('Failed to redo added strokes:', err);
+      }
+    } else if (entry.type === 'remove') {
+      const removeIds = new Set(entry.strokes.map((s) => s.id));
+      const next = strokesRef.current.filter((s) => !removeIds.has(s.id));
+      strokesRef.current = next;
+      setStrokes(next);
+      try {
+        await db.strokes.bulkDelete(Array.from(removeIds));
+      } catch (err) {
+        console.warn('Failed to redo removed strokes:', err);
+      }
+    } else if (entry.type === 'replace') {
+      const afterMap = new Map(entry.after.map((s) => [s.id, s]));
+      const next = strokesRef.current.map((s) => afterMap.get(s.id) || s);
+      strokesRef.current = next;
+      setStrokes(next);
+      try {
+        await db.strokes.bulkPut(entry.after);
+      } catch (err) {
+        console.warn('Failed to redo transformed strokes:', err);
+      }
     }
   };
 
   const handleClear = async () => {
     if (strokes.length === 0 && hideTapeBoxes.length === 0) return;
     if (window.confirm('Clear all stylus drawings and Hide Tape boxes on this note?')) {
+      strokesRef.current = [];
       setStrokes([]);
-      setUndoStack([]);
+      setHistoryUndoStack([]);
+      setHistoryRedoStack([]);
+      selectedStrokeIdsRef.current = new Set();
+      setSelectedStrokeIds(new Set());
       try {
         await db.strokes.where('noteId').equals(noteId).delete();
         await persistHideTapeBoxes([]);
@@ -1151,10 +1840,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const url = canvas.toDataURL('image/png');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `studyfey-note-${noteId}.png`;
-    a.click();
+    void saveDataUrlToDevice(url, `studyfey-note-${noteId}.png`);
   };
 
   // Hide Tape box actions
@@ -1294,16 +1980,71 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             <div className="h-4 w-[1px] bg-oled-border mx-0.5" />
             <button
               onClick={() => selectTool('eraser')}
-              className={`p-1.5 rounded-lg transition ${
+              className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
                 activeTool === 'eraser'
-                  ? 'bg-zinc-700 text-white shadow'
+                  ? 'bg-rose-500 text-white shadow'
                   : 'text-oled-muted hover:text-white'
               }`}
-              title="Eraser"
+              title={
+                eraserMode === 'stroke'
+                  ? 'Stroke Eraser (Deletes whole touched stroke)'
+                  : 'Partial Eraser (Erases exact touched pixels)'
+              }
               aria-label="Eraser"
             >
               <Eraser className="w-4 h-4" />
+              {activeTool === 'eraser' && (
+                <span className="text-[10px] font-bold uppercase hidden sm:inline">
+                  {eraserMode === 'stroke' ? 'Stroke' : 'Partial'}
+                </span>
+              )}
             </button>
+
+            {/* Eraser Mode Sub-Toggle (Partial vs Stroke — StarNote Style) */}
+            {activeTool === 'eraser' && (
+              <div className="flex items-center gap-0.5 bg-oled-card p-0.5 rounded-lg border border-oled-border">
+                <button
+                  type="button"
+                  onClick={() => handleSelectEraserMode('partial')}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition ${
+                    eraserMode === 'partial'
+                      ? 'bg-rose-500 text-white shadow-sm'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title="Partial Eraser: Erases only the area you swipe over"
+                >
+                  Partial
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectEraserMode('stroke')}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition ${
+                    eraserMode === 'stroke'
+                      ? 'bg-rose-500 text-white shadow-sm'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title="Stroke Eraser: Deletes entire strokes on touch (StarNote style)"
+                >
+                  Stroke
+                </button>
+              </div>
+            )}
+
+            {/* StarNote-Style Lasso Selection Tool */}
+            <button
+              onClick={() => selectTool('lasso')}
+              className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
+                activeTool === 'lasso'
+                  ? 'bg-cyan-500 text-zinc-950 font-semibold shadow'
+                  : 'text-oled-muted hover:text-white'
+              }`}
+              title="Lasso Tool (Circle strokes to move, recolor, duplicate, or delete)"
+              aria-label="Lasso Tool"
+            >
+              <Lasso className="w-4 h-4" />
+              <span className="hidden xl:inline">Lasso</span>
+            </button>
+
             <button
               onClick={() => selectTool('hidetape')}
               className={`p-1.5 rounded-lg transition ${
@@ -1318,7 +2059,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             </button>
           </div>
 
-          {/* Stylus Only Mode Toggle (Palm Rejection & Touch Lock) */}
+          {/* Stylus Only Mode Toggle (Palm Rejection + 1-Finger Scroll + 2-Finger Zoom) */}
           <button
             onClick={handleToggleStylusOnly}
             aria-pressed={stylusOnlyMode}
@@ -1329,8 +2070,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             }`}
             title={
               stylusOnlyMode
-                ? 'Stylus Only Mode ON: Only S-Pen draws; palm & single finger blocked; 2-finger pinch/pan active'
-                : 'Stylus Only Mode OFF: Stylus, mouse, and single-finger small touch draw (large palm still rejected)'
+                ? 'Stylus Only ON: S-Pen draws; 1-finger scrolls; 2-finger pinch/zoom; palm rejected'
+                : 'Stylus Only OFF: Stylus, mouse, and single-finger draw (2-finger scrolls/zooms; large palm rejected)'
             }
           >
             <ShieldCheck className="w-3.5 h-3.5" />
@@ -1501,7 +2242,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           )}
           <button
             onClick={handleUndo}
-            disabled={strokes.length === 0}
+            disabled={!canUndo}
             className="p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover disabled:opacity-30 transition"
             title="Undo"
           >
@@ -1509,7 +2250,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           </button>
           <button
             onClick={handleRedo}
-            disabled={undoStack.length === 0}
+            disabled={historyRedoStack.length === 0}
             className="p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover disabled:opacity-30 transition"
             title="Redo"
           >
@@ -1548,7 +2289,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerCancel}
-          className="absolute inset-0 w-full h-full touch-none cursor-crosshair"
+          className={`absolute inset-0 w-full h-full touch-none ${
+            activeTool === 'lasso' ? 'cursor-move' : 'cursor-crosshair'
+          }`}
           style={{ touchAction: 'none' }}
         />
 
@@ -1564,6 +2307,82 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           onUpdateLabel={handleUpdateTapeLabel}
           onDeleteBox={handleDeleteTapeBox}
         />
+
+        {/* Floating StarNote-Style Lasso Selection Action Bar */}
+        {(() => {
+          if (selectedStrokeIds.size === 0) return null;
+          const selBounds = getStrokesSelectionBounds(strokes, selectedStrokeIds);
+          if (!selBounds) return null;
+          const screenCenterX =
+            ((selBounds.minX + selBounds.maxX) * 0.5) * camera.zoom + camera.x;
+          const screenTopY = selBounds.minY * camera.zoom + camera.y;
+          const clampedTop = Math.max(12, screenTopY - 48);
+          const areaWidth = canvasAreaRef.current?.clientWidth || 800;
+          const clampedLeft = Math.min(Math.max(140, screenCenterX), areaWidth - 140);
+
+          return (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              style={{
+                left: `${clampedLeft}px`,
+                top: `${clampedTop}px`,
+              }}
+              className="absolute -translate-x-1/2 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-oled-panel/95 backdrop-blur-md border border-cyan-500/50 shadow-2xl text-xs animate-in fade-in zoom-in-95"
+            >
+              <span className="text-[10px] font-mono font-bold text-cyan-300 pr-1">
+                {selectedStrokeIds.size} sel · Drag box
+              </span>
+              <div className="h-3.5 w-[1px] bg-oled-border" />
+              <div className="flex items-center gap-1">
+                {DEFAULT_INK_SWATCHES.map((swatch) => (
+                  <button
+                    key={swatch}
+                    type="button"
+                    onClick={() => handleRecolorLassoSelection(swatch)}
+                    style={{ backgroundColor: swatch }}
+                    className="w-4 h-4 rounded-full border border-zinc-500 hover:scale-110 transition"
+                    title={`Recolor selection to ${swatch}`}
+                  />
+                ))}
+              </div>
+              <div className="h-3.5 w-[1px] bg-oled-border" />
+              <button
+                type="button"
+                onClick={handleDuplicateLassoSelection}
+                className="p-1 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition"
+                title="Duplicate selected strokes"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteLassoSelection}
+                className="p-1 rounded-lg text-rose-400 hover:text-rose-300 hover:bg-rose-500/15 transition"
+                title="Delete selected strokes"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  selectedStrokeIdsRef.current = new Set();
+                  setSelectedStrokeIds(new Set());
+                }}
+                className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition"
+                title="Deselect"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          );
+        })()}
+
+        {/* Auto-Add Page Toast Indicator */}
+        {autoPageToast && (
+          <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-30 px-3 py-1 rounded-full bg-brand-500 text-white text-[11px] font-semibold shadow-lg animate-in fade-in slide-in-from-bottom-2">
+            {autoPageToast}
+          </div>
+        )}
 
         {/* Floating Page Navigator & Sheet Controls (Normal Paged Notes Mode) */}
         {canvasMode === 'paged' && (

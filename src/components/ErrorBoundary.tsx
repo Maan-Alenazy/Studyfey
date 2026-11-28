@@ -1,6 +1,7 @@
 import React, { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, RotateCcw, Download } from 'lucide-react';
 import { db } from '../db';
+import { saveBlobToDevice } from '../utils/nativeBridge';
 
 interface Props {
   children: ReactNode;
@@ -43,12 +44,7 @@ export class ErrorBoundary extends Component<Props, State> {
       };
 
       const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `studyfey-emergency-backup-${Date.now()}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
+      await saveBlobToDevice(blob, `studyfey-emergency-backup-${Date.now()}.json`);
     } catch (e) {
       console.warn('Emergency backup failed:', e);
     }

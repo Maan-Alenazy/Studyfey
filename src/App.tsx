@@ -13,7 +13,15 @@ import { CardsWorkspace } from './workspaces/CardsWorkspace';
 import { TasksWorkspace } from './workspaces/TasksWorkspace';
 import { FeynmanWorkspace } from './workspaces/FeynmanWorkspace';
 import { SettingsWorkspace } from './workspaces/SettingsWorkspace';
-import { Tablet, Search } from 'lucide-react';
+import { Tablet, Search, PanelLeftClose, PanelLeftOpen, CheckCircle2, AlertCircle, X } from 'lucide-react';
+import { importExternalStudyFile } from './utils/fileExport';
+import {
+  cleanupIncomingNativeFile,
+  consumePendingNativeImports,
+  fetchIncomingNativeFile,
+  isAndroidNativeBridgeAvailable,
+  type IncomingNativeFileMeta,
+} from './utils/nativeBridge';
 
 export const App: React.FC = () => {
   // Hash-based routing for 100% reliable local, Vercel, and Capacitor file:// WebView operation
@@ -49,11 +57,38 @@ export const App: React.FC = () => {
     return saved !== 'light';
   });
 
+  // Collapsible Left Navigation Rail
+  const [isNavCollapsed, setIsNavCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem('studyfey_nav_collapsed') === 'true';
+  });
+
+  useEffect(() => {
+    localStorage.setItem('studyfey_nav_collapsed', String(isNavCollapsed));
+  }, [isNavCollapsed]);
+
   // Offline status
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
 
   // Persistent storage protection status
   const [isStorageProtected, setIsStorageProtected] = useState<boolean | null>(null);
+
+  // Incoming file import banner ("Open with StudyFey" / "Share to StudyFey")
+  const [incomingToast, setIncomingToast] = useState<{
+    text: string;
+    type: 'success' | 'error';
+  } | null>(null);
+  const incomingToastTimerRef = useRef<number | null>(null);
+  const processedIncomingIdsRef = useRef<Set<string>>(new Set());
+
+  const showIncomingToast = useCallback((text: string, type: 'success' | 'error') => {
+    if (incomingToastTimerRef.current) {
+      window.clearTimeout(incomingToastTimerRef.current);
+    }
+    setIncomingToast({ text, type });
+    incomingToastTimerRef.current = window.setTimeout(() => {
+      setIncomingToast(null);
+    }, 5000);
+  }, []);
 
   const triggerMascotCelebration = useCallback(
     (reason: MascotCelebrationReason, title: string, message: string) => {
@@ -130,8 +165,70 @@ export const App: React.FC = () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       if (mascotTimerRef.current) window.clearTimeout(mascotTimerRef.current);
+      if (incomingToastTimerRef.current) window.clearTimeout(incomingToastTimerRef.current);
     };
   }, []);
+
+  // Process incoming files opened via Android "Open with StudyFey" or "Share to StudyFey"
+  useEffect(() => {
+    const processIncomingMeta = async (meta: IncomingNativeFileMeta) => {
+      if (!meta || !meta.id || processedIncomingIdsRef.current.has(meta.id)) return;
+      processedIncomingIdsRef.current.add(meta.id);
+      try {
+        const file = await fetchIncomingNativeFile(meta);
+        const result = await importExternalStudyFile(file);
+        setAttachmentRefreshTick((t) => t + 1);
+        if (result.book) {
+          setTargetBookId(result.book.id);
+          setCurrentTab('books');
+          window.location.hash = '#/books';
+        } else if (result.note) {
+          setTargetNoteId(result.note.id);
+          setActiveNoteId(result.note.id);
+          setCurrentTab('files');
+          window.location.hash = '#/files';
+        }
+        showIncomingToast(result.message, 'success');
+      } catch (err) {
+        showIncomingToast(
+          `Could not import "${meta.name}": ${(err as Error).message}`,
+          'error'
+        );
+      } finally {
+        cleanupIncomingNativeFile(meta.id);
+      }
+    };
+
+    const handleIncomingEvent = (event: Event) => {
+      const detail = (event as CustomEvent<IncomingNativeFileMeta>).detail;
+      if (detail) {
+        void processIncomingMeta(detail);
+      }
+    };
+
+    window.addEventListener('studyfey-incoming-file', handleIncomingEvent);
+
+    if (isAndroidNativeBridgeAvailable()) {
+      const pending = consumePendingNativeImports();
+      if (pending.length > 0) {
+        void (async () => {
+          for (const item of pending) {
+            await processIncomingMeta(item);
+          }
+        })();
+      } else {
+        try {
+          window.StudyFeyAndroid?.notifyWebReady();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return () => {
+      window.removeEventListener('studyfey-incoming-file', handleIncomingEvent);
+    };
+  }, [showIncomingToast]);
 
   // Sync theme to document element
   useEffect(() => {
@@ -180,20 +277,35 @@ export const App: React.FC = () => {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-oled-bg text-oled-text font-sans antialiased">
-      {/* Slim 72px Left Navigation Rail for Tablet Thumb & S-Pen Reach */}
+      {/* Slim 72px Collapsible Left Navigation Rail for Tablet Thumb & S-Pen Reach */}
       <NavigationRail
         currentTab={currentTab}
         onSelectTab={handleSelectTab}
         onOpenSettings={() => handleSelectTab('settings')}
         isOffline={isOffline}
+        isCollapsed={isNavCollapsed}
+        onToggleCollapse={() => setIsNavCollapsed((prev) => !prev)}
       />
 
       {/* Main Workspace Frame */}
       <div className="flex-1 flex flex-col h-full overflow-hidden relative">
         {/* Persistent Global Top Dock with Search Bar, Workspace Recorder, Focus Timer & Mascot */}
         <header className="h-12 border-b border-oled-border bg-oled-panel flex items-center justify-between gap-2 px-4 z-30 flex-shrink-0 select-none">
-          {/* Breadcrumb / Title */}
+          {/* Collapse Toggle + Breadcrumb / Title */}
           <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setIsNavCollapsed((prev) => !prev)}
+              className="hidden md:flex items-center justify-center p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition flex-shrink-0"
+              title={isNavCollapsed ? 'Expand Left Toolbar' : 'Collapse Left Toolbar'}
+              aria-label={isNavCollapsed ? 'Expand Left Toolbar' : 'Collapse Left Toolbar'}
+            >
+              {isNavCollapsed ? (
+                <PanelLeftOpen className="w-4 h-4 text-brand-400" />
+              ) : (
+                <PanelLeftClose className="w-4 h-4" />
+              )}
+            </button>
             <span className="text-xs font-bold uppercase tracking-wider text-brand-400">
               StudyFey
             </span>
@@ -295,6 +407,30 @@ export const App: React.FC = () => {
           ref={workspaceContainerRef}
           className="flex-1 h-[calc(100vh-3rem)] overflow-hidden relative"
         >
+          {incomingToast && (
+            <div
+              className={`absolute top-3 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2 rounded-xl border shadow-2xl text-xs font-medium max-w-[90vw] ${
+                incomingToast.type === 'success'
+                  ? 'bg-emerald-950/95 border-emerald-500/40 text-emerald-200'
+                  : 'bg-red-950/95 border-red-500/40 text-red-200'
+              }`}
+            >
+              {incomingToast.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
+              )}
+              <span className="truncate">{incomingToast.text}</span>
+              <button
+                type="button"
+                onClick={() => setIncomingToast(null)}
+                className="p-0.5 hover:opacity-75 flex-shrink-0"
+                aria-label="Dismiss notification"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           {currentTab === 'files' && (
             <FilesWorkspace
               initialNoteId={targetNoteId}
