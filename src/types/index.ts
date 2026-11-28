@@ -26,12 +26,21 @@ export interface NoteAttachment {
   createdAt: number;
 }
 
+export type NotePaperType = 'grid' | 'lined' | 'dotted' | 'blank';
+export type NoteCanvasMode = 'infinite' | 'paged';
+export type NotePageSize = 'a4' | 'letter' | 'wide';
+export type NotePageBackground = 'dark' | 'paper' | 'cream';
+
 export interface Note {
   id: string;
   folderId: string | null;
   title: string;
   content: string;
-  paperType: 'grid' | 'lined' | 'blank';
+  paperType: NotePaperType;
+  canvasMode?: NoteCanvasMode;
+  pageCount?: number;
+  pageSize?: NotePageSize;
+  pageBackground?: NotePageBackground;
   tags: string[];
   linkedBookId?: string;
   hideTapeRegions?: HideTapeRegion[];
@@ -228,7 +237,14 @@ export interface FeyVaultBackup {
   feynmanSessions: FeynmanSession[];
 }
 
-export type WorkspaceTab = 'files' | 'mind' | 'books' | 'cards' | 'tasks' | 'feynman';
+export type WorkspaceTab =
+  | 'files'
+  | 'mind'
+  | 'books'
+  | 'cards'
+  | 'tasks'
+  | 'feynman'
+  | 'settings';
 
 export type MascotCelebrationReason =
   | 'sm2_due_done'

@@ -26,21 +26,41 @@ import {
   Archive,
   Paperclip,
   Video,
+  BookOpen,
+  FileCode2,
+  Infinity as InfinityIcon,
 } from 'lucide-react';
 import { db } from '../db';
-import type { Folder as FolderType, Note as NoteType, NoteAttachment } from '../types';
+import type {
+  Folder as FolderType,
+  Note as NoteType,
+  NoteAttachment,
+  NoteCanvasMode,
+  NotePageBackground,
+  NotePageSize,
+  NotePaperType,
+} from '../types';
 import { StylusCanvas } from './StylusCanvas';
 import { MarkdownWithMath } from '../utils/katex';
 import {
   downloadFeyFile,
-  restoreNotebookFromFey,
   serializeNotebookToFey,
 } from '../utils/feyBackup';
+import {
+  exportNoteAsEpub,
+  exportNoteAsHtml,
+  exportNoteAsMarkdown,
+  exportNoteAsPdf,
+  exportNoteAsText,
+  importExternalStudyFile,
+} from '../utils/fileExport';
+import { NewNoteModal, type NewNoteConfig } from '../components/NewNoteModal';
 
 interface FilesWorkspaceProps {
   initialNoteId?: string;
   onNavigateToFeynman?: (noteId: string) => void;
   onNavigateToCards?: (noteId: string) => void;
+  onNavigateToBook?: (bookId: string) => void;
   onActiveNoteChange?: (noteId: string | undefined) => void;
   attachmentRefreshTick?: number;
 }
@@ -51,6 +71,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   initialNoteId,
   onNavigateToFeynman,
   onNavigateToCards,
+  onNavigateToBook,
   onActiveNoteChange,
   attachmentRefreshTick,
 }) => {
@@ -69,18 +90,28 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
   const [editFolderName, setEditFolderName] = useState('');
 
-  // Note editing state
+  // Note editing & canvas state
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
-  const [paperType, setPaperType] = useState<'grid' | 'lined' | 'blank'>('grid');
+  const [paperType, setPaperType] = useState<NotePaperType>('grid');
+  const [canvasMode, setCanvasMode] = useState<NoteCanvasMode>('infinite');
+  const [pageCount, setPageCount] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<NotePageSize>('a4');
+  const [pageBackground, setPageBackground] = useState<NotePageBackground>('dark');
 
-  // Notebook menu, attachments drawer & .fey backup feedback state
+  // New Note Modal (Infinite Canvas vs Paged Notes)
+  const [isNewNoteModalOpen, setIsNewNoteModalOpen] = useState(false);
+  const [newNoteDefaultOpenIn, setNewNoteDefaultOpenIn] = useState<'stylus' | 'split'>('stylus');
+
+  // Export dropdown, notebook menu, attachments drawer & feedback state
+  const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [isNotebookMenuOpen, setIsNotebookMenuOpen] = useState(false);
   const [isAttachmentsOpen, setIsAttachmentsOpen] = useState(false);
   const [feyNotice, setFeyNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const notebookMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const feyImportInputRef = useRef<HTMLInputElement | null>(null);
 
   // Load folders & notes from IndexedDB
@@ -122,7 +153,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     onActiveNoteChange?.(selectedNote?.id);
   }, [selectedNote?.id, onActiveNoteChange]);
 
-  // Close notebook menu on outside click
+  // Close dropdown menus on outside click
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (
@@ -131,36 +162,58 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
       ) {
         setIsNotebookMenuOpen(false);
       }
+      if (
+        exportMenuRef.current &&
+        !exportMenuRef.current.contains(event.target as Node)
+      ) {
+        setIsExportMenuOpen(false);
+      }
     };
-    if (isNotebookMenuOpen) {
+    if (isNotebookMenuOpen || isExportMenuOpen) {
       document.addEventListener('mousedown', handleClickOutside);
     }
     return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [isNotebookMenuOpen]);
+  }, [isNotebookMenuOpen, isExportMenuOpen]);
 
   const selectNote = (note: NoteType) => {
     setSelectedNote(note);
     setNoteTitle(note.title);
     setNoteContent(note.content);
     setPaperType(note.paperType || 'grid');
+    setCanvasMode(note.canvasMode || 'infinite');
+    setPageCount(Math.max(1, note.pageCount || 1));
+    setPageSize(note.pageSize || 'a4');
+    setPageBackground(note.pageBackground || 'dark');
   };
 
   // Debounced auto-save note
   useEffect(() => {
     if (!selectedNote) return;
-    if (selectedNote.title === noteTitle && selectedNote.content === noteContent && selectedNote.paperType === paperType) {
+    if (
+      selectedNote.title === noteTitle &&
+      selectedNote.content === noteContent &&
+      selectedNote.paperType === paperType &&
+      (selectedNote.canvasMode || 'infinite') === canvasMode &&
+      Math.max(1, selectedNote.pageCount || 1) === pageCount &&
+      (selectedNote.pageSize || 'a4') === pageSize &&
+      (selectedNote.pageBackground || 'dark') === pageBackground
+    ) {
       return;
     }
 
     const timer = setTimeout(async () => {
       try {
         const latest = await db.notes.get(selectedNote.id);
-        const updated = {
+        const updated: NoteType = {
           ...selectedNote,
           ...(latest || {}),
           title: noteTitle,
           content: noteContent,
-          paperType: paperType,
+          paperType,
+          canvasMode,
+          pageCount,
+          pageSize,
+          pageBackground,
           updatedAt: Date.now(),
         };
         await db.notes.put(updated);
@@ -169,10 +222,19 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
       } catch (err) {
         console.warn('Failed to auto-save note:', err);
       }
-    }, 400);
+    }, 350);
 
     return () => clearTimeout(timer);
-  }, [noteTitle, noteContent, paperType, selectedNote]);
+  }, [
+    noteTitle,
+    noteContent,
+    paperType,
+    canvasMode,
+    pageCount,
+    pageSize,
+    pageBackground,
+    selectedNote,
+  ]);
 
   // Create folder
   const handleCreateFolder = async () => {
@@ -209,22 +271,33 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }
   };
 
-  // Create new note
-  const handleCreateNote = async () => {
+  // Open New Note chooser modal (Infinite Canvas vs Normal Paged Notes)
+  const openNewNoteModal = (defaultOpenIn: 'stylus' | 'split' = editorMode === 'stylus' ? 'stylus' : 'split') => {
+    setNewNoteDefaultOpenIn(defaultOpenIn);
+    setIsNewNoteModalOpen(true);
+  };
+
+  // Create new note from modal configuration
+  const handleCreateNoteFromModal = async (config: NewNoteConfig) => {
+    const now = Date.now();
     const newNote: NoteType = {
-      id: `note-${Date.now()}`,
+      id: `note-${now}`,
       folderId: selectedFolderId,
-      title: 'Untitled Note',
-      content: '# Untitled Note\n\nWrite your thoughts, formulas ($E=mc^2$), and summaries here...',
-      paperType: 'grid',
+      title: config.title,
+      content: `# ${config.title}\n\nWrite your thoughts, formulas ($E=mc^2$), and summaries here...`,
+      paperType: config.paperType,
+      canvasMode: config.canvasMode,
+      pageCount: config.canvasMode === 'paged' ? config.pageCount : 1,
+      pageSize: config.pageSize,
+      pageBackground: config.pageBackground,
       tags: [],
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
     };
     await db.notes.add(newNote);
     await refreshData();
     selectNote(newNote);
-    setEditorMode('split');
+    setEditorMode(config.openInMode);
   };
 
   // Delete note
@@ -263,16 +336,42 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }, 50);
   };
 
-  // Export note as .md file
-  const handleExportNote = () => {
-    if (!selectedNote) return;
-    const blob = new Blob([noteContent], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${noteTitle.replace(/[^a-z0-9]/gi, '_').toLowerCase()}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const buildCurrentNoteSnapshot = (): NoteType | null => {
+    if (!selectedNote) return null;
+    return {
+      ...selectedNote,
+      title: noteTitle,
+      content: noteContent,
+      paperType,
+      canvasMode,
+      pageCount,
+      pageSize,
+      pageBackground,
+    };
+  };
+
+  // Export note in multiple formats (.pdf, .epub, .md, .txt, .html)
+  const handleExportFormat = async (format: 'pdf' | 'epub' | 'md' | 'txt' | 'html') => {
+    const snapshot = buildCurrentNoteSnapshot();
+    if (!snapshot) return;
+    setIsExportMenuOpen(false);
+    setIsNotebookMenuOpen(false);
+    try {
+      if (format === 'md') {
+        exportNoteAsMarkdown(snapshot);
+      } else if (format === 'txt') {
+        exportNoteAsText(snapshot);
+      } else if (format === 'html') {
+        exportNoteAsHtml(snapshot);
+      } else if (format === 'pdf') {
+        await exportNoteAsPdf(snapshot);
+      } else if (format === 'epub') {
+        await exportNoteAsEpub(snapshot);
+      }
+      showFeyNotice(`Exported "${snapshot.title || 'note'}.${format}" successfully.`, 'success');
+    } catch (err) {
+      showFeyNotice(`Export to .${format} failed: ${(err as Error).message}`, 'error');
+    }
   };
 
   const showFeyNotice = (text: string, type: 'success' | 'error') => {
@@ -306,6 +405,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const handleExportFeyBackup = async () => {
     if (!selectedNote) return;
     setIsNotebookMenuOpen(false);
+    setIsExportMenuOpen(false);
     try {
       const bundle = await serializeNotebookToFey(selectedNote.id);
       const safeName = (noteTitle || selectedNote.title || 'notebook')
@@ -318,30 +418,29 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }
   };
 
-  // Import .fey JSON backup cleanly without overwriting other notebooks
-  const handleImportFeyBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Universal Multi-Format File Import (.pdf, .epub, .txt, .md, .html, .fey, .json)
+  const handleImportExternalFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setIsNotebookMenuOpen(false);
 
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      try {
-        const raw = JSON.parse(event.target?.result as string);
-        const restoredNote = await restoreNotebookFromFey(raw);
-        const [fList, nList] = await Promise.all([
-          db.folders.toArray(),
-          db.notes.toArray(),
-        ]);
-        setFolders(fList);
-        setNotes(nList);
-        selectNote(restoredNote);
-        showFeyNotice(`Restored "${restoredNote.title}" without overwriting other notebooks.`, 'success');
-      } catch (err) {
-        showFeyNotice('Import failed: ' + (err as Error).message, 'error');
+    try {
+      const result = await importExternalStudyFile(file, {
+        folderId: selectedFolderId,
+      });
+      const [fList, nList] = await Promise.all([
+        db.folders.toArray(),
+        db.notes.toArray(),
+      ]);
+      setFolders(fList);
+      setNotes(nList);
+      if (result.note) {
+        selectNote(result.note);
       }
-    };
-    reader.readAsText(file);
+      showFeyNotice(result.message, 'success');
+    } catch (err) {
+      showFeyNotice('Import failed: ' + (err as Error).message, 'error');
+    }
     e.target.value = '';
   };
 
@@ -381,7 +480,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
               <button
                 onClick={() => feyImportInputRef.current?.click()}
                 className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition"
-                title="Import .fey Backup"
+                title="Import PDF, EPUB, MD, TXT, HTML, or .fey Backup"
               >
                 <Upload className="w-4 h-4" />
               </button>
@@ -393,9 +492,9 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 <FolderPlus className="w-4 h-4" />
               </button>
               <button
-                onClick={handleCreateNote}
+                onClick={() => openNewNoteModal()}
                 className="p-1 rounded-lg bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 transition"
-                title="New Note"
+                title="New Note (Choose Paged or Infinite Canvas)"
               >
                 <FilePlus className="w-4 h-4" />
               </button>
@@ -403,12 +502,12 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Hidden shared .fey file input */}
+        {/* Hidden multi-format file import input */}
         <input
           ref={feyImportInputRef}
           type="file"
-          accept=".fey,.json,application/json"
-          onChange={handleImportFeyBackup}
+          accept=".pdf,.epub,.txt,.md,.markdown,.html,.htm,.fey,.json,application/pdf,application/epub+zip,text/plain,text/markdown,text/html,application/json"
+          onChange={handleImportExternalFile}
           className="hidden"
         />
 
@@ -540,18 +639,29 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                     : 'text-zinc-400 hover:text-zinc-200 hover:bg-oled-hover'
                 }`}
               >
-                <div className="flex items-center gap-2 truncate">
-                  <FileText className={`w-3.5 h-3.5 flex-shrink-0 ${isSelected ? 'text-brand-400' : 'text-zinc-500'}`} />
+                <div className="flex items-center gap-2 truncate min-w-0">
+                  {note.canvasMode === 'paged' ? (
+                    <FileText className={`w-3.5 h-3.5 flex-shrink-0 ${isSelected ? 'text-brand-400' : 'text-zinc-500'}`} />
+                  ) : (
+                    <InfinityIcon className={`w-3.5 h-3.5 flex-shrink-0 ${isSelected ? 'text-accent-400' : 'text-zinc-500'}`} />
+                  )}
                   <span className="truncate">{note.title || 'Untitled Note'}</span>
                 </div>
 
-                <button
-                  onClick={(e) => handleDeleteNote(note.id, e)}
-                  className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition"
-                  title="Delete Note"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  {note.canvasMode === 'paged' && (
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-brand-500/15 text-brand-300 font-mono">
+                      {note.pageCount || 1}p
+                    </span>
+                  )}
+                  <button
+                    onClick={(e) => handleDeleteNote(note.id, e)}
+                    className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition"
+                    title="Delete Note"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
               </div>
             );
           })}
@@ -622,13 +732,109 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
 
             {/* Quick Actions */}
             <div className="flex items-center gap-2">
-              <button
-                onClick={handleExportNote}
-                className="p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition"
-                title="Download as Markdown (.md)"
-              >
-                <Download className="w-4 h-4" />
-              </button>
+              {selectedNote.linkedBookId && onNavigateToBook && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateToBook(selectedNote.linkedBookId!)}
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 text-xs font-medium transition"
+                  title="Open linked PDF / EPUB in Digital Reader Hub"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline">Open Document</span>
+                </button>
+              )}
+
+              {/* Multi-Format Export Dropdown (.pdf, .epub, .md, .txt, .html, .fey) */}
+              <div className="relative" ref={exportMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setIsExportMenuOpen((prev) => !prev)}
+                  className={`flex items-center gap-1 px-2 py-1.5 rounded-lg border text-xs font-medium transition ${
+                    isExportMenuOpen
+                      ? 'bg-brand-500/20 border-brand-500 text-brand-300'
+                      : 'border-transparent text-oled-muted hover:text-white hover:bg-oled-hover'
+                  }`}
+                  title="Export as PDF, EPUB, Markdown, TXT, HTML, or .fey"
+                >
+                  <Download className="w-4 h-4" />
+                  <span className="hidden xl:inline">Export</span>
+                </button>
+
+                {isExportMenuOpen && (
+                  <div className="absolute right-0 top-10 w-52 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs animate-in fade-in zoom-in-95">
+                    <div className="px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-oled-muted border-b border-oled-border mb-1">
+                      Export Notebook As
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleExportFormat('pdf')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <span className="flex items-center gap-2">
+                        <FileText className="w-3.5 h-3.5 text-rose-400" />
+                        <span>PDF Document</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-oled-muted">.pdf</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportFormat('epub')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <span className="flex items-center gap-2">
+                        <BookOpen className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>EPUB E-Book</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-oled-muted">.epub</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportFormat('md')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <span className="flex items-center gap-2">
+                        <FileCode2 className="w-3.5 h-3.5 text-brand-400" />
+                        <span>Markdown</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-oled-muted">.md</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportFormat('txt')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <span className="flex items-center gap-2">
+                        <FileText className="w-3.5 h-3.5 text-zinc-400" />
+                        <span>Plain Text</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-oled-muted">.txt</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportFormat('html')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <span className="flex items-center gap-2">
+                        <FileCode2 className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Web Page</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-oled-muted">.html</span>
+                    </button>
+                    <div className="my-1 border-t border-oled-border" />
+                    <button
+                      type="button"
+                      onClick={handleExportFeyBackup}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-brand-300 hover:text-white hover:bg-oled-hover transition text-left font-medium"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Archive className="w-3.5 h-3.5 text-brand-400" />
+                        <span>StudyFey Bundle</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-oled-muted">.fey</span>
+                    </button>
+                  </div>
+                )}
+              </div>
 
               {onNavigateToFeynman && (
                 <button
@@ -658,7 +864,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 </button>
               )}
 
-              {/* Notebook Menu (.fey Backup & Restore) */}
+              {/* Notebook Menu (.fey Backup & Multi-Format Import/Export) */}
               <div className="relative" ref={notebookMenuRef}>
                 <button
                   onClick={() => setIsNotebookMenuOpen((prev) => !prev)}
@@ -674,10 +880,10 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 </button>
 
                 {isNotebookMenuOpen && (
-                  <div className="absolute right-0 top-10 w-56 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs animate-in fade-in zoom-in-95">
+                  <div className="absolute right-0 top-10 w-60 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs animate-in fade-in zoom-in-95">
                     <div className="px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-oled-muted border-b border-oled-border mb-1 flex items-center gap-1.5">
                       <Archive className="w-3 h-3 text-brand-400" />
-                      <span>Notebook Backup</span>
+                      <span>Notebook Backup &amp; Files</span>
                     </div>
 
                     <button
@@ -689,6 +895,24 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                     </button>
 
                     <button
+                      onClick={() => handleExportFormat('pdf')}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <FileText className="w-3.5 h-3.5 text-rose-400 flex-shrink-0" />
+                      <span>Export as PDF (.pdf)</span>
+                    </button>
+
+                    <button
+                      onClick={() => handleExportFormat('epub')}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <BookOpen className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                      <span>Export as EPUB (.epub)</span>
+                    </button>
+
+                    <div className="my-1 border-t border-oled-border" />
+
+                    <button
                       onClick={() => {
                         setIsNotebookMenuOpen(false);
                         feyImportInputRef.current?.click();
@@ -696,7 +920,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                       className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
                     >
                       <Upload className="w-3.5 h-3.5 text-accent-400 flex-shrink-0" />
-                      <span>Import .fey Backup</span>
+                      <span>Import File (.pdf/.epub/.md/.txt/.fey)</span>
                     </button>
                   </div>
                 )}
@@ -863,6 +1087,15 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 noteId={selectedNote.id}
                 paperType={paperType}
                 onChangePaperType={(type) => setPaperType(type)}
+                canvasMode={canvasMode}
+                onChangeCanvasMode={(mode) => setCanvasMode(mode)}
+                pageCount={pageCount}
+                onChangePageCount={(count) => setPageCount(Math.max(1, count))}
+                pageSize={pageSize}
+                onChangePageSize={(size) => setPageSize(size)}
+                pageBackground={pageBackground}
+                onChangePageBackground={(bg) => setPageBackground(bg)}
+                onRequestNewNote={() => openNewNoteModal('stylus')}
               />
             ) : editorMode === 'split' ? (
               <div className="grid grid-cols-1 md:grid-cols-2 h-full divide-y md:divide-y-0 md:divide-x divide-oled-border">
@@ -906,16 +1139,24 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           <FileText className="w-12 h-12 text-zinc-700 mb-3" />
           <h3 className="text-base font-semibold text-zinc-400">No Note Selected</h3>
           <p className="text-xs text-zinc-500 mt-1 max-w-xs">
-            Select a note from the left sidebar or create a new one to begin your study session.
+            Select a note from the left sidebar or create a new paged or infinite canvas note to begin.
           </p>
           <button
-            onClick={handleCreateNote}
+            onClick={() => openNewNoteModal('stylus')}
             className="mt-4 px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-medium text-xs transition"
           >
             Create New Note
           </button>
         </main>
       )}
+
+      {/* StarNote / Notability Style New Note Chooser Modal */}
+      <NewNoteModal
+        isOpen={isNewNoteModalOpen}
+        defaultOpenIn={newNoteDefaultOpenIn}
+        onClose={() => setIsNewNoteModalOpen(false)}
+        onCreate={handleCreateNoteFromModal}
+      />
     </div>
   );
 };

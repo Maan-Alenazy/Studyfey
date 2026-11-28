@@ -43,8 +43,13 @@
     background-color: #f1f5f9 !important;
   }
 
+  html:not(.dark) .hover\:bg-oled-hover:hover,
+  html:not(.dark) .bg-oled-hover {
+    background-color: #e2e8f0 !important;
+  }
+
   html:not(.dark) .border-oled-border {
-    border-color: #e2e8f0 !important;
+    border-color: #cbd5e1 !important;
   }
 
   html:not(.dark) .text-oled-text {
@@ -52,7 +57,62 @@
   }
 
   html:not(.dark) .text-oled-muted {
-    color: #64748b !important;
+    color: #475569 !important;
+  }
+
+  /* High-contrast light-mode text & neutral surface overrides (preserving white text on colored primary buttons) */
+  html:not(.dark) .text-white:not([class*="bg-brand-5"]):not([class*="bg-brand-6"]):not([class*="bg-accent-5"]):not([class*="bg-accent-6"]):not([class*="bg-emerald-5"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-5"]):not([class*="bg-red-5"]):not([class*="bg-blue-5"]):not([class*="bg-amber-5"]):not([class*="bg-zinc-9"]) {
+    color: #0f172a !important;
+  }
+
+  html:not(.dark) .text-zinc-100,
+  html:not(.dark) .text-zinc-200 {
+    color: #1e293b !important;
+  }
+
+  html:not(.dark) .text-zinc-300 {
+    color: #334155 !important;
+  }
+
+  html:not(.dark) .text-zinc-400 {
+    color: #475569 !important;
+  }
+
+  html:not(.dark) .bg-zinc-800,
+  html:not(.dark) .bg-zinc-800\/80 {
+    background-color: #e2e8f0 !important;
+    color: #0f172a;
+  }
+
+  html:not(.dark) .bg-zinc-900 {
+    background-color: #e2e8f0 !important;
+  }
+
+  html:not(.dark) .bg-zinc-950\/90 {
+    background-color: #e2e8f0 !important;
+  }
+
+  html:not(.dark) .text-brand-300 {
+    color: #0284c7 !important;
+  }
+
+  html:not(.dark) .text-accent-300,
+  html:not(.dark) .text-accent-200 {
+    color: #7c3aed !important;
+  }
+
+  html:not(.dark) .text-emerald-300 {
+    color: #059669 !important;
+  }
+
+  html:not(.dark) .text-amber-300 {
+    color: #b45309 !important;
+  }
+
+  html:not(.dark) input,
+  html:not(.dark) textarea,
+  html:not(.dark) select {
+    color: #0f172a;
   }
 }
 

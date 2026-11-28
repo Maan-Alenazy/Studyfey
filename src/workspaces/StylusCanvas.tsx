@@ -11,14 +11,31 @@ import {
   Grid,
   AlignJustify,
   Square,
+  CircleDot,
   Download,
   Eye,
   EyeOff,
   RotateCcw,
   ShieldCheck,
+  FileText,
+  Infinity as InfinityIcon,
+  Plus,
+  Minus,
+  ChevronUp,
+  ChevronDown,
+  FilePlus,
 } from 'lucide-react';
 import { db } from '../db';
-import type { HideTapeRegion, Stroke, StrokePoint, StrokeTool } from '../types';
+import type {
+  HideTapeRegion,
+  NoteCanvasMode,
+  NotePageBackground,
+  NotePageSize,
+  NotePaperType,
+  Stroke,
+  StrokePoint,
+  StrokeTool,
+} from '../types';
 import {
   getStrokeBoundingBox,
   getViewportBounds,
@@ -29,6 +46,13 @@ import {
 import { renderSingleStroke, smoothIncomingPoint } from '../utils/inkRenderer';
 import { loadHideTapeBoxes, syncHideTapeBoxesToSM2 } from '../utils/hideTapeSync';
 import {
+  getPageBackgroundColors,
+  getPageRect,
+  PAGE_DIMENSIONS,
+  PAGE_GAP,
+  PAGE_TOP_MARGIN,
+} from '../utils/noteDefaults';
+import {
   HideTapeOverlay,
   type HideTapeInteractionMode,
 } from '../components/HideTapeOverlay';
@@ -36,8 +60,17 @@ import { ColorWheelPicker, type ColorTargetGroup } from '../components/ColorWhee
 
 interface StylusCanvasProps {
   noteId: string;
-  paperType: 'grid' | 'lined' | 'blank';
-  onChangePaperType: (type: 'grid' | 'lined' | 'blank') => void;
+  paperType: NotePaperType;
+  onChangePaperType: (type: NotePaperType) => void;
+  canvasMode?: NoteCanvasMode;
+  onChangeCanvasMode?: (mode: NoteCanvasMode) => void;
+  pageCount?: number;
+  onChangePageCount?: (count: number) => void;
+  pageSize?: NotePageSize;
+  onChangePageSize?: (size: NotePageSize) => void;
+  pageBackground?: NotePageBackground;
+  onChangePageBackground?: (bg: NotePageBackground) => void;
+  onRequestNewNote?: () => void;
 }
 
 type CanvasTool =
@@ -108,9 +141,19 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   noteId,
   paperType,
   onChangePaperType,
+  canvasMode = 'infinite',
+  onChangeCanvasMode,
+  pageCount = 1,
+  onChangePageCount,
+  pageSize = 'a4',
+  onChangePageSize,
+  pageBackground = 'dark',
+  onChangePageBackground,
+  onRequestNewNote,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasAreaRef = useRef<HTMLDivElement | null>(null);
 
   // Offscreen layered canvases so highlighters always render behind dark ink
   const highlightLayerRef = useRef<HTMLCanvasElement | null>(null);
@@ -241,6 +284,143 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     };
   }, [noteId]);
 
+  const safePageCount = Math.max(1, pageCount || 1);
+
+  // Helper to compute ideal centered camera for Paged mode
+  const getDefaultCameraForMode = useCallback((): CameraState => {
+    if (canvasMode !== 'paged') {
+      return { x: 0, y: 0, zoom: 1 };
+    }
+    const area = canvasAreaRef.current || containerRef.current;
+    const viewWidth = area ? area.clientWidth : 900;
+    const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+    const padding = 48;
+    const fitZoom = Math.min(1, Math.max(0.45, (viewWidth - padding) / dim.width));
+    const centeredX = Math.round((viewWidth - dim.width * fitZoom) / 2);
+    return { x: centeredX, y: 12, zoom: fitZoom };
+  }, [canvasMode, pageSize]);
+
+  // Center camera cleanly when switching notes, canvasMode, or pageSize
+  useEffect(() => {
+    const nextCam = getDefaultCameraForMode();
+    updateCamera(nextCam);
+  }, [noteId, canvasMode, pageSize, getDefaultCameraForMode, updateCamera]);
+
+  // Draw discrete StarNote/Notability pages in world space when in 'paged' mode
+  const drawPagedSheets = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      dpr: number,
+      cam: CameraState,
+      viewWidth: number,
+      viewHeight: number
+    ) => {
+      if (canvasMode !== 'paged') return;
+
+      const palette = getPageBackgroundColors(pageBackground);
+      const viewBounds = getViewportBounds(viewWidth, viewHeight, cam);
+
+      ctx.save();
+      ctx.setTransform(
+        dpr * cam.zoom,
+        0,
+        0,
+        dpr * cam.zoom,
+        cam.x * dpr,
+        cam.y * dpr
+      );
+
+      for (let i = 0; i < safePageCount; i++) {
+        const page = getPageRect(i, pageSize);
+        if (
+          page.y + page.height < viewBounds.minY - 80 ||
+          page.y > viewBounds.maxY + 80
+        ) {
+          continue;
+        }
+
+        // Subtle sheet drop shadow
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.32)';
+        ctx.shadowBlur = 18;
+        ctx.shadowOffsetY = 6;
+        ctx.fillStyle = palette.fill;
+        ctx.fillRect(page.x, page.y, page.width, page.height);
+        ctx.restore();
+
+        // Clipped paper template ruling inside page bounds
+        if (paperType !== 'blank') {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(page.x, page.y, page.width, page.height);
+          ctx.clip();
+          ctx.strokeStyle = palette.line;
+          ctx.fillStyle = palette.line;
+          ctx.lineWidth = 1;
+
+          if (paperType === 'grid') {
+            const step = 28;
+            ctx.beginPath();
+            for (let gx = page.x + step; gx < page.x + page.width; gx += step) {
+              ctx.moveTo(gx, page.y);
+              ctx.lineTo(gx, page.y + page.height);
+            }
+            for (let gy = page.y + step; gy < page.y + page.height; gy += step) {
+              ctx.moveTo(page.x, gy);
+              ctx.lineTo(page.x + page.width, gy);
+            }
+            ctx.stroke();
+          } else if (paperType === 'lined') {
+            const step = 32;
+            ctx.beginPath();
+            for (let gy = page.y + 56; gy < page.y + page.height; gy += step) {
+              ctx.moveTo(page.x, gy);
+              ctx.lineTo(page.x + page.width, gy);
+            }
+            ctx.stroke();
+            // Subtle vertical margin rule
+            ctx.strokeStyle =
+              pageBackground === 'dark'
+                ? 'rgba(244, 63, 94, 0.25)'
+                : 'rgba(244, 63, 94, 0.35)';
+            ctx.beginPath();
+            ctx.moveTo(page.x + 68, page.y);
+            ctx.lineTo(page.x + 68, page.y + page.height);
+            ctx.stroke();
+          } else if (paperType === 'dotted') {
+            const step = 26;
+            for (let gy = page.y + step; gy < page.y + page.height; gy += step) {
+              for (let gx = page.x + step; gx < page.x + page.width; gx += step) {
+                ctx.beginPath();
+                ctx.arc(gx, gy, 1.35, 0, Math.PI * 2);
+                ctx.fill();
+              }
+            }
+          }
+          ctx.restore();
+        }
+
+        // Crisp page outline
+        ctx.strokeStyle = palette.border;
+        ctx.lineWidth = 1.25 / Math.max(0.5, cam.zoom);
+        ctx.strokeRect(page.x, page.y, page.width, page.height);
+
+        // Subtle Page number indicator at bottom-right
+        ctx.fillStyle = palette.textMuted;
+        ctx.font = '600 12px -apple-system, BlinkMacSystemFont, sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText(
+          `Page ${i + 1} of ${safePageCount}`,
+          page.x + page.width - 18,
+          page.y + page.height - 14
+        );
+      }
+
+      ctx.restore();
+    },
+    [canvasMode, pageBackground, pageSize, paperType, safePageCount]
+  );
+
   // Redraw visible strokes using viewport culling + layered highlighter/ink compositing
   const redrawAll = useCallback(
     (strokeList: Stroke[], cam: CameraState) => {
@@ -302,13 +482,14 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         }
       }
 
-      // Composite highlight layer first, then crisp ink layer on top
+      // Composite paged sheets first (when paged), then highlight layer, then crisp ink layer on top
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawPagedSheets(ctx, dpr, cam, viewWidth, viewHeight);
       ctx.drawImage(layers.highlightCanvas, 0, 0);
       ctx.drawImage(layers.inkCanvas, 0, 0);
     },
-    [ensureLayerBuffers]
+    [ensureLayerBuffers, drawPagedSheets]
   );
 
   // Render active in-progress stroke over cached layers for zero-jitter smooth live ink
@@ -323,12 +504,15 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       if (!layers) return;
 
       const dpr = window.devicePixelRatio || 1;
+      const viewWidth = canvas.width / dpr;
+      const viewHeight = canvas.height / dpr;
       const pts = currentPointsRef.current;
       const tool: StrokeTool =
         activeTool === 'hidetape' ? lastWritingToolRef.current : activeTool;
 
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawPagedSheets(ctx, dpr, cam, viewWidth, viewHeight);
 
       if (tool === 'highlighter') {
         ctx.drawImage(layers.highlightCanvas, 0, 0);
@@ -369,16 +553,16 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         }
       }
     },
-    [activeTool, currentColor, ensureLayerBuffers, strokeSize]
+    [activeTool, currentColor, drawPagedSheets, ensureLayerBuffers, strokeSize]
   );
 
   // Adjust canvas size to container
   const resizeCanvas = useCallback(() => {
     const canvas = canvasRef.current;
-    const container = containerRef.current;
-    if (!canvas || !container) return;
+    const area = canvasAreaRef.current || containerRef.current;
+    if (!canvas || !area) return;
 
-    const rect = container.getBoundingClientRect();
+    const rect = area.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
 
     canvas.style.width = `${rect.width}px`;
@@ -787,7 +971,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   };
 
-  // Mouse wheel / trackpad zoom centered at cursor
+  // Mouse wheel / trackpad navigation:
+  // In Paged mode: scroll vertically through pages; Ctrl/Cmd + wheel zooms at cursor.
+  // In Infinite mode: wheel zooms at cursor.
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -796,6 +982,20 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const cam = cameraRef.current;
+
+    if (canvasMode === 'paged' && !e.ctrlKey && !e.metaKey) {
+      const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+      const totalWorldHeight =
+        PAGE_TOP_MARGIN * 2 +
+        safePageCount * dim.height +
+        Math.max(0, safePageCount - 1) * PAGE_GAP;
+      const minY = Math.min(24, rect.height - totalWorldHeight * cam.zoom - 100);
+      const maxY = 120;
+      const nextY = Math.min(maxY, Math.max(minY, cam.y - e.deltaY));
+      const nextX = cam.x - e.deltaX;
+      updateCamera({ ...cam, x: nextX, y: nextY });
+      return;
+    }
 
     const zoomFactor = e.deltaY < 0 ? 1.08 : 0.92;
     const nextZoom = Math.min(Math.max(cam.zoom * zoomFactor, 0.35), 4);
@@ -806,6 +1006,47 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       y: sy - world.y * nextZoom,
       zoom: nextZoom,
     });
+  };
+
+  // Compute current active page index from camera center (1-based)
+  const currentPageIndex = (() => {
+    if (canvasMode !== 'paged') return 1;
+    const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+    const areaHeight = canvasAreaRef.current?.clientHeight || 600;
+    const centerWorldY = (areaHeight / 2 - camera.y) / Math.max(0.1, camera.zoom);
+    const idx = Math.floor((centerWorldY - PAGE_TOP_MARGIN) / (dim.height + PAGE_GAP));
+    return Math.min(safePageCount, Math.max(1, idx + 1));
+  })();
+
+  const jumpToPage = (targetOneBasedPage: number) => {
+    const clamped = Math.min(safePageCount, Math.max(1, targetOneBasedPage));
+    const pageRect = getPageRect(clamped - 1, pageSize);
+    const cam = cameraRef.current;
+    updateCamera({
+      ...cam,
+      y: Math.round(24 - pageRect.y * cam.zoom),
+    });
+  };
+
+  const handleAddPage = () => {
+    const nextCount = safePageCount + 1;
+    onChangePageCount?.(nextCount);
+    const newPageRect = getPageRect(nextCount - 1, pageSize);
+    const cam = cameraRef.current;
+    updateCamera({
+      ...cam,
+      y: Math.round(24 - newPageRect.y * cam.zoom),
+    });
+  };
+
+  const handleRemoveLastPage = () => {
+    if (safePageCount <= 1) return;
+    if (window.confirm(`Remove Page ${safePageCount}?`)) {
+      onChangePageCount?.(safePageCount - 1);
+      if (currentPageIndex >= safePageCount) {
+        jumpToPage(safePageCount - 1);
+      }
+    }
   };
 
   // Tool & Color Helpers
@@ -953,8 +1194,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   };
 
-  // Dynamic paper background aligned with camera pan & zoom
+  // Dynamic paper background aligned with camera pan & zoom (Infinite mode only; Paged mode draws ruling clipped inside each sheet)
   const getPaperBackgroundStyle = (): React.CSSProperties => {
+    if (canvasMode === 'paged') {
+      return {};
+    }
     if (paperType === 'grid') {
       const step = 24 * camera.zoom;
       return {
@@ -972,11 +1216,21 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         backgroundPosition: `0px ${camera.y}px`,
       };
     }
+    if (paperType === 'dotted') {
+      const step = 24 * camera.zoom;
+      return {
+        backgroundImage: 'radial-gradient(#3f3f46 1.2px, transparent 1.2px)',
+        backgroundSize: `${step}px ${step}px`,
+        backgroundPosition: `${camera.x}px ${camera.y}px`,
+      };
+    }
     return {};
   };
 
   const isCameraMoved =
-    camera.x !== 0 || camera.y !== 0 || Math.abs(camera.zoom - 1) > 0.01;
+    canvasMode === 'paged'
+      ? Math.abs(camera.zoom - getDefaultCameraForMode().zoom) > 0.03
+      : camera.x !== 0 || camera.y !== 0 || Math.abs(camera.zoom - 1) > 0.01;
 
   return (
     <div className="flex flex-col h-full w-full select-none" ref={containerRef}>
@@ -1137,7 +1391,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           <span className="font-mono text-zinc-300 w-5">{strokeSize}px</span>
         </div>
 
-        {/* Paper Background Style Toggle */}
+        {/* Paper Background Style Toggle (Grid / Lined / Dotted / Blank) */}
         <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border">
           <button
             onClick={() => onChangePaperType('grid')}
@@ -1162,6 +1416,17 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             <AlignJustify className="w-4 h-4" />
           </button>
           <button
+            onClick={() => onChangePaperType('dotted')}
+            className={`p-1.5 rounded-lg transition ${
+              paperType === 'dotted'
+                ? 'bg-brand-500 text-white'
+                : 'text-oled-muted hover:text-white'
+            }`}
+            title="Dotted Paper"
+          >
+            <CircleDot className="w-4 h-4" />
+          </button>
+          <button
             onClick={() => onChangePaperType('blank')}
             className={`p-1.5 rounded-lg transition ${
               paperType === 'blank'
@@ -1174,13 +1439,61 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           </button>
         </div>
 
+        {/* Canvas Mode Switcher (Pages vs Infinite) + New Note Button */}
+        {(onChangeCanvasMode || onRequestNewNote) && (
+          <div className="flex items-center gap-1">
+            {onChangeCanvasMode && (
+              <div className="flex items-center gap-0.5 bg-oled-bg p-1 rounded-xl border border-oled-border">
+                <button
+                  type="button"
+                  onClick={() => onChangeCanvasMode('paged')}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold transition ${
+                    canvasMode === 'paged'
+                      ? 'bg-brand-500 text-white shadow'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title="Normal Paged Notes (A4 / Letter / Wide)"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline">Pages</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeCanvasMode('infinite')}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold transition ${
+                    canvasMode === 'infinite'
+                      ? 'bg-accent-500 text-white shadow'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title="Infinite Canvas Whiteboard"
+                >
+                  <InfinityIcon className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline">Infinite</span>
+                </button>
+              </div>
+            )}
+
+            {onRequestNewNote && (
+              <button
+                type="button"
+                onClick={onRequestNewNote}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-brand-500/20 border border-brand-500/40 text-brand-300 hover:bg-brand-500/30 text-xs font-semibold transition"
+                title="Create a new Paged or Infinite Stylus Note"
+              >
+                <FilePlus className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">New Note</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Undo / Redo / Reset Camera / Clear / Export */}
         <div className="flex items-center gap-1">
           {isCameraMoved && (
             <button
-              onClick={() => updateCamera({ x: 0, y: 0, zoom: 1 })}
+              onClick={() => updateCamera(getDefaultCameraForMode())}
               className="px-2 py-1 rounded-lg bg-oled-bg border border-oled-border text-[10px] font-mono text-brand-300 hover:text-white flex items-center gap-1 transition"
-              title="Reset Pan & Zoom"
+              title="Reset View & Zoom"
             >
               <RotateCcw className="w-3 h-3" />
               <span>{Math.round(camera.zoom * 100)}%</span>
@@ -1222,7 +1535,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       {/* Drawing Canvas Area with touch-action: none for Stylus Ergonomics */}
       <div
-        className="relative flex-1 w-full h-full overflow-hidden bg-oled-bg"
+        ref={canvasAreaRef}
+        className={`relative flex-1 w-full h-full overflow-hidden ${
+          canvasMode === 'paged' ? 'bg-zinc-950/90' : 'bg-oled-bg'
+        }`}
         style={getPaperBackgroundStyle()}
         onWheel={handleWheel}
       >
@@ -1232,9 +1548,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerCancel}
-          className={`absolute inset-0 w-full h-full touch-none ${
-            stylusOnlyMode ? 'cursor-crosshair' : 'cursor-crosshair'
-          }`}
+          className="absolute inset-0 w-full h-full touch-none cursor-crosshair"
           style={{ touchAction: 'none' }}
         />
 
@@ -1250,6 +1564,109 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           onUpdateLabel={handleUpdateTapeLabel}
           onDeleteBox={handleDeleteTapeBox}
         />
+
+        {/* Floating Page Navigator & Sheet Controls (Normal Paged Notes Mode) */}
+        {canvasMode === 'paged' && (
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-2xl bg-oled-panel/95 backdrop-blur-md border border-oled-border shadow-2xl text-xs">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => jumpToPage(currentPageIndex - 1)}
+                disabled={currentPageIndex <= 1}
+                className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover disabled:opacity-30 transition"
+                title="Previous Page"
+              >
+                <ChevronUp className="w-4 h-4" />
+              </button>
+              <span className="font-mono text-[11px] font-semibold text-white px-1.5">
+                Page {currentPageIndex} / {safePageCount}
+              </span>
+              <button
+                type="button"
+                onClick={() => jumpToPage(currentPageIndex + 1)}
+                disabled={currentPageIndex >= safePageCount}
+                className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover disabled:opacity-30 transition"
+                title="Next Page"
+              >
+                <ChevronDown className="w-4 h-4" />
+              </button>
+            </div>
+
+            {onChangePageCount && (
+              <>
+                <div className="h-4 w-[1px] bg-oled-border" />
+                <button
+                  type="button"
+                  onClick={handleAddPage}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-brand-500 hover:bg-brand-600 text-white font-semibold text-[11px] transition"
+                  title="Append a new blank page"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Page</span>
+                </button>
+                {safePageCount > 1 && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveLastPage}
+                    className="p-1 rounded-lg text-oled-muted hover:text-red-400 hover:bg-oled-hover transition"
+                    title="Remove last page"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </>
+            )}
+
+            {onChangePageSize && (
+              <>
+                <div className="h-4 w-[1px] bg-oled-border hidden sm:block" />
+                <div className="hidden sm:flex items-center gap-0.5 bg-oled-bg p-0.5 rounded-lg border border-oled-border">
+                  {(Object.keys(PAGE_DIMENSIONS) as NotePageSize[]).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => onChangePageSize(sz)}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition ${
+                        pageSize === sz
+                          ? 'bg-brand-500 text-white'
+                          : 'text-oled-muted hover:text-white'
+                      }`}
+                    >
+                      {PAGE_DIMENSIONS[sz].shortLabel}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {onChangePageBackground && (
+              <>
+                <div className="h-4 w-[1px] bg-oled-border hidden md:block" />
+                <div className="hidden md:flex items-center gap-1.5" title="Page Paper Tone">
+                  {(
+                    [
+                      { id: 'dark', cls: 'bg-[#111116]', label: 'OLED Dark' },
+                      { id: 'paper', cls: 'bg-white', label: 'White Paper' },
+                      { id: 'cream', cls: 'bg-[#fbf5e6]', label: 'Warm Cream' },
+                    ] as Array<{ id: NotePageBackground; cls: string; label: string }>
+                  ).map((tone) => (
+                    <button
+                      key={tone.id}
+                      type="button"
+                      onClick={() => onChangePageBackground(tone.id)}
+                      title={tone.label}
+                      className={`w-4 h-4 rounded-full border transition ${tone.cls} ${
+                        pageBackground === tone.id
+                          ? 'ring-2 ring-brand-400 border-brand-400 scale-110'
+                          : 'border-zinc-500 opacity-75 hover:opacity-100'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

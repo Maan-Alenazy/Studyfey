@@ -21,6 +21,7 @@ import {
   Brain,
   ExternalLink,
   RefreshCw,
+  Download,
 } from 'lucide-react';
 import { db } from '../db';
 import type { Book, BookHighlight, Deck, FeynmanSession, Flashcard, Note } from '../types';
@@ -32,8 +33,10 @@ import {
   type ReaderTheme,
 } from '../components/PdfReaderView';
 import { extractTextToc, formatPlainTextParagraphs } from '../utils/textReaderUtils';
+import { exportBookFile, exportBookHighlights } from '../utils/fileExport';
 
 interface BooksWorkspaceProps {
+  initialBookId?: string;
   onNavigateToCards?: (deckId: string) => void;
   onNavigateToNotes?: (noteId: string) => void;
   onNavigateToFeynmanSession?: (sessionId: string) => void;
@@ -104,6 +107,7 @@ function deriveShortConceptTitle(bookTitle: string, passage: string): string {
 }
 
 export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
+  initialBookId,
   onNavigateToCards,
   onNavigateToFeynmanSession,
 }) => {
@@ -187,7 +191,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
-  }, []);
+  }, [initialBookId]);
 
   const loadBooks = async () => {
     try {
@@ -223,7 +227,14 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
         setSelectedBook(starterBook);
       } else {
         setBooks(allBooks);
-        if (!selectedBook && allBooks.length > 0) {
+        if (initialBookId) {
+          const target = allBooks.find((b) => b.id === initialBookId);
+          if (target) {
+            setSelectedBook(target);
+          } else if (!selectedBook) {
+            setSelectedBook(allBooks[0]);
+          }
+        } else if (!selectedBook && allBooks.length > 0) {
           setSelectedBook(allBooks[0]);
         }
       }
@@ -773,13 +784,27 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                       <p className="text-[10px] text-oled-muted truncate mt-0.5">{b.author}</p>
                     )}
                   </div>
-                  <button
-                    onClick={(e) => handleDeleteBook(b.id, e)}
-                    className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition"
-                    title="Delete book"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-0.5 flex-shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        exportBookFile(b);
+                        showToast('highlight', `Exported "${b.title}.${b.type}".`);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-brand-400 transition"
+                      title={`Export original .${b.type} file`}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={(e) => handleDeleteBook(b.id, e)}
+                      className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition"
+                      title="Delete book"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex items-center justify-between mt-2.5 text-[10px] text-oled-muted">
@@ -935,6 +960,20 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                 <span className="hidden sm:inline">
                   {isCurrentBookmarked ? 'Bookmarked' : 'Bookmark'}
                 </span>
+              </button>
+
+              {/* Export Original Book File */}
+              <button
+                type="button"
+                onClick={() => {
+                  exportBookFile(selectedBook);
+                  showToast('highlight', `Exported "${selectedBook.title}.${selectedBook.type}".`);
+                }}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-oled-card border border-oled-border hover:bg-oled-hover text-zinc-200 hover:text-white text-xs font-medium transition"
+                title={`Export book as .${selectedBook.type}`}
+              >
+                <Download className="w-3.5 h-3.5 text-brand-400" />
+                <span className="hidden lg:inline uppercase">.{selectedBook.type}</span>
               </button>
 
               {/* Side capture drawer trigger */}
@@ -1461,9 +1500,37 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                       </div>
                     )}
 
-                    <h4 className="text-[11px] uppercase font-bold text-oled-muted pt-3 border-t border-oled-border">
-                      Saved Highlights ({selectedBook.highlights.length})
-                    </h4>
+                    <div className="flex items-center justify-between gap-2 pt-3 border-t border-oled-border">
+                      <h4 className="text-[11px] uppercase font-bold text-oled-muted">
+                        Saved Highlights ({selectedBook.highlights.length})
+                      </h4>
+                      {selectedBook.highlights.length > 0 && (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              exportBookHighlights(selectedBook, 'md');
+                              showToast('highlight', 'Exported highlights as Markdown (.md).');
+                            }}
+                            className="px-2 py-0.5 rounded-lg bg-oled-card border border-oled-border hover:border-brand-500 text-[10px] font-mono text-brand-300 transition"
+                            title="Export highlights as .md"
+                          >
+                            .md
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              exportBookHighlights(selectedBook, 'txt');
+                              showToast('highlight', 'Exported highlights as Plain Text (.txt).');
+                            }}
+                            className="px-2 py-0.5 rounded-lg bg-oled-card border border-oled-border hover:border-brand-500 text-[10px] font-mono text-zinc-300 transition"
+                            title="Export highlights as .txt"
+                          >
+                            .txt
+                          </button>
+                        </div>
+                      )}
+                    </div>
                     {selectedBook.highlights.length === 0 ? (
                       <p className="text-xs text-zinc-500 italic">
                         Highlight any passage in the book to convert it to a flashcard or Feynman node.

@@ -100,10 +100,20 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
 
           <button
             onClick={onOpenSettings}
-            className="w-11 h-11 rounded-xl flex items-center justify-center text-oled-muted hover:text-zinc-200 hover:bg-oled-hover transition active:scale-95"
-            title="Settings & Vault Backup"
+            className={`relative w-14 h-12 rounded-xl flex flex-col items-center justify-center transition active:scale-95 ${
+              currentTab === 'settings'
+                ? 'bg-brand-500/15 text-brand-400 font-semibold shadow-inner'
+                : 'text-oled-muted hover:text-zinc-200 hover:bg-oled-hover'
+            }`}
+            title="Settings & Preferences"
           >
-            <Settings className="w-5 h-5" />
+            {currentTab === 'settings' && (
+              <span className="absolute left-[-8px] top-1/2 -translate-y-1/2 w-1.5 h-6 rounded-r-full bg-brand-400 shadow-sm shadow-brand-400/50" />
+            )}
+            <Settings className={`w-5 h-5 ${currentTab === 'settings' ? 'text-brand-300' : ''}`} />
+            <span className="text-[10px] mt-0.5 tracking-tight leading-none scale-90">
+              Settings
+            </span>
           </button>
         </div>
       </aside>
@@ -131,10 +141,14 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
         })}
         <button
           onClick={onOpenSettings}
-          className="flex flex-col items-center justify-center flex-1 py-1 text-oled-muted hover:text-zinc-200"
+          className={`flex flex-col items-center justify-center flex-1 py-1 transition ${
+            currentTab === 'settings'
+              ? 'text-brand-400 font-semibold'
+              : 'text-oled-muted hover:text-zinc-200'
+          }`}
         >
           <Settings className="w-5 h-5" />
-          <span className="text-[10px] mt-0.5">Vault</span>
+          <span className="text-[10px] mt-0.5">Settings</span>
         </button>
       </nav>
     </>

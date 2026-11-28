@@ -3,7 +3,6 @@ import type { MascotCelebrationReason, WorkspaceTab } from './types';
 import { seedDatabaseIfEmpty } from './db/seed';
 import { NavigationRail } from './components/NavigationRail';
 import { PomodoroTimer } from './components/PomodoroTimer';
-import { SettingsModal } from './components/SettingsModal';
 import { GlobalSearchPalette } from './components/GlobalSearchPalette';
 import { StudyMascot, type MascotReaction } from './components/StudyMascot';
 import { WorkspaceRecorderControl } from './components/WorkspaceRecorderControl';
@@ -13,13 +12,14 @@ import { BooksWorkspace } from './workspaces/BooksWorkspace';
 import { CardsWorkspace } from './workspaces/CardsWorkspace';
 import { TasksWorkspace } from './workspaces/TasksWorkspace';
 import { FeynmanWorkspace } from './workspaces/FeynmanWorkspace';
+import { SettingsWorkspace } from './workspaces/SettingsWorkspace';
 import { Tablet, Search } from 'lucide-react';
 
 export const App: React.FC = () => {
   // Hash-based routing for 100% reliable local, Vercel, and Capacitor file:// WebView operation
   const [currentTab, setCurrentTab] = useState<WorkspaceTab>(() => {
     const hash = window.location.hash.replace('#/', '').replace('#', '');
-    if (['files', 'mind', 'books', 'cards', 'tasks', 'feynman'].includes(hash)) {
+    if (['files', 'mind', 'books', 'cards', 'tasks', 'feynman', 'settings'].includes(hash)) {
       return hash as WorkspaceTab;
     }
     return 'files';
@@ -27,6 +27,7 @@ export const App: React.FC = () => {
 
   // Cross-workspace navigation payload states
   const [targetNoteId, setTargetNoteId] = useState<string | undefined>(undefined);
+  const [targetBookId, setTargetBookId] = useState<string | undefined>(undefined);
   const [targetDeckId, setTargetDeckId] = useState<string | undefined>(undefined);
   const [targetFeynmanSessionId, setTargetFeynmanSessionId] = useState<string | undefined>(undefined);
 
@@ -41,9 +42,6 @@ export const App: React.FC = () => {
   // Celebratory mascot reaction state
   const [mascotReaction, setMascotReaction] = useState<MascotReaction | null>(null);
   const mascotTimerRef = useRef<number | null>(null);
-
-  // Settings modal
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   // Dark / Light Theme
   const [isDark, setIsDark] = useState<boolean>(() => {
@@ -105,7 +103,7 @@ export const App: React.FC = () => {
     // 2. Hash routing sync
     const handleHashChange = () => {
       const hash = window.location.hash.replace('#/', '').replace('#', '');
-      if (['files', 'mind', 'books', 'cards', 'tasks', 'feynman'].includes(hash)) {
+      if (['files', 'mind', 'books', 'cards', 'tasks', 'feynman', 'settings'].includes(hash)) {
         setCurrentTab(hash as WorkspaceTab);
       }
     };
@@ -175,13 +173,18 @@ export const App: React.FC = () => {
     handleSelectTab('cards');
   };
 
+  const handleNavigateToBook = (bookId: string) => {
+    setTargetBookId(bookId);
+    handleSelectTab('books');
+  };
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-oled-bg text-oled-text font-sans antialiased">
       {/* Slim 72px Left Navigation Rail for Tablet Thumb & S-Pen Reach */}
       <NavigationRail
         currentTab={currentTab}
         onSelectTab={handleSelectTab}
-        onOpenSettings={() => setIsSettingsOpen(true)}
+        onOpenSettings={() => handleSelectTab('settings')}
         isOffline={isOffline}
       />
 
@@ -206,6 +209,8 @@ export const App: React.FC = () => {
                 ? 'SM-2 Spaced Repetition'
                 : currentTab === 'tasks'
                 ? 'Study Kanban Board'
+                : currentTab === 'settings'
+                ? 'Settings & Preferences'
                 : 'Feynman Active Recall'}
             </span>
           </div>
@@ -295,6 +300,7 @@ export const App: React.FC = () => {
               initialNoteId={targetNoteId}
               onNavigateToFeynman={handleNavigateToFeynman}
               onNavigateToCards={handleNavigateToCards}
+              onNavigateToBook={handleNavigateToBook}
               onActiveNoteChange={setActiveNoteId}
               attachmentRefreshTick={attachmentRefreshTick}
             />
@@ -309,6 +315,7 @@ export const App: React.FC = () => {
 
           {currentTab === 'books' && (
             <BooksWorkspace
+              initialBookId={targetBookId}
               onNavigateToCards={handleNavigateToCards}
               onNavigateToNotes={handleNavigateToNote}
               onNavigateToFeynmanSession={handleNavigateToFeynmanSession}
@@ -353,6 +360,19 @@ export const App: React.FC = () => {
               }
             />
           )}
+
+          {currentTab === 'settings' && (
+            <SettingsWorkspace
+              isDark={isDark}
+              onToggleTheme={(nextDark) =>
+                setIsDark((prev) => (typeof nextDark === 'boolean' ? nextDark : !prev))
+              }
+              isStorageProtected={isStorageProtected}
+              onStorageProtectedChange={setIsStorageProtected}
+              onNavigateToNote={handleNavigateToNote}
+              onNavigateToBook={handleNavigateToBook}
+            />
+          )}
         </main>
       </div>
 
@@ -362,16 +382,6 @@ export const App: React.FC = () => {
         onClose={() => setIsSearchOpen(false)}
         onJumpToNote={handleNavigateToNote}
         onJumpToFeynmanSession={handleNavigateToFeynmanSession}
-      />
-
-      {/* Settings & Vault Backup Modal */}
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        isDark={isDark}
-        onToggleTheme={() => setIsDark(!isDark)}
-        isStorageProtected={isStorageProtected}
-        onStorageProtectedChange={setIsStorageProtected}
       />
     </div>
   );

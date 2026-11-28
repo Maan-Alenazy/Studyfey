@@ -1,0 +1,913 @@
+import JSZip from 'jszip';
+import { db } from '../db';
+import type { Book, Note, NotePageBackground, NotePageSize, NotePaperType, Stroke } from '../types';
+import { restoreNotebookFromFey } from './feyBackup';
+import { parseEpubFromDataUrl } from './epubParser';
+import { renderSingleStroke } from './inkRenderer';
+import { getStrokeBoundingBox } from './canvasGeometry';
+import {
+  getPageBackgroundColors,
+  getPageRect,
+  loadNoteDefaults,
+  PAGE_DIMENSIONS,
+} from './noteDefaults';
+
+function sanitizeFilename(name: string, fallback = 'studyfey_file'): string {
+  const clean = (name || fallback)
+    .trim()
+    .replace(/[^a-z0-9_\-\s]/gi, '')
+    .replace(/\s+/g, '_')
+    .toLowerCase();
+  return clean || fallback;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function stripMarkdownToPlainText(md: string): string {
+  return md
+    .replace(/\r\n/g, '\n')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .replace(/\*(.*?)\*/g, '$1')
+    .replace(/`{1,3}([^`]+)`{1,3}/g, '$1')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)')
+    .replace(/^>\s?/gm, '')
+    .trim();
+}
+
+function drawPaperPatternOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  paperType: NotePaperType,
+  bg: NotePageBackground
+) {
+  const palette = getPageBackgroundColors(bg);
+  ctx.fillStyle = palette.fill;
+  ctx.fillRect(0, 0, width, height);
+
+  if (paperType === 'blank') return;
+
+  ctx.save();
+  ctx.strokeStyle = palette.line;
+  ctx.fillStyle = palette.line;
+  ctx.lineWidth = 1;
+
+  if (paperType === 'grid') {
+    const step = 28;
+    ctx.beginPath();
+    for (let x = step; x < width; x += step) {
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+    }
+    for (let y = step; y < height; y += step) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+    }
+    ctx.stroke();
+  } else if (paperType === 'lined') {
+    const step = 32;
+    ctx.beginPath();
+    for (let y = 56; y < height; y += step) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+    }
+    ctx.stroke();
+  } else if (paperType === 'dotted') {
+    const step = 26;
+    for (let y = step; y < height; y += step) {
+      for (let x = step; x < width; x += step) {
+        ctx.beginPath();
+        ctx.arc(x, y, 1.35, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.restore();
+}
+
+function renderStrokesOntoContext(
+  ctx: CanvasRenderingContext2D,
+  strokes: Stroke[],
+  offsetX: number,
+  offsetY: number,
+  scale: number,
+  canvasWidth: number,
+  canvasHeight: number
+) {
+  const highlightCanvas = document.createElement('canvas');
+  highlightCanvas.width = canvasWidth;
+  highlightCanvas.height = canvasHeight;
+  const inkCanvas = document.createElement('canvas');
+  inkCanvas.width = canvasWidth;
+  inkCanvas.height = canvasHeight;
+
+  const hCtx = highlightCanvas.getContext('2d');
+  const iCtx = inkCanvas.getContext('2d');
+  if (!hCtx || !iCtx) return;
+
+  hCtx.setTransform(scale, 0, 0, scale, -offsetX * scale, -offsetY * scale);
+  iCtx.setTransform(scale, 0, 0, scale, -offsetX * scale, -offsetY * scale);
+
+  for (const stroke of strokes) {
+    if (!stroke.points || stroke.points.length < 2) continue;
+    if (stroke.tool === 'highlighter') {
+      renderSingleStroke(hCtx, stroke, { taperEnd: true });
+    } else if (stroke.tool === 'eraser') {
+      renderSingleStroke(hCtx, stroke);
+      renderSingleStroke(iCtx, stroke);
+    } else {
+      renderSingleStroke(iCtx, stroke, { taperEnd: true });
+    }
+  }
+
+  ctx.drawImage(highlightCanvas, 0, 0);
+  ctx.drawImage(inkCanvas, 0, 0);
+}
+
+function renderTextPagesToCanvases(title: string, content: string): HTMLCanvasElement[] {
+  const width = 794;
+  const height = 1123;
+  const marginX = 56;
+  const marginTop = 64;
+  const marginBottom = 64;
+  const maxWidth = width - marginX * 2;
+  const lineHeight = 24;
+
+  const plain = stripMarkdownToPlainText(content || '');
+  const rawLines = plain ? plain.split('\n') : ['(Empty note)'];
+
+  const measureCanvas = document.createElement('canvas');
+  const mCtx = measureCanvas.getContext('2d');
+  if (!mCtx) return [];
+  mCtx.font = '15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+
+  const wrapped: string[] = [];
+  for (const rawLine of rawLines) {
+    if (!rawLine.trim()) {
+      wrapped.push('');
+      continue;
+    }
+    const words = rawLine.split(/\s+/);
+    let current = '';
+    for (const word of words) {
+      const test = current ? `${current} ${word}` : word;
+      if (mCtx.measureText(test).width > maxWidth && current) {
+        wrapped.push(current);
+        current = word;
+      } else {
+        current = test;
+      }
+    }
+    if (current) wrapped.push(current);
+  }
+
+  const pages: HTMLCanvasElement[] = [];
+  let lineIdx = 0;
+
+  while (lineIdx < wrapped.length || pages.length === 0) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) break;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+
+    let y = marginTop;
+    if (pages.length === 0) {
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 24px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      ctx.fillText(title || 'Untitled Note', marginX, y);
+      y += 16;
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(marginX, y);
+      ctx.lineTo(width - marginX, y);
+      ctx.stroke();
+      y += 32;
+    }
+
+    ctx.fillStyle = '#1e293b';
+    ctx.font = '15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+
+    while (lineIdx < wrapped.length && y <= height - marginBottom) {
+      const textLine = wrapped[lineIdx];
+      if (textLine) {
+        ctx.fillText(textLine, marginX, y);
+      }
+      y += lineHeight;
+      lineIdx++;
+    }
+
+    // Footer page stamp
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px monospace';
+    ctx.fillText(`StudyFey · Page ${pages.length + 1}`, marginX, height - 28);
+
+    pages.push(canvas);
+    if (lineIdx >= wrapped.length) break;
+  }
+
+  return pages;
+}
+
+function renderStylusPagesToCanvases(
+  note: Note,
+  strokes: Stroke[]
+): HTMLCanvasElement[] {
+  const mode = note.canvasMode || 'infinite';
+  const paperType: NotePaperType = note.paperType || 'grid';
+  const pageBg: NotePageBackground = note.pageBackground || 'dark';
+  const pageSize: NotePageSize = note.pageSize || 'a4';
+  const scale = 1.5;
+
+  if (mode === 'paged') {
+    const count = Math.max(1, note.pageCount || 1);
+    const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+    const canvases: HTMLCanvasElement[] = [];
+
+    for (let i = 0; i < count; i++) {
+      const rect = getPageRect(i, pageSize);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(dim.width * scale);
+      canvas.height = Math.round(dim.height * scale);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+
+      ctx.save();
+      ctx.scale(scale, scale);
+      drawPaperPatternOnCanvas(ctx, dim.width, dim.height, paperType, pageBg);
+      ctx.restore();
+
+      const pageStrokes = strokes.filter((s) => {
+        if (!s.points || s.points.length < 2) return false;
+        const b = getStrokeBoundingBox(s);
+        return (
+          b.maxY >= rect.y &&
+          b.minY <= rect.y + rect.height &&
+          b.maxX >= rect.x &&
+          b.minX <= rect.x + rect.width
+        );
+      });
+
+      renderStrokesOntoContext(
+        ctx,
+        pageStrokes,
+        rect.x,
+        rect.y,
+        scale,
+        canvas.width,
+        canvas.height
+      );
+
+      canvases.push(canvas);
+    }
+    return canvases;
+  }
+
+  // Infinite canvas: crop neatly around all drawn strokes
+  if (strokes.length === 0) return [];
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const s of strokes) {
+    if (!s.points || s.points.length === 0) continue;
+    const b = getStrokeBoundingBox(s);
+    if (b.minX < minX) minX = b.minX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+
+  if (!Number.isFinite(minX)) return [];
+  const pad = 48;
+  minX -= pad;
+  minY -= pad;
+  maxX += pad;
+  maxY += pad;
+
+  const worldW = Math.max(600, Math.min(2600, maxX - minX));
+  const worldH = Math.max(450, Math.min(2600, maxY - minY));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(worldW * 1.25);
+  canvas.height = Math.round(worldH * 1.25);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return [];
+
+  ctx.save();
+  ctx.scale(1.25, 1.25);
+  drawPaperPatternOnCanvas(ctx, worldW, worldH, paperType, pageBg);
+  ctx.restore();
+
+  renderStrokesOntoContext(
+    ctx,
+    strokes,
+    minX,
+    minY,
+    1.25,
+    canvas.width,
+    canvas.height
+  );
+
+  return [canvas];
+}
+
+function dataUrlToUint8Array(dataUrl: string): Uint8Array {
+  const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Generates a self-contained valid PDF 1.4 binary from rendered page canvases (JPEG streams).
+ * Works 100% offline in both browser and Capacitor Android WebView.
+ */
+function buildPdfBlobFromCanvases(canvases: HTMLCanvasElement[]): Blob {
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  let byteOffset = 0;
+
+  const pushBytes = (bytes: Uint8Array) => {
+    chunks.push(bytes);
+    byteOffset += bytes.length;
+  };
+  const pushStr = (str: string) => {
+    pushBytes(encoder.encode(str));
+  };
+
+  pushStr('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n');
+
+  const offsets: number[] = [0]; // index 0 unused
+  const pageObjIds: number[] = [];
+
+  // Object 1 = Catalog, Object 2 = Pages (we write them after computing page objects? No, reserve IDs 1 & 2!)
+  // Reserve 1 and 2; write actual objects in ascending ID order so xref is trivial.
+  const pageCount = Math.max(1, canvases.length);
+
+  // Page i (0-based):
+  //   Page obj ID     = 3 + i * 3
+  //   Image XObj ID   = 4 + i * 3
+  //   Content obj ID  = 5 + i * 3
+  for (let i = 0; i < pageCount; i++) {
+    pageObjIds.push(3 + i * 3);
+  }
+
+  // Object 1: Catalog
+  offsets[1] = byteOffset;
+  pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+  // Object 2: Pages
+  offsets[2] = byteOffset;
+  pushStr(
+    `2 0 obj\n<< /Type /Pages /Kids [${pageObjIds
+      .map((id) => `${id} 0 R`)
+      .join(' ')}] /Count ${pageCount} >>\nendobj\n`
+  );
+
+  for (let i = 0; i < pageCount; i++) {
+    const canvas = canvases[i];
+    const pageId = 3 + i * 3;
+    const imgId = 4 + i * 3;
+    const contentId = 5 + i * 3;
+
+    // Fit page nicely into PDF points (72 dpi, A4 width = 595.28pt)
+    const ptWidth = 595.28;
+    const ptHeight = Math.max(200, (canvas.height / canvas.width) * ptWidth);
+
+    const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const jpegBytes = dataUrlToUint8Array(jpegDataUrl);
+
+    // Page object
+    offsets[pageId] = byteOffset;
+    pushStr(
+      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${ptWidth.toFixed(
+        2
+      )} ${ptHeight.toFixed(
+        2
+      )}] /Resources << /XObject << /Im0 ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`
+    );
+
+    // Image XObject
+    offsets[imgId] = byteOffset;
+    pushStr(
+      `${imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`
+    );
+    pushBytes(jpegBytes);
+    pushStr('\nendstream\nendobj\n');
+
+    // Content Stream drawing the image across the page
+    const contentStr = `q\n${ptWidth.toFixed(2)} 0 0 ${ptHeight.toFixed(
+      2
+    )} 0 0 cm\n/Im0 Do\nQ\n`;
+    const contentBytes = encoder.encode(contentStr);
+    offsets[contentId] = byteOffset;
+    pushStr(
+      `${contentId} 0 obj\n<< /Length ${contentBytes.length} >>\nstream\n`
+    );
+    pushBytes(contentBytes);
+    pushStr('endstream\nendobj\n');
+  }
+
+  const totalObjects = 2 + pageCount * 3;
+  const xrefStart = byteOffset;
+  pushStr(`xref\n0 ${totalObjects + 1}\n`);
+  pushStr('0000000000 65535 f \n');
+  for (let id = 1; id <= totalObjects; id++) {
+    const off = String(offsets[id] || 0).padStart(10, '0');
+    pushStr(`${off} 00000 n \n`);
+  }
+
+  pushStr(
+    `trailer\n<< /Size ${totalObjects + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`
+  );
+
+  return new Blob(chunks as BlobPart[], { type: 'application/pdf' });
+}
+
+export function exportNoteAsMarkdown(note: Pick<Note, 'title' | 'content'>) {
+  const blob = new Blob([note.content || ''], {
+    type: 'text/markdown;charset=utf-8',
+  });
+  triggerBlobDownload(blob, `${sanitizeFilename(note.title, 'note')}.md`);
+}
+
+export function exportNoteAsText(note: Pick<Note, 'title' | 'content'>) {
+  const plain = `${note.title || 'Untitled Note'}\n${'='.repeat(
+    Math.min(60, (note.title || 'Untitled Note').length)
+  )}\n\n${stripMarkdownToPlainText(note.content || '')}\n`;
+  const blob = new Blob([plain], { type: 'text/plain;charset=utf-8' });
+  triggerBlobDownload(blob, `${sanitizeFilename(note.title, 'note')}.txt`);
+}
+
+export function exportNoteAsHtml(note: Pick<Note, 'title' | 'content'>) {
+  const safeTitle = escapeXml(note.title || 'Untitled Note');
+  const paragraphs = stripMarkdownToPlainText(note.content || '')
+    .split(/\n{2,}/)
+    .map((p) => `<p>${escapeXml(p).replace(/\n/g, '<br/>')}</p>`)
+    .join('\n');
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${safeTitle}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 760px; margin: 2.5rem auto; padding: 0 1.25rem; line-height: 1.7; color: #0f172a; background: #ffffff; }
+  h1 { border-bottom: 1px solid #e2e8f0; padding-bottom: 0.5rem; }
+  p { margin-bottom: 1rem; }
+</style>
+</head>
+<body>
+<h1>${safeTitle}</h1>
+${paragraphs}
+</body>
+</html>`;
+
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  triggerBlobDownload(blob, `${sanitizeFilename(note.title, 'note')}.html`);
+}
+
+export async function exportNoteAsPdf(note: Note, strokes?: Stroke[]) {
+  const noteStrokes =
+    strokes ?? (await db.strokes.where('noteId').equals(note.id).toArray());
+
+  const canvases: HTMLCanvasElement[] = [];
+
+  // Render stylus pages first if the note is paged or has strokes
+  if (note.canvasMode === 'paged' || noteStrokes.length > 0) {
+    canvases.push(...renderStylusPagesToCanvases(note, noteStrokes));
+  }
+
+  // Also include typed text pages if there is non-default text content or no stylus pages
+  const trimmedText = (note.content || '').trim();
+  const hasMeaningfulText =
+    trimmedText.length > 0 &&
+    !trimmedText.startsWith('# Untitled Note\n\nWrite your thoughts');
+  if (canvases.length === 0 || hasMeaningfulText) {
+    canvases.push(...renderTextPagesToCanvases(note.title, note.content));
+  }
+
+  const pdfBlob = buildPdfBlobFromCanvases(canvases);
+  triggerBlobDownload(pdfBlob, `${sanitizeFilename(note.title, 'note')}.pdf`);
+}
+
+export async function exportNoteAsEpub(note: Note, strokes?: Stroke[]) {
+  const noteStrokes =
+    strokes ?? (await db.strokes.where('noteId').equals(note.id).toArray());
+  const zip = new JSZip();
+  const title = note.title || 'Untitled Note';
+  const safeTitle = escapeXml(title);
+  const uid = `urn:uuid:studyfey-${note.id}`;
+  const modified = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+
+  // 1. mimetype (must be uncompressed)
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+
+  // 2. META-INF/container.xml
+  zip.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`
+  );
+
+  // Optional stylus pages rendered as embedded PNGs
+  const stylusCanvases =
+    noteStrokes.length > 0 ? renderStylusPagesToCanvases(note, noteStrokes) : [];
+  const imageManifestItems: string[] = [];
+  const imageHtmlBlocks: string[] = [];
+
+  stylusCanvases.forEach((canvas, idx) => {
+    const imgName = `page-${idx + 1}.png`;
+    const bytes = dataUrlToUint8Array(canvas.toDataURL('image/png'));
+    zip.file(`OEBPS/images/${imgName}`, bytes);
+    imageManifestItems.push(
+      `    <item id="img-${idx + 1}" href="images/${imgName}" media-type="image/png"/>`
+    );
+    imageHtmlBlocks.push(
+      `<figure style="margin: 1.2em 0; text-align: center;"><img src="images/${imgName}" alt="Stylus Page ${
+        idx + 1
+      }" style="max-width: 100%; border-radius: 6px;"/><figcaption style="font-size: 0.85em; color: #666;">Stylus Page ${
+        idx + 1
+      }</figcaption></figure>`
+    );
+  });
+
+  const textParagraphs = stripMarkdownToPlainText(note.content || '')
+    .split(/\n{2,}/)
+    .filter((p) => p.trim().length > 0)
+    .map((p) => `  <p>${escapeXml(p).replace(/\n/g, '<br/>')}</p>`)
+    .join('\n');
+
+  // 3. OEBPS/chapter1.xhtml
+  zip.file(
+    'OEBPS/chapter1.xhtml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">
+<head>
+  <title>${safeTitle}</title>
+  <meta charset="utf-8"/>
+</head>
+<body>
+  <h1>${safeTitle}</h1>
+${textParagraphs || '  <p></p>'}
+${imageHtmlBlocks.join('\n')}
+</body>
+</html>`
+  );
+
+  // 4. OEBPS/nav.xhtml
+  zip.file(
+    'OEBPS/nav.xhtml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head>
+  <title>Contents</title>
+  <meta charset="utf-8"/>
+</head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h1>Contents</h1>
+    <ol>
+      <li><a href="chapter1.xhtml">${safeTitle}</a></li>
+    </ol>
+  </nav>
+</body>
+</html>`
+  );
+
+  // 5. OEBPS/content.opf
+  zip.file(
+    'OEBPS/content.opf',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pub-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="pub-id">${escapeXml(uid)}</dc:identifier>
+    <dc:title>${safeTitle}</dc:title>
+    <dc:language>en</dc:language>
+    <dc:creator>StudyFey</dc:creator>
+    <meta property="dcterms:modified">${modified}</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+${imageManifestItems.join('\n')}
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>`
+  );
+
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/epub+zip',
+  });
+  triggerBlobDownload(blob, `${sanitizeFilename(title, 'note')}.epub`);
+}
+
+/**
+ * Exports any book stored in the local Books IndexedDB library back to its original file format
+ * (.pdf, .epub, .md, or .txt).
+ */
+export function exportBookFile(book: Book) {
+  const baseName = sanitizeFilename(book.title, 'book');
+  if (book.type === 'pdf' || book.type === 'epub') {
+    const mime =
+      book.type === 'pdf' ? 'application/pdf' : 'application/epub+zip';
+    const bytes = dataUrlToUint8Array(book.contentOrData);
+    const blob = new Blob([bytes as BlobPart], { type: mime });
+    triggerBlobDownload(blob, `${baseName}.${book.type}`);
+    return;
+  }
+
+  const mime =
+    book.type === 'md'
+      ? 'text/markdown;charset=utf-8'
+      : 'text/plain;charset=utf-8';
+  const blob = new Blob([book.contentOrData || ''], { type: mime });
+  triggerBlobDownload(blob, `${baseName}.${book.type}`);
+}
+
+export function exportBookHighlights(book: Book, format: 'md' | 'txt' = 'md') {
+  const lines: string[] = [];
+  if (format === 'md') {
+    lines.push(`# ${book.title} — Reading Highlights & Bookmarks`, '');
+    if (book.author) lines.push(`*Author: ${book.author}*`, '');
+    if (book.bookmarks.length > 0) {
+      lines.push(
+        `## Bookmarks`,
+        book.bookmarks.map((p) => `- Page/Section ${p}`).join('\n'),
+        ''
+      );
+    }
+    lines.push(`## Highlights (${book.highlights.length})`, '');
+    for (const hl of book.highlights) {
+      lines.push(`> ${hl.text}`);
+      if (hl.note || hl.page) {
+        lines.push(
+          `> — *${hl.page ? `p.${hl.page}` : ''}${
+            hl.page && hl.note ? ' · ' : ''
+          }${hl.note || ''}*`
+        );
+      }
+      lines.push('');
+    }
+  } else {
+    lines.push(`${book.title} — Reading Highlights & Bookmarks`, '');
+    if (book.bookmarks.length > 0) {
+      lines.push(`Bookmarks: ${book.bookmarks.join(', ')}`, '');
+    }
+    for (const hl of book.highlights) {
+      lines.push(`"${hl.text}"`);
+      if (hl.note || hl.page) {
+        lines.push(
+          `  (${hl.page ? `p.${hl.page}` : ''}${
+            hl.page && hl.note ? ' - ' : ''
+          }${hl.note || ''})`
+        );
+      }
+      lines.push('');
+    }
+  }
+
+  const blob = new Blob([lines.join('\n')], {
+    type:
+      format === 'md'
+        ? 'text/markdown;charset=utf-8'
+        : 'text/plain;charset=utf-8',
+  });
+  triggerBlobDownload(
+    blob,
+    `${sanitizeFilename(book.title, 'book')}_highlights.${format}`
+  );
+}
+
+export interface ImportedFileResult {
+  kind: 'note' | 'book_and_note' | 'fey_backup';
+  note?: Note;
+  book?: Book;
+  message: string;
+}
+
+function readFileAsText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve((reader.result as string) || '');
+    reader.onerror = () => reject(new Error('Failed to read file as text.'));
+    reader.readAsText(file);
+  });
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve((reader.result as string) || '');
+    reader.onerror = () => reject(new Error('Failed to read binary file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function htmlToReadableMarkdown(html: string): string {
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+    doc.querySelectorAll('script,style').forEach((el) => el.remove());
+    return (doc.body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+  } catch {
+    return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+}
+
+/**
+ * Unified multi-format importer for StudyFey:
+ * Supports .pdf, .epub, .txt, .md, .markdown, .html, .htm, .fey, .json.
+ */
+export async function importExternalStudyFile(
+  file: File,
+  options: { folderId?: string | null } = {}
+): Promise<ImportedFileResult> {
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const baseTitle = file.name.replace(/\.[^/.]+$/, '') || 'Imported File';
+  const defaults = loadNoteDefaults();
+  const now = Date.now();
+
+  if (ext === 'fey' || ext === 'json') {
+    const text = await readFileAsText(file);
+    const raw = JSON.parse(text);
+    const restoredNote = await restoreNotebookFromFey(raw);
+    return {
+      kind: 'fey_backup',
+      note: restoredNote,
+      message: `Restored "${restoredNote.title}" from .fey backup.`,
+    };
+  }
+
+  if (ext === 'md' || ext === 'markdown' || ext === 'txt' || ext === 'html' || ext === 'htm') {
+    const rawText = await readFileAsText(file);
+    const content =
+      ext === 'html' || ext === 'htm'
+        ? `# ${baseTitle}\n\n${htmlToReadableMarkdown(rawText)}`
+        : rawText;
+
+    const newNote: Note = {
+      id: `note-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      folderId: options.folderId ?? null,
+      title: baseTitle,
+      content,
+      paperType: defaults.paperType,
+      canvasMode: defaults.canvasMode,
+      pageCount: defaults.initialPageCount,
+      pageSize: defaults.pageSize,
+      pageBackground: defaults.pageBackground,
+      tags: ['Imported', ext.toUpperCase()],
+      createdAt: now,
+      updatedAt: now,
+    };
+    await db.notes.add(newNote);
+    return {
+      kind: 'note',
+      note: newNote,
+      message: `Imported "${file.name}" as a study note.`,
+    };
+  }
+
+  if (ext === 'pdf' || ext === 'epub') {
+    const dataUrl = await readFileAsDataUrl(file);
+    const bookId = `book-${now}-${Math.random().toString(36).slice(2, 6)}`;
+    let resolvedTitle = baseTitle;
+    let resolvedAuthor: string | undefined;
+    let totalPages = 1;
+    let noteSummaryLines: string[] = [];
+
+    if (ext === 'epub') {
+      try {
+        const parsed = await parseEpubFromDataUrl(dataUrl, bookId);
+        if (parsed.title && parsed.title !== 'Untitled EPUB') {
+          resolvedTitle = parsed.title;
+        }
+        if (parsed.author) resolvedAuthor = parsed.author;
+        totalPages = Math.max(1, parsed.chapters.length);
+        if (parsed.toc.length > 0) {
+          noteSummaryLines.push('## Chapters & Table of Contents', '');
+          parsed.toc.slice(0, 25).forEach((item, idx) => {
+            noteSummaryLines.push(`${idx + 1}. ${item.label}`);
+          });
+          noteSummaryLines.push('');
+        }
+      } catch (err) {
+        console.warn('EPUB parse warning during import:', err);
+      }
+    }
+
+    const newBook: Book = {
+      id: bookId,
+      title: resolvedTitle,
+      author: resolvedAuthor,
+      type: ext,
+      contentOrData: dataUrl,
+      fileSize: file.size,
+      progress: 0,
+      currentPage: 1,
+      totalPages,
+      lastScrollRatio: 0,
+      highlights: [],
+      bookmarks: [],
+      createdAt: now,
+    };
+    await db.books.add(newBook);
+
+    const companionContent = [
+      `# ${resolvedTitle}`,
+      '',
+      `*Imported ${ext.toUpperCase()} document (${(file.size / 1024).toFixed(
+        1
+      )} KB) — saved to your offline Books Library & linked to this notebook.*`,
+      '',
+      ...noteSummaryLines,
+      '## Study Notes & Annotations',
+      '',
+      '- Use the **Open Linked Document** button above to read the full file in the Digital Reader, or switch to **Stylus** mode to handwrite notes alongside it.',
+    ].join('\n');
+
+    const companionNote: Note = {
+      id: `note-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      folderId: options.folderId ?? null,
+      title: resolvedTitle,
+      content: companionContent,
+      paperType: defaults.paperType,
+      canvasMode: defaults.canvasMode,
+      pageCount: defaults.initialPageCount,
+      pageSize: defaults.pageSize,
+      pageBackground: defaults.pageBackground,
+      tags: ['Imported', ext.toUpperCase()],
+      linkedBookId: bookId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await db.notes.add(companionNote);
+
+    return {
+      kind: 'book_and_note',
+      book: newBook,
+      note: companionNote,
+      message: `Imported "${resolvedTitle}" (.${ext}) into Books Library and created a linked notebook.`,
+    };
+  }
+
+  // Fallback: attempt reading any other text-like file (.csv, .rst, .tex, etc.)
+  const fallbackText = await readFileAsText(file);
+  const newNote: Note = {
+    id: `note-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    folderId: options.folderId ?? null,
+    title: baseTitle,
+    content: fallbackText,
+    paperType: defaults.paperType,
+    canvasMode: defaults.canvasMode,
+    pageCount: defaults.initialPageCount,
+    pageSize: defaults.pageSize,
+    pageBackground: defaults.pageBackground,
+    tags: ['Imported'],
+    createdAt: now,
+    updatedAt: now,
+  };
+  await db.notes.add(newNote);
+  return {
+    kind: 'note',
+    note: newNote,
+    message: `Imported "${file.name}" as a text note.`,
+  };
+}

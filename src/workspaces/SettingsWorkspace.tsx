@@ -1,0 +1,915 @@
+import React, { useState, useEffect } from 'react';
+import {
+  Settings,
+  Download,
+  Upload,
+  Moon,
+  Sun,
+  HardDrive,
+  Tablet,
+  CheckCircle2,
+  AlertCircle,
+  Database,
+  Trash2,
+  ShieldCheck,
+  ShieldAlert,
+  Sparkles,
+  FileText,
+  Infinity as InfinityIcon,
+  FileUp,
+  ExternalLink,
+  PenTool,
+} from 'lucide-react';
+import { db } from '../db';
+import { seedDatabaseIfEmpty } from '../db/seed';
+import {
+  downloadFeyFile,
+  restoreNotebookFromFey,
+  serializeVaultToFeyBundle,
+} from '../utils/feyBackup';
+import {
+  loadFeynmanAiPreferences,
+  saveFeynmanAiPreferences,
+  type FeynmanAiMode,
+  type FeynmanAiPreferences,
+  type FeynmanByokProvider,
+} from '../utils/feynmanAi';
+import {
+  loadNoteDefaults,
+  PAGE_DIMENSIONS,
+  saveNoteDefaults,
+  type NoteCreationDefaults,
+} from '../utils/noteDefaults';
+import { importExternalStudyFile } from '../utils/fileExport';
+import type { NotePageBackground, NotePageSize, NotePaperType } from '../types';
+
+interface SettingsWorkspaceProps {
+  isDark: boolean;
+  onToggleTheme: (nextDark?: boolean) => void;
+  isStorageProtected?: boolean | null;
+  onStorageProtectedChange?: (protectedState: boolean) => void;
+  onNavigateToNote?: (noteId: string) => void;
+  onNavigateToBook?: (bookId: string) => void;
+}
+
+const LS_STYLUS_ONLY = 'studyfey_stylus_only';
+
+export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
+  isDark,
+  onToggleTheme,
+  isStorageProtected: initialStorageProtected = null,
+  onStorageProtectedChange,
+  onNavigateToNote,
+  onNavigateToBook,
+}) => {
+  const [statusMessage, setStatusMessage] = useState<{
+    text: string;
+    type: 'success' | 'error';
+    jumpNoteId?: string;
+    jumpBookId?: string;
+  } | null>(null);
+  const [storageUsage, setStorageUsage] = useState<string>('Estimating...');
+  const [storageProtected, setStorageProtected] = useState<boolean | null>(
+    initialStorageProtected
+  );
+  const [stats, setStats] = useState({
+    notes: 0,
+    nodes: 0,
+    cards: 0,
+    tasks: 0,
+    books: 0,
+    sessions: 0,
+  });
+
+  const [feynmanPrefs, setFeynmanPrefs] = useState<FeynmanAiPreferences>(() =>
+    loadFeynmanAiPreferences()
+  );
+  const [noteDefaults, setNoteDefaults] = useState<NoteCreationDefaults>(() =>
+    loadNoteDefaults()
+  );
+  const [stylusOnly, setStylusOnly] = useState<boolean>(() => {
+    if (typeof localStorage === 'undefined') return true;
+    return localStorage.getItem(LS_STYLUS_ONLY) !== 'false';
+  });
+
+  useEffect(() => {
+    setStorageProtected(initialStorageProtected);
+  }, [initialStorageProtected]);
+
+  useEffect(() => {
+    loadStats();
+    setFeynmanPrefs(loadFeynmanAiPreferences());
+    setNoteDefaults(loadNoteDefaults());
+  }, []);
+
+  const loadStats = async () => {
+    try {
+      const [notes, nodes, cards, tasks, books, sessions] = await Promise.all([
+        db.notes.count(),
+        db.mindNodes.count(),
+        db.cards.count(),
+        db.tasks.count(),
+        db.books.count(),
+        db.feynmanSessions.count(),
+      ]);
+      setStats({ notes, nodes, cards, tasks, books, sessions });
+
+      if (navigator.storage) {
+        if (navigator.storage.persisted) {
+          const persisted = await navigator.storage.persisted();
+          setStorageProtected(persisted);
+          onStorageProtectedChange?.(persisted);
+        }
+        if (navigator.storage.estimate) {
+          const estimate = await navigator.storage.estimate();
+          const usedMb = ((estimate.usage || 0) / (1024 * 1024)).toFixed(2);
+          const quotaMb = ((estimate.quota || 0) / (1024 * 1024)).toFixed(0);
+          setStorageUsage(`${usedMb} MB used of ${quotaMb} MB available`);
+        } else {
+          setStorageUsage('IndexedDB active');
+        }
+      } else {
+        setStorageUsage('IndexedDB active');
+      }
+    } catch (e) {
+      console.warn('Could not load storage estimate:', e);
+      setStorageUsage('IndexedDB active');
+    }
+  };
+
+  const handleRequestStoragePersist = async () => {
+    try {
+      if (navigator.storage && navigator.storage.persist) {
+        const granted = await navigator.storage.persist();
+        setStorageProtected(granted);
+        onStorageProtectedChange?.(granted);
+        setStatusMessage({
+          text: granted
+            ? 'Storage protection enabled! Your browser will not auto-evict StudyFey data.'
+            : 'Browser declined persistent storage lock; data remains stored in IndexedDB.',
+          type: granted ? 'success' : 'error',
+        });
+      }
+    } catch (err) {
+      setStatusMessage({
+        text: 'Could not request storage protection: ' + (err as Error).message,
+        type: 'error',
+      });
+    }
+  };
+
+  const handleToggleStylusOnly = () => {
+    const next = !stylusOnly;
+    setStylusOnly(next);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LS_STYLUS_ONLY, String(next));
+    }
+    setStatusMessage({
+      text: next
+        ? 'Stylus Only palm rejection enabled by default.'
+        : 'Stylus Only disabled — finger & mouse drawing allowed.',
+      type: 'success',
+    });
+  };
+
+  const updateDefaults = (patch: Partial<NoteCreationDefaults>) => {
+    const next = saveNoteDefaults(patch);
+    setNoteDefaults(next);
+  };
+
+  const handleImportAnyFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const result = await importExternalStudyFile(file);
+      await loadStats();
+      setStatusMessage({
+        text: result.message,
+        type: 'success',
+        jumpNoteId: result.note?.id,
+        jumpBookId: result.book?.id,
+      });
+    } catch (err) {
+      setStatusMessage({
+        text: 'Import failed: ' + (err as Error).message,
+        type: 'error',
+      });
+    }
+    e.target.value = '';
+  };
+
+  const handleExportVault = async () => {
+    try {
+      const vaultBundle = await serializeVaultToFeyBundle();
+      downloadFeyFile(
+        vaultBundle,
+        `studyfey-vault-backup-${new Date().toISOString().slice(0, 10)}.fey`
+      );
+      setStatusMessage({
+        text: 'Full Vault .fey backup exported successfully!',
+        type: 'success',
+      });
+    } catch (err) {
+      setStatusMessage({
+        text: 'Failed to export vault: ' + (err as Error).message,
+        type: 'error',
+      });
+    }
+  };
+
+  const handleImportVault = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const content = event.target?.result as string;
+        const data = JSON.parse(content);
+
+        if (!data || typeof data !== 'object') {
+          throw new Error('Invalid JSON format.');
+        }
+
+        if (data.kind === 'notebook' && data.notebook) {
+          const restored = await restoreNotebookFromFey(data);
+          setStatusMessage({
+            text: `Notebook "${restored.title}" restored cleanly without overwriting existing notebooks.`,
+            type: 'success',
+            jumpNoteId: restored.id,
+          });
+          await loadStats();
+          return;
+        }
+
+        if (
+          !window.confirm(
+            'Restoring this vault backup will replace current records with the contents of the backup. Continue?'
+          )
+        ) {
+          return;
+        }
+
+        await db.transaction(
+          'rw',
+          [
+            db.folders,
+            db.taskFolders,
+            db.notes,
+            db.strokes,
+            db.mindNodes,
+            db.mindEdges,
+            db.books,
+            db.decks,
+            db.cards,
+            db.tasks,
+            db.feynmanSessions,
+          ],
+          async () => {
+            if (Array.isArray(data.folders)) {
+              await db.folders.clear();
+              await db.folders.bulkAdd(data.folders);
+            }
+            if (Array.isArray(data.taskFolders)) {
+              await db.taskFolders.clear();
+              await db.taskFolders.bulkAdd(data.taskFolders);
+            }
+            if (Array.isArray(data.notes)) {
+              await db.notes.clear();
+              await db.notes.bulkAdd(data.notes);
+            }
+            if (Array.isArray(data.strokes)) {
+              await db.strokes.clear();
+              await db.strokes.bulkAdd(data.strokes);
+            }
+            if (Array.isArray(data.mindNodes)) {
+              await db.mindNodes.clear();
+              await db.mindNodes.bulkAdd(data.mindNodes);
+            }
+            if (Array.isArray(data.mindEdges)) {
+              await db.mindEdges.clear();
+              await db.mindEdges.bulkAdd(data.mindEdges);
+            }
+            if (Array.isArray(data.books)) {
+              await db.books.clear();
+              await db.books.bulkAdd(data.books);
+            }
+            if (Array.isArray(data.decks)) {
+              await db.decks.clear();
+              await db.decks.bulkAdd(data.decks);
+            }
+            if (Array.isArray(data.cards)) {
+              await db.cards.clear();
+              await db.cards.bulkAdd(data.cards);
+            }
+            if (Array.isArray(data.tasks)) {
+              await db.tasks.clear();
+              await db.tasks.bulkAdd(data.tasks);
+            }
+            if (Array.isArray(data.feynmanSessions)) {
+              await db.feynmanSessions.clear();
+              await db.feynmanSessions.bulkAdd(data.feynmanSessions);
+            }
+          }
+        );
+
+        setStatusMessage({ text: 'Vault restored successfully!', type: 'success' });
+        await loadStats();
+      } catch (err) {
+        setStatusMessage({
+          text: 'Import failed: ' + (err as Error).message,
+          type: 'error',
+        });
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleResetToSampleData = async () => {
+    if (
+      window.confirm(
+        'Reset vault to initial sample content? All custom edits will be cleared.'
+      )
+    ) {
+      await db.delete();
+      await db.open();
+      await seedDatabaseIfEmpty();
+      await loadStats();
+      setStatusMessage({
+        text: 'Vault reseeded with default sample content.',
+        type: 'success',
+      });
+    }
+  };
+
+  return (
+    <div className="h-full w-full overflow-y-auto bg-oled-bg text-oled-text pb-24 md:pb-12">
+      <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+        {/* Page Header */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-oled-border pb-5">
+          <div className="flex items-center gap-3.5">
+            <div className="w-11 h-11 rounded-2xl bg-brand-500/15 border border-brand-500/30 flex items-center justify-center text-brand-400">
+              <Settings className="w-6 h-6" />
+            </div>
+            <div>
+              <h1 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
+                Settings &amp; Preferences
+              </h1>
+              <p className="text-xs text-oled-muted mt-0.5">
+                Appearance, AI controls, stylus page defaults, file import/export, and local vault health
+              </p>
+            </div>
+          </div>
+
+          {/* Storage Protected badge */}
+          {storageProtected ? (
+            <span
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-xs font-semibold"
+              title="navigator.storage.persist() granted — browser protects IndexedDB from automatic eviction"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              Storage Protected
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={handleRequestStoragePersist}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-400 hover:bg-amber-500/25 text-xs font-semibold transition"
+            >
+              <ShieldAlert className="w-4 h-4" />
+              {storageProtected === false ? 'Protect Storage' : 'Checking Storage...'}
+            </button>
+          )}
+        </div>
+
+        {/* Status Toast */}
+        {statusMessage && (
+          <div
+            className={`p-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-2 text-xs font-medium border ${
+              statusMessage.type === 'success'
+                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
+                : 'bg-red-500/10 text-red-400 border-red-500/25'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {statusMessage.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              )}
+              <span>{statusMessage.text}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {statusMessage.jumpNoteId && onNavigateToNote && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateToNote(statusMessage.jumpNoteId!)}
+                  className="px-2.5 py-1 rounded-lg bg-brand-500/20 text-brand-400 hover:bg-brand-500/30 font-semibold flex items-center gap-1"
+                >
+                  <span>Open Note</span>
+                  <ExternalLink className="w-3 h-3" />
+                </button>
+              )}
+              {statusMessage.jumpBookId && onNavigateToBook && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateToBook(statusMessage.jumpBookId!)}
+                  className="px-2.5 py-1 rounded-lg bg-accent-500/20 text-accent-400 hover:bg-accent-500/30 font-semibold flex items-center gap-1"
+                >
+                  <span>Open in Reader</span>
+                  <ExternalLink className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Section 1: Theme & Appearance (Dark Mode / Light Mode) */}
+        <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                {isDark ? (
+                  <Moon className="w-4 h-4 text-brand-400" />
+                ) : (
+                  <Sun className="w-4 h-4 text-amber-500" />
+                )}
+                <span>Appearance &amp; Theme</span>
+              </h2>
+              <p className="text-xs text-oled-muted mt-0.5">
+                Switch between OLED Dark Mode and crisp High-Contrast Light Mode across StudyFey.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => onToggleTheme(true)}
+              className={`p-4 rounded-2xl border text-left transition flex items-center gap-3.5 ${
+                isDark
+                  ? 'bg-brand-500/15 border-brand-400 shadow-sm'
+                  : 'bg-oled-card border-oled-border hover:border-zinc-500'
+              }`}
+            >
+              <div className="w-11 h-11 rounded-xl bg-[#09090b] border border-zinc-700 flex items-center justify-center text-brand-400 flex-shrink-0">
+                <Moon className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-white flex items-center gap-2">
+                  <span>Dark Mode (OLED)</span>
+                  {isDark && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-brand-500 text-white font-semibold">
+                      Active
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-oled-muted mt-0.5">
+                  Deep obsidian surfaces designed for late-night studying &amp; AMOLED battery savings.
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onToggleTheme(false)}
+              className={`p-4 rounded-2xl border text-left transition flex items-center gap-3.5 ${
+                !isDark
+                  ? 'bg-brand-500/15 border-brand-500 shadow-sm'
+                  : 'bg-oled-card border-oled-border hover:border-zinc-500'
+              }`}
+            >
+              <div className="w-11 h-11 rounded-xl bg-white border border-slate-300 flex items-center justify-center text-amber-500 flex-shrink-0">
+                <Sun className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-white flex items-center gap-2">
+                  <span>Light Mode</span>
+                  {!isDark && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-brand-500 text-white font-semibold">
+                      Active
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-oled-muted mt-0.5">
+                  Bright paper-friendly workspace for daylight reading and classroom note-taking.
+                </p>
+              </div>
+            </button>
+          </div>
+        </section>
+
+        {/* Section 2: Master AI Toggle & Feynman AI Assistant */}
+        <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-accent-400" />
+                <span>AI Features &amp; Feynman Assistant</span>
+              </h2>
+              <p className="text-xs text-oled-muted mt-0.5">
+                Turn all AI features ON or OFF globally, or choose Local Ollama, BYOK API keys, or External AI apps.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const nextEnabled = !feynmanPrefs.aiEnabled;
+                const next = saveFeynmanAiPreferences({ aiEnabled: nextEnabled });
+                setFeynmanPrefs(next);
+                setStatusMessage({
+                  text: nextEnabled
+                    ? 'All AI features enabled across StudyFey.'
+                    : 'All AI features turned OFF — running 100% manual offline.',
+                  type: 'success',
+                });
+              }}
+              aria-pressed={feynmanPrefs.aiEnabled}
+              className={`px-4 py-2 rounded-xl border text-xs font-bold transition flex items-center gap-2 ${
+                feynmanPrefs.aiEnabled
+                  ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-400 hover:bg-emerald-500/30'
+                  : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
+              }`}
+            >
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  feynmanPrefs.aiEnabled ? 'bg-emerald-400' : 'bg-zinc-500'
+                }`}
+              />
+              <span>{feynmanPrefs.aiEnabled ? 'AI Features: ON' : 'AI Features: OFF'}</span>
+            </button>
+          </div>
+
+          {!feynmanPrefs.aiEnabled ? (
+            <div className="p-3.5 rounded-xl bg-oled-card border border-oled-border text-xs text-oled-muted leading-relaxed">
+              All AI prompts, entry modals, and AI assistant buttons are hidden across StudyFey. Switch <strong className="text-white">AI Features: ON</strong> anytime to restore your saved provider settings.
+            </div>
+          ) : (
+            <div className="space-y-3 pt-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-oled-muted">
+                  Preferred Feynman AI Mode
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = saveFeynmanAiPreferences({ preferredMode: null });
+                    setFeynmanPrefs(next);
+                    setStatusMessage({
+                      text: 'Feynman AI prompt reset to Ask on Entry.',
+                      type: 'success',
+                    });
+                  }}
+                  className="text-xs text-brand-400 hover:underline font-medium"
+                >
+                  Reset to Ask on Entry
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {(
+                  [
+                    { id: 'ollama', label: 'Local AI (Ollama)' },
+                    { id: 'byok', label: 'BYOK API Key' },
+                    { id: 'external', label: 'External Apps' },
+                    { id: 'manual', label: 'Offline / Manual' },
+                  ] as Array<{ id: FeynmanAiMode; label: string }>
+                ).map((opt) => {
+                  const active = feynmanPrefs.preferredMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        const next = saveFeynmanAiPreferences({ preferredMode: opt.id });
+                        setFeynmanPrefs(next);
+                      }}
+                      className={`px-3 py-2.5 rounded-xl border text-xs font-medium transition ${
+                        active
+                          ? 'bg-accent-500/20 border-accent-400 text-accent-300 font-semibold'
+                          : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {feynmanPrefs.preferredMode === 'ollama' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <label className="text-[11px] text-oled-muted block mb-1">
+                      Ollama Endpoint
+                    </label>
+                    <input
+                      type="url"
+                      value={feynmanPrefs.ollamaEndpoint}
+                      onChange={(e) =>
+                        setFeynmanPrefs(
+                          saveFeynmanAiPreferences({ ollamaEndpoint: e.target.value })
+                        )
+                      }
+                      placeholder="http://localhost:11434"
+                      className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-accent-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-oled-muted block mb-1">Model Name</label>
+                    <input
+                      type="text"
+                      value={feynmanPrefs.ollamaModel}
+                      onChange={(e) =>
+                        setFeynmanPrefs(
+                          saveFeynmanAiPreferences({ ollamaModel: e.target.value })
+                        )
+                      }
+                      placeholder="qwen2.5:7b"
+                      className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-accent-400"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {feynmanPrefs.preferredMode === 'byok' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                  <div>
+                    <label className="text-[11px] text-oled-muted block mb-1">Provider</label>
+                    <select
+                      value={feynmanPrefs.byokProvider}
+                      onChange={(e) =>
+                        setFeynmanPrefs(
+                          saveFeynmanAiPreferences({
+                            byokProvider: e.target.value as FeynmanByokProvider,
+                          })
+                        )
+                      }
+                      className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+                    >
+                      <option value="gemini">Google Gemini</option>
+                      <option value="claude">Anthropic Claude</option>
+                      <option value="openai">OpenAI</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="text-[11px] text-oled-muted block mb-1">
+                      Local API Key (stored only in your browser)
+                    </label>
+                    <input
+                      type="password"
+                      value={
+                        feynmanPrefs.byokProvider === 'gemini'
+                          ? feynmanPrefs.geminiApiKey
+                          : feynmanPrefs.byokProvider === 'claude'
+                          ? feynmanPrefs.claudeApiKey
+                          : feynmanPrefs.openaiApiKey
+                      }
+                      onChange={(e) =>
+                        setFeynmanPrefs(
+                          saveFeynmanAiPreferences(
+                            feynmanPrefs.byokProvider === 'gemini'
+                              ? { geminiApiKey: e.target.value }
+                              : feynmanPrefs.byokProvider === 'claude'
+                              ? { claudeApiKey: e.target.value }
+                              : { openaiApiKey: e.target.value }
+                          )
+                        )
+                      }
+                      placeholder={
+                        feynmanPrefs.byokProvider === 'gemini'
+                          ? 'Paste Gemini API key...'
+                          : feynmanPrefs.byokProvider === 'claude'
+                          ? 'Paste Claude API key...'
+                          : 'Paste OpenAI API key...'
+                      }
+                      className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-brand-500"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* Section 3: Stylus & New Note Defaults */}
+        <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <PenTool className="w-4 h-4 text-brand-400" />
+                <span>Stylus &amp; New Note Defaults</span>
+              </h2>
+              <p className="text-xs text-oled-muted mt-0.5">
+                Pre-select your favorite canvas style, paper ruling, page format, and palm rejection mode.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleToggleStylusOnly}
+              aria-pressed={stylusOnly}
+              className={`px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition flex items-center gap-1.5 ${
+                stylusOnly
+                  ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-400'
+                  : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
+              }`}
+            >
+              <Tablet className="w-3.5 h-3.5" />
+              <span>Stylus-Only Palm Rejection: {stylusOnly ? 'ON' : 'OFF'}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => updateDefaults({ canvasMode: 'paged' })}
+              className={`p-3.5 rounded-xl border text-left flex items-center gap-3 transition ${
+                noteDefaults.canvasMode === 'paged'
+                  ? 'bg-brand-500/15 border-brand-400'
+                  : 'bg-oled-card border-oled-border hover:border-zinc-500'
+              }`}
+            >
+              <FileText className="w-5 h-5 text-brand-400 flex-shrink-0" />
+              <div>
+                <div className="text-xs font-bold text-white">Default: Normal Paged Notes</div>
+                <div className="text-[11px] text-oled-muted">
+                  Discrete pages (A4, Letter, Wide) like Notability &amp; StarNote
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => updateDefaults({ canvasMode: 'infinite' })}
+              className={`p-3.5 rounded-xl border text-left flex items-center gap-3 transition ${
+                noteDefaults.canvasMode === 'infinite'
+                  ? 'bg-accent-500/15 border-accent-400'
+                  : 'bg-oled-card border-oled-border hover:border-zinc-500'
+              }`}
+            >
+              <InfinityIcon className="w-5 h-5 text-accent-400 flex-shrink-0" />
+              <div>
+                <div className="text-xs font-bold text-white">Default: Infinite Canvas</div>
+                <div className="text-[11px] text-oled-muted">
+                  Boundless pan &amp; zoom whiteboard for diagrams &amp; equations
+                </div>
+              </div>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-1.5">
+                Paper Template
+              </label>
+              <select
+                value={noteDefaults.paperType}
+                onChange={(e) =>
+                  updateDefaults({ paperType: e.target.value as NotePaperType })
+                }
+                className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+              >
+                <option value="grid">Grid</option>
+                <option value="lined">Lined</option>
+                <option value="dotted">Dotted</option>
+                <option value="blank">Blank</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-1.5">
+                Page Size
+              </label>
+              <select
+                value={noteDefaults.pageSize}
+                onChange={(e) =>
+                  updateDefaults({ pageSize: e.target.value as NotePageSize })
+                }
+                className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+              >
+                {(Object.keys(PAGE_DIMENSIONS) as NotePageSize[]).map((key) => (
+                  <option key={key} value={key}>
+                    {PAGE_DIMENSIONS[key].label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-1.5">
+                Page Tone
+              </label>
+              <select
+                value={noteDefaults.pageBackground}
+                onChange={(e) =>
+                  updateDefaults({
+                    pageBackground: e.target.value as NotePageBackground,
+                  })
+                }
+                className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+              >
+                <option value="dark">OLED Dark</option>
+                <option value="paper">White Paper</option>
+                <option value="cream">Warm Cream</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        {/* Section 4: Multi-Format File Import & Vault Portability */}
+        <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
+          <div>
+            <h2 className="text-sm font-bold text-white flex items-center gap-2">
+              <Database className="w-4 h-4 text-brand-400" />
+              <span>File Import, Export &amp; Vault Backup</span>
+            </h2>
+            <p className="text-xs text-oled-muted mt-0.5 leading-relaxed">
+              Import <code className="text-brand-400">.pdf</code>, <code className="text-brand-400">.epub</code>, <code className="text-brand-400">.md</code>, <code className="text-brand-400">.txt</code>, <code className="text-brand-400">.html</code>, or <code className="text-brand-400">.fey</code> backups directly into StudyFey, or export your entire offline vault.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-accent-500 hover:bg-accent-600 text-white font-semibold text-xs cursor-pointer transition shadow-sm">
+              <FileUp className="w-4 h-4" />
+              <span>Import PDF / EPUB / MD / TXT</span>
+              <input
+                type="file"
+                accept=".pdf,.epub,.txt,.md,.markdown,.html,.htm,.fey,.json"
+                onChange={handleImportAnyFile}
+                className="hidden"
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={handleExportVault}
+              className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-xs transition shadow-sm"
+            >
+              <Download className="w-4 h-4" />
+              <span>Export Full Vault (.fey)</span>
+            </button>
+
+            <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-oled-card hover:bg-oled-hover border border-oled-border text-white font-semibold text-xs cursor-pointer transition">
+              <Upload className="w-4 h-4 text-brand-400" />
+              <span>Restore Vault (.fey / .json)</span>
+              <input
+                type="file"
+                accept=".fey,.json,application/json"
+                onChange={handleImportVault}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </section>
+
+        {/* Section 5: Vault Contents & Diagnostics */}
+        <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-white flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-emerald-400" />
+              <span>Local IndexedDB Vault Diagnostics</span>
+            </h2>
+            <span className="text-xs text-oled-muted font-mono">{storageUsage}</span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
+            {[
+              { label: 'Notes', value: stats.notes },
+              { label: 'Mind Nodes', value: stats.nodes },
+              { label: 'Flashcards', value: stats.cards },
+              { label: 'Tasks', value: stats.tasks },
+              { label: 'Books', value: stats.books },
+              { label: 'Feynman', value: stats.sessions },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="bg-oled-card p-3 rounded-xl border border-oled-border text-center"
+              >
+                <span className="text-lg font-extrabold text-white block">{item.value}</span>
+                <span className="text-[10px] text-oled-muted uppercase tracking-wider">
+                  {item.label}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div className="pt-3 border-t border-oled-border flex flex-wrap items-center justify-between gap-3">
+            <p className="text-[11px] text-oled-muted">
+              Tip: You can export any individual note as <strong>.pdf</strong>, <strong>.epub</strong>, <strong>.md</strong>, <strong>.txt</strong>, <strong>.html</strong>, or <strong>.fey</strong> from the Files workspace header.
+            </p>
+            <button
+              type="button"
+              onClick={handleResetToSampleData}
+              className="text-xs text-red-400 hover:text-red-300 hover:underline flex items-center gap-1.5 transition"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Reset to Starter Sample Content
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+};
