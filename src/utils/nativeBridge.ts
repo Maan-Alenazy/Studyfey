@@ -19,6 +19,7 @@ interface StudyFeyAndroidBridgeApi {
   notifyWebReady(): void;
   consumePendingImports(): string;
   cleanupIncomingFile(id: string): void;
+  openFilePicker?(requestId: string, acceptCsv: string): boolean;
   startExport(fileName: string, mimeType: string): string;
   appendExportChunk(token: string, base64Chunk: string): boolean;
   finishExport(token: string): boolean;
@@ -183,3 +184,68 @@ export function cleanupIncomingNativeFile(id: string): void {
     // ignore cleanup failure
   }
 }
+
+interface NativeFilePickedDetail {
+  requestId: string;
+  cancelled?: boolean;
+  error?: string;
+  file?: IncomingNativeFileMeta;
+}
+
+/**
+ * Opens Android's native Storage Access Framework file picker directly from the APK WebView.
+ * Returns the selected File (or null if the user cancelled).
+ * Throws if the native bridge reports a read error.
+ */
+export async function openNativeFilePicker(acceptCsv: string): Promise<File | null> {
+  if (
+    !isAndroidNativeBridgeAvailable() ||
+    !window.StudyFeyAndroid ||
+    typeof window.StudyFeyAndroid.openFilePicker !== 'function'
+  ) {
+    return null;
+  }
+
+  const requestId = `pick-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  const pickedMeta = await new Promise<IncomingNativeFileMeta | null>((resolve, reject) => {
+    const timeoutId = window.setTimeout(() => {
+      window.removeEventListener('studyfey-file-picked', onPicked);
+      resolve(null);
+    }, 180_000);
+
+    const onPicked = (ev: Event) => {
+      const detail = (ev as CustomEvent<NativeFilePickedDetail>).detail;
+      if (!detail || detail.requestId !== requestId) return;
+      window.clearTimeout(timeoutId);
+      window.removeEventListener('studyfey-file-picked', onPicked);
+
+      if (detail.cancelled) {
+        resolve(null);
+      } else if (detail.error) {
+        reject(new Error(detail.error));
+      } else if (detail.file) {
+        resolve(detail.file);
+      } else {
+        resolve(null);
+      }
+    };
+
+    window.addEventListener('studyfey-file-picked', onPicked);
+    const launched = window.StudyFeyAndroid!.openFilePicker!(requestId, acceptCsv);
+    if (!launched) {
+      window.clearTimeout(timeoutId);
+      window.removeEventListener('studyfey-file-picked', onPicked);
+      reject(new Error('Could not launch Android file picker.'));
+    }
+  });
+
+  if (!pickedMeta) return null;
+
+  try {
+    return await fetchIncomingNativeFile(pickedMeta);
+  } finally {
+    cleanupIncomingNativeFile(pickedMeta.id);
+  }
+}
+

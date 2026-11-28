@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
 
     private var pendingPermissionRequest: PermissionRequest? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingNativePickerRequestId: String? = null
 
     @Volatile
     private var isWebReady: Boolean = false
@@ -119,7 +120,49 @@ class MainActivity : ComponentActivity() {
             data.data?.let { uris.add(it) }
         }
 
-        callback.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+        val resolved = if (uris.isNotEmpty()) {
+            uris.toTypedArray()
+        } else {
+            WebChromeClient.FileChooserParams.parseResult(result.resultCode, data)
+        }
+        callback.onReceiveValue(resolved)
+    }
+
+    private val nativeFilePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val requestId = pendingNativePickerRequestId
+        pendingNativePickerRequestId = null
+        if (requestId == null) return@registerForActivityResult
+
+        val pickedUri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || pickedUri == null) {
+            dispatchNativePickerResultToWeb(requestId = requestId, cancelled = true, item = null, error = "")
+            return@registerForActivityResult
+        }
+
+        ioExecutor.execute {
+            try {
+                val item = stageUriIntoIncoming(pickedUri, result.data?.type)
+                runOnUiThread {
+                    dispatchNativePickerResultToWeb(
+                        requestId = requestId,
+                        cancelled = false,
+                        item = item,
+                        error = ""
+                    )
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    dispatchNativePickerResultToWeb(
+                        requestId = requestId,
+                        cancelled = false,
+                        item = null,
+                        error = e.message ?: "Could not read selected file."
+                    )
+                }
+            }
+        }
     }
 
     private val createDocumentLauncher = registerForActivityResult(
@@ -295,22 +338,26 @@ class MainActivity : ComponentActivity() {
 
                     val allowMultiple =
                         fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
-
-                    val openIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        // Use "*/*" so Android file managers never gray out .fey, .md, or .epub files
-                        type = "*/*"
-                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
+                    val acceptCsv = fileChooserParams?.acceptTypes?.joinToString(",") ?: ""
+                    val openIntent = buildOpenDocumentIntent(acceptCsv, allowMultiple)
 
                     return try {
                         fileChooserLauncher.launch(openIntent)
                         true
                     } catch (_: Exception) {
-                        this@MainActivity.filePathCallback?.onReceiveValue(null)
-                        this@MainActivity.filePathCallback = null
-                        false
+                        try {
+                            val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                            }
+                            fileChooserLauncher.launch(Intent.createChooser(fallbackIntent, "Select file"))
+                            true
+                        } catch (_: Exception) {
+                            this@MainActivity.filePathCallback?.onReceiveValue(null)
+                            this@MainActivity.filePathCallback = null
+                            false
+                        }
                     }
                 }
             }
@@ -399,39 +446,91 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun buildOpenDocumentIntent(acceptCsv: String, allowMultiple: Boolean): Intent {
+        val tokens = acceptCsv
+            .split(",")
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+
+        val mimeTypes = linkedSetOf<String>()
+        for (token in tokens) {
+            when {
+                token == ".pdf" || token == "application/pdf" -> {
+                    mimeTypes.add("application/pdf")
+                }
+                token == ".epub" || token == "application/epub+zip" || token == "application/epub" -> {
+                    mimeTypes.add("application/epub+zip")
+                    mimeTypes.add("application/epub")
+                    mimeTypes.add("application/octet-stream")
+                }
+                token == ".txt" || token == "text/plain" -> {
+                    mimeTypes.add("text/plain")
+                }
+                token == ".md" || token == ".markdown" || token == "text/markdown" || token == "text/x-markdown" -> {
+                    mimeTypes.add("text/markdown")
+                    mimeTypes.add("text/x-markdown")
+                    mimeTypes.add("text/plain")
+                    mimeTypes.add("application/octet-stream")
+                }
+                token == ".fey" || token == ".json" || token == "application/json" -> {
+                    mimeTypes.add("application/json")
+                    mimeTypes.add("application/octet-stream")
+                    mimeTypes.add("text/plain")
+                }
+                token.contains("/") && token != "*/*" -> {
+                    mimeTypes.add(token)
+                }
+            }
+        }
+
+        return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            if (mimeTypes.isNotEmpty()) {
+                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
+            }
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    private fun stageUriIntoIncoming(uri: Uri, fallbackMime: String?): PendingImport {
+        val rawDisplayName = queryDisplayName(uri)
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: "imported_file"
+        val mimeType = contentResolver.getType(uri)
+            ?: fallbackMime
+            ?: guessMimeTypeFromName(rawDisplayName)
+        val finalDisplayName = ensureFileExtension(rawDisplayName, mimeType)
+
+        val id = UUID.randomUUID().toString().replace("-", "").take(12)
+        val sanitizedLeaf = finalDisplayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val storedFileName = "${id}_${sanitizedLeaf}"
+        val destFile = File(incomingDir, storedFileName)
+
+        contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(destFile).use { output ->
+                input.copyTo(output, bufferSize = 64 * 1024)
+            }
+        } ?: throw IllegalStateException("Unable to open input stream for selected file.")
+
+        val url = "https://appassets.androidplatform.net/incoming/${Uri.encode(storedFileName)}"
+        val item = PendingImport(
+            id = id,
+            name = finalDisplayName,
+            mimeType = mimeType,
+            size = destFile.length(),
+            storedFileName = storedFileName,
+            url = url
+        )
+        incomingFileMap[id] = destFile
+        return item
+    }
+
     private fun ingestIncomingUri(uri: Uri, fallbackMime: String?) {
         ioExecutor.execute {
             try {
-                val rawDisplayName = queryDisplayName(uri)
-                    ?: uri.lastPathSegment?.substringAfterLast('/')
-                    ?: "imported_file"
-                val mimeType = contentResolver.getType(uri)
-                    ?: fallbackMime
-                    ?: guessMimeTypeFromName(rawDisplayName)
-                val finalDisplayName = ensureFileExtension(rawDisplayName, mimeType)
-
-                val id = UUID.randomUUID().toString().replace("-", "").take(12)
-                val sanitizedLeaf = finalDisplayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                val storedFileName = "${id}_${sanitizedLeaf}"
-                val destFile = File(incomingDir, storedFileName)
-
-                contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(destFile).use { output ->
-                        input.copyTo(output, bufferSize = 64 * 1024)
-                    }
-                } ?: throw IllegalStateException("Unable to open input stream for selected file.")
-
-                val url = "https://appassets.androidplatform.net/incoming/${Uri.encode(storedFileName)}"
-                val item = PendingImport(
-                    id = id,
-                    name = finalDisplayName,
-                    mimeType = mimeType,
-                    size = destFile.length(),
-                    storedFileName = storedFileName,
-                    url = url
-                )
-
-                incomingFileMap[id] = destFile
+                val item = stageUriIntoIncoming(uri, fallbackMime)
                 enqueueOrDispatchImport(item)
             } catch (e: Exception) {
                 runOnUiThread {
@@ -512,6 +611,26 @@ class MainActivity : ComponentActivity() {
         }.toString()
         webView.evaluateJavascript(
             "window.dispatchEvent(new CustomEvent('studyfey-export-complete', { detail: $payload }));",
+            null
+        )
+    }
+
+    private fun dispatchNativePickerResultToWeb(
+        requestId: String,
+        cancelled: Boolean,
+        item: PendingImport?,
+        error: String
+    ) {
+        val payload = JSONObject().apply {
+            put("requestId", requestId)
+            put("cancelled", cancelled)
+            put("error", error)
+            if (item != null) {
+                put("file", item.toJson())
+            }
+        }.toString()
+        webView.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('studyfey-file-picked', { detail: $payload }));",
             null
         )
     }
@@ -650,6 +769,34 @@ class MainActivity : ComponentActivity() {
         fun cleanupIncomingFile(id: String) {
             val file = incomingFileMap.remove(id)
             file?.delete()
+        }
+
+        @JavascriptInterface
+        fun openFilePicker(requestId: String, acceptCsv: String): Boolean {
+            runOnUiThread {
+                pendingNativePickerRequestId = requestId
+                val openIntent = buildOpenDocumentIntent(acceptCsv, allowMultiple = false)
+                try {
+                    nativeFilePickerLauncher.launch(openIntent)
+                } catch (_: Exception) {
+                    try {
+                        val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                        nativeFilePickerLauncher.launch(Intent.createChooser(fallbackIntent, "Select file"))
+                    } catch (e: Exception) {
+                        pendingNativePickerRequestId = null
+                        dispatchNativePickerResultToWeb(
+                            requestId = requestId,
+                            cancelled = false,
+                            item = null,
+                            error = e.message ?: "Unable to open Android file picker."
+                        )
+                    }
+                }
+            }
+            return true
         }
 
         @JavascriptInterface

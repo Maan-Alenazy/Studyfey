@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Settings,
   Download,
@@ -19,6 +19,7 @@ import {
   FileUp,
   ExternalLink,
   PenTool,
+  Archive,
 } from 'lucide-react';
 import { db } from '../db';
 import { deleteAllSampleData, seedDatabaseIfEmpty } from '../db/seed';
@@ -41,7 +42,17 @@ import {
   saveNoteDefaults,
   type NoteCreationDefaults,
 } from '../utils/noteDefaults';
-import { importExternalStudyFile } from '../utils/fileExport';
+import {
+  exportFullVaultAsZip,
+  getFileExtension,
+  IMPORT_FILE_ACCEPT,
+  importExternalStudyFile,
+  validateImportFile,
+} from '../utils/fileExport';
+import {
+  isAndroidNativeBridgeAvailable,
+  openNativeFilePicker,
+} from '../utils/nativeBridge';
 import type { NotePageBackground, NotePageSize, NotePaperType } from '../types';
 
 interface SettingsWorkspaceProps {
@@ -178,9 +189,19 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     setNoteDefaults(next);
   };
 
-  const handleImportAnyFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const docImportInputRef = useRef<HTMLInputElement | null>(null);
+  const vaultRestoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const processImportedDocument = async (file: File) => {
+    const check = validateImportFile(file);
+    if (!check.valid) {
+      setStatusMessage({
+        text: check.error || 'Unsupported file type. Only PDF, EPUB, TXT, and MD files are supported.',
+        type: 'error',
+      });
+      return;
+    }
+
     try {
       const result = await importExternalStudyFile(file);
       await loadStats();
@@ -196,7 +217,48 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
         type: 'error',
       });
     }
+  };
+
+  const handleImportAnyFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
     e.target.value = '';
+    if (!file) return;
+    await processImportedDocument(file);
+  };
+
+  const triggerDocumentImport = async () => {
+    if (isAndroidNativeBridgeAvailable()) {
+      try {
+        const picked = await openNativeFilePicker(IMPORT_FILE_ACCEPT);
+        if (picked) {
+          await processImportedDocument(picked);
+        }
+      } catch (err) {
+        setStatusMessage({
+          text: 'Import failed: ' + (err as Error).message,
+          type: 'error',
+        });
+      }
+      return;
+    }
+    docImportInputRef.current?.click();
+  };
+
+  const handleExportVaultZip = async () => {
+    try {
+      const res = await exportFullVaultAsZip();
+      if (!res.cancelled) {
+        setStatusMessage({
+          text: 'Full Vault .zip archive exported successfully!',
+          type: 'success',
+        });
+      }
+    } catch (err) {
+      setStatusMessage({
+        text: 'Failed to export vault .zip: ' + (err as Error).message,
+        type: 'error',
+      });
+    }
   };
 
   const handleExportVault = async () => {
@@ -220,9 +282,15 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     }
   };
 
-  const handleImportVault = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const processVaultRestoreFile = (file: File) => {
+    const ext = getFileExtension(file.name);
+    if (ext !== 'fey' && ext !== 'json') {
+      setStatusMessage({
+        text: `Unsupported backup file (${ext ? `.${ext}` : 'unknown'}). Please choose a .fey or .json vault backup.`,
+        type: 'error',
+      });
+      return;
+    }
 
     const reader = new FileReader();
     reader.onload = async (event) => {
@@ -326,7 +394,31 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleImportVault = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
     e.target.value = '';
+    if (!file) return;
+    processVaultRestoreFile(file);
+  };
+
+  const triggerVaultRestore = async () => {
+    if (isAndroidNativeBridgeAvailable()) {
+      try {
+        const picked = await openNativeFilePicker('.fey,.json,application/json');
+        if (picked) {
+          processVaultRestoreFile(picked);
+        }
+      } catch (err) {
+        setStatusMessage({
+          text: 'Restore failed: ' + (err as Error).message,
+          type: 'error',
+        });
+      }
+      return;
+    }
+    vaultRestoreInputRef.current?.click();
   };
 
   const handleDeleteAllSampleData = async () => {
@@ -854,41 +946,61 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               <span>File Import, Export &amp; Vault Backup</span>
             </h2>
             <p className="text-xs text-oled-muted mt-0.5 leading-relaxed">
-              Import <code className="text-brand-400">.pdf</code>, <code className="text-brand-400">.epub</code>, <code className="text-brand-400">.md</code>, <code className="text-brand-400">.txt</code>, <code className="text-brand-400">.html</code>, or <code className="text-brand-400">.fey</code> backups directly into StudyFey, or export your entire offline vault.
+              Import <code className="text-brand-400">.pdf</code>, <code className="text-brand-400">.epub</code>, <code className="text-brand-400">.md</code>, or <code className="text-brand-400">.txt</code> files directly into StudyFey, or export your entire offline vault as <code className="text-brand-400">.zip</code> or <code className="text-brand-400">.fey</code>.
             </p>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-accent-500 hover:bg-accent-600 text-white font-semibold text-xs cursor-pointer transition shadow-sm">
+          <input
+            ref={docImportInputRef}
+            type="file"
+            accept={IMPORT_FILE_ACCEPT}
+            onChange={handleImportAnyFile}
+            className="sr-only"
+          />
+          <input
+            ref={vaultRestoreInputRef}
+            type="file"
+            accept=".fey,.json,application/json"
+            onChange={handleImportVault}
+            className="sr-only"
+          />
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <button
+              type="button"
+              onClick={() => void triggerDocumentImport()}
+              className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-accent-500 hover:bg-accent-600 text-white font-semibold text-xs cursor-pointer transition shadow-sm"
+            >
               <FileUp className="w-4 h-4" />
               <span>Import PDF / EPUB / MD / TXT</span>
-              <input
-                type="file"
-                accept=".pdf,.epub,.txt,.md,.markdown,.html,.htm,.fey,.json"
-                onChange={handleImportAnyFile}
-                className="hidden"
-              />
-            </label>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportVaultZip}
+              className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-xs transition shadow-sm"
+            >
+              <Archive className="w-4 h-4" />
+              <span>Export Full Vault (.zip)</span>
+            </button>
 
             <button
               type="button"
               onClick={handleExportVault}
-              className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-xs transition shadow-sm"
+              className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-oled-card hover:bg-oled-hover border border-oled-border text-white font-semibold text-xs transition"
             >
-              <Download className="w-4 h-4" />
-              <span>Export Full Vault (.fey)</span>
+              <Download className="w-4 h-4 text-brand-400" />
+              <span>Export Vault (.fey)</span>
             </button>
 
-            <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-oled-card hover:bg-oled-hover border border-oled-border text-white font-semibold text-xs cursor-pointer transition">
+            <button
+              type="button"
+              onClick={() => void triggerVaultRestore()}
+              className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-oled-card hover:bg-oled-hover border border-oled-border text-white font-semibold text-xs cursor-pointer transition"
+            >
               <Upload className="w-4 h-4 text-brand-400" />
               <span>Restore Vault (.fey / .json)</span>
-              <input
-                type="file"
-                accept=".fey,.json,application/json"
-                onChange={handleImportVault}
-                className="hidden"
-              />
-            </label>
+            </button>
           </div>
         </section>
 

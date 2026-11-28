@@ -1,7 +1,7 @@
 import JSZip from 'jszip';
 import { db } from '../db';
 import type { Book, Note, NotePageBackground, NotePageSize, NotePaperType, Stroke } from '../types';
-import { restoreNotebookFromFey } from './feyBackup';
+import { restoreNotebookFromFey, serializeVaultToFeyBundle } from './feyBackup';
 import { parseEpubFromDataUrl } from './epubParser';
 import { renderSingleStroke } from './inkRenderer';
 import { getStrokeBoundingBox } from './canvasGeometry';
@@ -12,6 +12,40 @@ import {
   PAGE_DIMENSIONS,
 } from './noteDefaults';
 import { saveBlobToDevice } from './nativeBridge';
+
+export const ALLOWED_IMPORT_EXTENSIONS = ['pdf', 'epub', 'txt', 'md'] as const;
+export const IMPORT_FILE_ACCEPT =
+  '.pdf,.epub,.txt,.md,application/pdf,application/epub+zip,text/plain,text/markdown';
+
+export function getFileExtension(filename: string): string {
+  const clean = (filename || '').trim();
+  const dot = clean.lastIndexOf('.');
+  if (dot <= 0 || dot === clean.length - 1) return '';
+  return clean.slice(dot + 1).toLowerCase().trim();
+}
+
+export function validateImportFile(
+  file: File,
+  options: { allowBackup?: boolean } = {}
+): { valid: boolean; ext: string; error?: string } {
+  const ext = getFileExtension(file.name);
+  const allowed: string[] = options.allowBackup
+    ? [...ALLOWED_IMPORT_EXTENSIONS, 'fey', 'json']
+    : [...ALLOWED_IMPORT_EXTENSIONS];
+
+  if (!ext || !allowed.includes(ext)) {
+    const label = ext ? `.${ext}` : 'unknown format';
+    const expected = options.allowBackup
+      ? 'PDF, EPUB, TXT, MD, or .fey backup'
+      : 'PDF, EPUB, TXT, or MD';
+    return {
+      valid: false,
+      ext,
+      error: `Unsupported file (${label}). Please choose a ${expected} file.`,
+    };
+  }
+  return { valid: true, ext };
+}
 
 function sanitizeFilename(name: string, fallback = 'studyfey_file'): string {
   const clean = (name || fallback)
@@ -502,9 +536,9 @@ export async function exportNoteAsPdf(note: Note, strokes?: Stroke[]) {
 
   // Also include typed text pages if there is non-default text content or no stylus pages
   const trimmedText = (note.content || '').trim();
-  const hasMeaningfulText =
-    trimmedText.length > 0 &&
-    !trimmedText.startsWith('# Untitled Note\n\nWrite your thoughts');
+  const isDefaultTemplate =
+    trimmedText.includes('Write your thoughts, formulas ($E=mc^2$), and summaries here...');
+  const hasMeaningfulText = trimmedText.length > 0 && !isDefaultTemplate;
   if (canvases.length === 0 || hasMeaningfulText) {
     canvases.push(...renderTextPagesToCanvases(note.title, note.content));
   }
@@ -734,26 +768,21 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-function htmlToReadableMarkdown(html: string): string {
-  try {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, 'text/html');
-    doc.querySelectorAll('script,style').forEach((el) => el.remove());
-    return (doc.body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
-  } catch {
-    return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-  }
-}
-
 /**
- * Unified multi-format importer for StudyFey:
- * Supports .pdf, .epub, .txt, .md, .markdown, .html, .htm, .fey, .json.
+ * Unified importer for StudyFey:
+ * Validates extension strictly BEFORE reading/parsing so .mp4 or unsupported binary files
+ * never lock or freeze the app.
  */
 export async function importExternalStudyFile(
   file: File,
-  options: { folderId?: string | null } = {}
+  options: { folderId?: string | null; allowBackup?: boolean } = {}
 ): Promise<ImportedFileResult> {
-  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const check = validateImportFile(file, { allowBackup: options.allowBackup });
+  if (!check.valid) {
+    throw new Error(check.error || 'Unsupported file type.');
+  }
+
+  const ext = check.ext;
   const baseTitle = file.name.replace(/\.[^/.]+$/, '') || 'Imported File';
   const defaults = loadNoteDefaults();
   const now = Date.now();
@@ -769,18 +798,13 @@ export async function importExternalStudyFile(
     };
   }
 
-  if (ext === 'md' || ext === 'markdown' || ext === 'txt' || ext === 'html' || ext === 'htm') {
+  if (ext === 'md' || ext === 'txt') {
     const rawText = await readFileAsText(file);
-    const content =
-      ext === 'html' || ext === 'htm'
-        ? `# ${baseTitle}\n\n${htmlToReadableMarkdown(rawText)}`
-        : rawText;
-
     const newNote: Note = {
       id: `note-${now}-${Math.random().toString(36).slice(2, 6)}`,
       folderId: options.folderId ?? null,
       title: baseTitle,
-      content,
+      content: rawText,
       paperType: defaults.paperType,
       canvasMode: defaults.canvasMode,
       pageCount: defaults.initialPageCount,
@@ -881,26 +905,77 @@ export async function importExternalStudyFile(
     };
   }
 
-  // Fallback: attempt reading any other text-like file (.csv, .rst, .tex, etc.)
-  const fallbackText = await readFileAsText(file);
-  const newNote: Note = {
-    id: `note-${now}-${Math.random().toString(36).slice(2, 6)}`,
-    folderId: options.folderId ?? null,
-    title: baseTitle,
-    content: fallbackText,
-    paperType: defaults.paperType,
-    canvasMode: defaults.canvasMode,
-    pageCount: defaults.initialPageCount,
-    pageSize: defaults.pageSize,
-    pageBackground: defaults.pageBackground,
-    tags: ['Imported'],
-    createdAt: now,
-    updatedAt: now,
-  };
-  await db.notes.add(newNote);
-  return {
-    kind: 'note',
-    note: newNote,
-    message: `Imported "${file.name}" as a text note.`,
-  };
+  throw new Error(`Unsupported file type ".${ext}". Only PDF, EPUB, TXT, and MD files are supported.`);
+}
+
+/**
+ * Exports the complete StudyFey vault (notes as Markdown, books, flashcards, tasks,
+ * mind map, Feynman sessions, plus a restorable .fey backup) into a single .zip archive.
+ */
+export async function exportFullVaultAsZip() {
+  const vaultBundle = await serializeVaultToFeyBundle();
+  const zip = new JSZip();
+
+  // Lossless restorable StudyFey backup at archive root
+  zip.file('studyfey-vault-backup.fey', JSON.stringify(vaultBundle, null, 2));
+
+  // Readable Markdown notes
+  const usedNoteNames = new Set<string>();
+  for (const note of vaultBundle.notes) {
+    let base = sanitizeFilename(note.title, 'note');
+    let name = `${base}.md`;
+    let n = 2;
+    while (usedNoteNames.has(name)) {
+      name = `${base}_${n++}.md`;
+    }
+    usedNoteNames.add(name);
+    zip.file(`notes/${name}`, note.content || `# ${note.title || 'Untitled Note'}\n`);
+  }
+
+  // Imported books in original formats
+  const usedBookNames = new Set<string>();
+  for (const book of vaultBundle.books) {
+    let base = sanitizeFilename(book.title, 'book');
+    let name = `${base}.${book.type}`;
+    let n = 2;
+    while (usedBookNames.has(name)) {
+      name = `${base}_${n++}.${book.type}`;
+    }
+    usedBookNames.add(name);
+    if (book.type === 'pdf' || book.type === 'epub') {
+      try {
+        zip.file(`books/${name}`, dataUrlToUint8Array(book.contentOrData));
+      } catch {
+        // skip malformed data URL
+      }
+    } else {
+      zip.file(`books/${name}`, book.contentOrData || '');
+    }
+  }
+
+  // Structured JSON exports for decks/cards, tasks, mind map, and Feynman sessions
+  zip.file(
+    'flashcards/decks-and-cards.json',
+    JSON.stringify({ decks: vaultBundle.decks, cards: vaultBundle.cards }, null, 2)
+  );
+  zip.file(
+    'tasks/tasks.json',
+    JSON.stringify({ folders: vaultBundle.taskFolders, tasks: vaultBundle.tasks }, null, 2)
+  );
+  zip.file(
+    'mindmap/graph.json',
+    JSON.stringify({ nodes: vaultBundle.mindNodes, edges: vaultBundle.mindEdges }, null, 2)
+  );
+  zip.file(
+    'feynman/sessions.json',
+    JSON.stringify(vaultBundle.feynmanSessions, null, 2)
+  );
+
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/zip',
+    compression: 'DEFLATE',
+  });
+  const stamp = new Date().toISOString().slice(0, 10);
+  return await triggerBlobDownload(blob, `studyfey-vault-${stamp}.zip`);
 }

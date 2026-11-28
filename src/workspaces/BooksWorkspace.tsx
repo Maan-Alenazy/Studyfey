@@ -34,7 +34,16 @@ import {
   type ReaderTheme,
 } from '../components/PdfReaderView';
 import { extractTextToc, formatPlainTextParagraphs } from '../utils/textReaderUtils';
-import { exportBookFile, exportBookHighlights } from '../utils/fileExport';
+import {
+  exportBookFile,
+  exportBookHighlights,
+  IMPORT_FILE_ACCEPT,
+  validateImportFile,
+} from '../utils/fileExport';
+import {
+  isAndroidNativeBridgeAvailable,
+  openNativeFilePicker,
+} from '../utils/nativeBridge';
 
 interface BooksWorkspaceProps {
   initialBookId?: string;
@@ -144,7 +153,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
   // Active text selection floating action bar
   const [selectedPassage, setSelectedPassage] = useState<string>('');
   const [studyToast, setStudyToast] = useState<{
-    kind: 'highlight' | 'card' | 'feynman';
+    kind: 'highlight' | 'card' | 'feynman' | 'error';
     message: string;
     targetId?: string;
   } | null>(null);
@@ -163,9 +172,10 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
   const contentAreaRef = useRef<HTMLDivElement | null>(null);
   const scrollRestorePendingRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
+  const bookImportInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = useCallback(
-    (kind: 'highlight' | 'card' | 'feynman', message: string, targetId?: string) => {
+    (kind: 'highlight' | 'card' | 'feynman' | 'error', message: string, targetId?: string) => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       setStudyToast({ kind, message, targetId });
       toastTimerRef.current = window.setTimeout(() => setStudyToast(null), 5000);
@@ -325,89 +335,121 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     }
   }, [selectedBook?.id, selectedBook?.currentPage, epubLoading]);
 
-  // Multi-format import (.pdf, .epub, .txt, .md)
-  const handleUploadFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  // Multi-format import (.pdf, .epub, .txt, .md) with strict pre-read validation
+  const processUploadedBookFile = (file: File) => {
+    const check = validateImportFile(file);
+    if (!check.valid) {
+      showToast(
+        'error',
+        check.error || 'Unsupported file type. Only PDF, EPUB, TXT, and MD files are supported.'
+      );
+      return;
+    }
 
-    const extension = file.name.split('.').pop()?.toLowerCase();
-    const type: Book['type'] =
-      extension === 'pdf'
-        ? 'pdf'
-        : extension === 'epub'
-        ? 'epub'
-        : extension === 'md'
-        ? 'md'
-        : 'txt';
-
+    const type = check.ext as Book['type'];
     const reader = new FileReader();
+
+    reader.onerror = () => {
+      showToast('error', `Could not read "${file.name}". Please try again.`);
+    };
 
     if (type === 'pdf' || type === 'epub') {
       reader.onload = async (event) => {
-        const base64Data = event.target?.result as string;
-        let resolvedTitle = file.name.replace(/\.[^/.]+$/, '');
-        let resolvedAuthor: string | undefined;
-        let totalPages = type === 'pdf' ? 1 : 1;
-        const bookId = `book-${Date.now()}`;
+        try {
+          const base64Data = event.target?.result as string;
+          let resolvedTitle = file.name.replace(/\.[^/.]+$/, '');
+          let resolvedAuthor: string | undefined;
+          let totalPages = 1;
+          const bookId = `book-${Date.now()}`;
 
-        if (type === 'epub') {
-          try {
-            const parsed = await parseEpubFromDataUrl(base64Data, bookId);
-            if (parsed.title && parsed.title !== 'Untitled EPUB') {
-              resolvedTitle = parsed.title;
+          if (type === 'epub') {
+            try {
+              const parsed = await parseEpubFromDataUrl(base64Data, bookId);
+              if (parsed.title && parsed.title !== 'Untitled EPUB') {
+                resolvedTitle = parsed.title;
+              }
+              if (parsed.author) resolvedAuthor = parsed.author;
+              totalPages = Math.max(1, parsed.chapters.length);
+            } catch (err) {
+              console.warn('EPUB metadata pre-parse warning:', err);
             }
-            if (parsed.author) resolvedAuthor = parsed.author;
-            totalPages = Math.max(1, parsed.chapters.length);
-          } catch (err) {
-            console.warn('EPUB metadata pre-parse warning:', err);
           }
-        }
 
-        const newBook: Book = {
-          id: bookId,
-          title: resolvedTitle,
-          author: resolvedAuthor,
-          type,
-          contentOrData: base64Data,
-          fileSize: file.size,
-          progress: 0,
-          currentPage: 1,
-          totalPages,
-          lastScrollRatio: 0,
-          highlights: [],
-          bookmarks: [],
-          createdAt: Date.now(),
-        };
-        await db.books.add(newBook);
-        setBooks((prev) => [newBook, ...prev]);
-        setSelectedBook(newBook);
+          const newBook: Book = {
+            id: bookId,
+            title: resolvedTitle,
+            author: resolvedAuthor,
+            type,
+            contentOrData: base64Data,
+            fileSize: file.size,
+            progress: 0,
+            currentPage: 1,
+            totalPages,
+            lastScrollRatio: 0,
+            highlights: [],
+            bookmarks: [],
+            createdAt: Date.now(),
+          };
+          await db.books.add(newBook);
+          setBooks((prev) => [newBook, ...prev]);
+          setSelectedBook(newBook);
+          showToast('highlight', `Imported "${resolvedTitle}" (.${type}) into Books Library.`);
+        } catch (err) {
+          showToast('error', `Failed to import "${file.name}": ${(err as Error).message}`);
+        }
       };
       reader.readAsDataURL(file);
     } else {
       reader.onload = async (event) => {
-        const textContent = event.target?.result as string;
-        const newBook: Book = {
-          id: `book-${Date.now()}`,
-          title: file.name.replace(/\.[^/.]+$/, ''),
-          type,
-          contentOrData: textContent,
-          fileSize: file.size,
-          progress: 0,
-          currentPage: 1,
-          totalPages: Math.max(1, Math.ceil(textContent.length / 1800)),
-          lastScrollRatio: 0,
-          highlights: [],
-          bookmarks: [],
-          createdAt: Date.now(),
-        };
-        await db.books.add(newBook);
-        setBooks((prev) => [newBook, ...prev]);
-        setSelectedBook(newBook);
+        try {
+          const textContent = (event.target?.result as string) || '';
+          const resolvedTitle = file.name.replace(/\.[^/.]+$/, '');
+          const newBook: Book = {
+            id: `book-${Date.now()}`,
+            title: resolvedTitle,
+            type,
+            contentOrData: textContent,
+            fileSize: file.size,
+            progress: 0,
+            currentPage: 1,
+            totalPages: Math.max(1, Math.ceil(textContent.length / 1800)),
+            lastScrollRatio: 0,
+            highlights: [],
+            bookmarks: [],
+            createdAt: Date.now(),
+          };
+          await db.books.add(newBook);
+          setBooks((prev) => [newBook, ...prev]);
+          setSelectedBook(newBook);
+          showToast('highlight', `Imported "${resolvedTitle}" (.${type}) into Books Library.`);
+        } catch (err) {
+          showToast('error', `Failed to import "${file.name}": ${(err as Error).message}`);
+        }
       };
       reader.readAsText(file);
     }
+  };
 
+  const handleUploadFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
     e.target.value = '';
+    if (!file) return;
+    processUploadedBookFile(file);
+  };
+
+  const triggerBookImport = async () => {
+    if (isAndroidNativeBridgeAvailable()) {
+      try {
+        const picked = await openNativeFilePicker(IMPORT_FILE_ACCEPT);
+        if (picked) {
+          processUploadedBookFile(picked);
+        }
+      } catch (err) {
+        showToast('error', 'Import failed: ' + (err as Error).message);
+      }
+      return;
+    }
+    bookImportInputRef.current?.click();
   };
 
   // Delete book
@@ -735,7 +777,64 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
       : 'reader-dark bg-oled-bg text-zinc-200';
 
   return (
-    <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden select-none">
+    <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden select-none relative">
+      {/* Study / Import Notification Toast (visible even when no book is open) */}
+      {studyToast && (
+        <div
+          className={`absolute top-4 right-6 z-50 flex items-center gap-3 px-4 py-2.5 rounded-2xl border shadow-2xl text-xs animate-in fade-in slide-in-from-top-2 max-w-[90vw] ${
+            studyToast.kind === 'error'
+              ? 'bg-red-950/95 border-red-500/40 text-red-200'
+              : 'bg-oled-panel border-brand-500/40 text-white'
+          }`}
+        >
+          {studyToast.kind === 'error' ? (
+            <X className="w-4 h-4 text-red-400 flex-shrink-0" />
+          ) : (
+            <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+          )}
+          <span>{studyToast.message}</span>
+          {studyToast.kind === 'card' && studyToast.targetId && onNavigateToCards && (
+            <button
+              type="button"
+              onClick={() => onNavigateToCards(studyToast.targetId!)}
+              className="px-2 py-0.5 rounded-lg bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 font-semibold flex items-center gap-1"
+            >
+              <span>Open Cards</span>
+              <ExternalLink className="w-3 h-3" />
+            </button>
+          )}
+          {studyToast.kind === 'feynman' &&
+            studyToast.targetId &&
+            onNavigateToFeynmanSession && (
+              <button
+                type="button"
+                onClick={() => onNavigateToFeynmanSession(studyToast.targetId!)}
+                className="px-2 py-0.5 rounded-lg bg-accent-500/20 text-accent-300 hover:bg-accent-500/30 font-semibold flex items-center gap-1"
+              >
+                <span>Open Feynman</span>
+                <ExternalLink className="w-3 h-3" />
+              </button>
+            )}
+          <button
+            type="button"
+            onClick={() => setStudyToast(null)}
+            className="p-0.5 opacity-70 hover:opacity-100"
+            aria-label="Dismiss toast"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Hidden book import input for browser fallback */}
+      <input
+        ref={bookImportInputRef}
+        type="file"
+        accept={IMPORT_FILE_ACCEPT}
+        onChange={handleUploadFile}
+        className="sr-only"
+      />
+
       {/* Books Left Sidebar */}
       <aside className="w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full flex-shrink-0">
         <div className="p-4 border-b border-oled-border flex items-center justify-between">
@@ -744,18 +843,15 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
             <h2 className="text-sm font-bold text-white">Digital Reader Hub</h2>
           </div>
 
-          <label
+          <button
+            type="button"
+            onClick={() => void triggerBookImport()}
             className="p-1.5 rounded-xl bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 cursor-pointer transition"
             title="Import PDF, EPUB, TXT, or MD book"
+            aria-label="Import PDF, EPUB, TXT, or MD book"
           >
             <Upload className="w-4 h-4" />
-            <input
-              type="file"
-              accept=".pdf,.epub,.txt,.md,application/pdf,application/epub+zip,text/plain,text/markdown"
-              onChange={handleUploadFile}
-              className="hidden"
-            />
-          </label>
+          </button>
         </div>
 
         {/* Supported formats hint */}
@@ -997,36 +1093,6 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
               </button>
             </div>
           </header>
-
-          {/* Study Integration Notification Toast */}
-          {studyToast && (
-            <div className="absolute top-16 right-6 z-40 flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-oled-panel border border-brand-500/40 shadow-2xl text-xs text-white animate-in fade-in slide-in-from-top-2">
-              <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-              <span>{studyToast.message}</span>
-              {studyToast.kind === 'card' && studyToast.targetId && onNavigateToCards && (
-                <button
-                  type="button"
-                  onClick={() => onNavigateToCards(studyToast.targetId!)}
-                  className="px-2 py-0.5 rounded-lg bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 font-semibold flex items-center gap-1"
-                >
-                  <span>Open Cards</span>
-                  <ExternalLink className="w-3 h-3" />
-                </button>
-              )}
-              {studyToast.kind === 'feynman' &&
-                studyToast.targetId &&
-                onNavigateToFeynmanSession && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigateToFeynmanSession(studyToast.targetId!)}
-                    className="px-2 py-0.5 rounded-lg bg-accent-500/20 text-accent-300 hover:bg-accent-500/30 font-semibold flex items-center gap-1"
-                  >
-                    <span>Open Feynman</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </button>
-                )}
-            </div>
-          )}
 
           {/* Reader Body + Optional TOC + Side Capture Drawer */}
           <div className="flex-1 flex overflow-hidden relative">

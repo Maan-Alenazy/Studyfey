@@ -222,7 +222,7 @@ export const App: React.FC = () => {
       processedIncomingIdsRef.current.add(meta.id);
       try {
         const file = await fetchIncomingNativeFile(meta);
-        const result = await importExternalStudyFile(file);
+        const result = await importExternalStudyFile(file, { allowBackup: true });
         setAttachmentRefreshTick((t) => t + 1);
         if (result.book) {
           setTargetBookId(result.book.id);

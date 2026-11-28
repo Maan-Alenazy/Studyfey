@@ -54,9 +54,15 @@ import {
   exportNoteAsMarkdown,
   exportNoteAsPdf,
   exportNoteAsText,
+  IMPORT_FILE_ACCEPT,
   importExternalStudyFile,
+  validateImportFile,
 } from '../utils/fileExport';
-import { saveDataUrlToDevice } from '../utils/nativeBridge';
+import {
+  isAndroidNativeBridgeAvailable,
+  openNativeFilePicker,
+  saveDataUrlToDevice,
+} from '../utils/nativeBridge';
 import { NewNoteModal, type NewNoteConfig } from '../components/NewNoteModal';
 
 interface FilesWorkspaceProps {
@@ -436,11 +442,16 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }
   };
 
-  // Universal Multi-Format File Import (.pdf, .epub, .txt, .md, .html, .fey, .json)
-  const handleImportExternalFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setIsNotebookMenuOpen(false);
+  // Strict Multi-Format File Import (.pdf, .epub, .txt, .md) with pre-read validation
+  const processImportedFile = async (file: File) => {
+    const check = validateImportFile(file);
+    if (!check.valid) {
+      showFeyNotice(
+        check.error || 'Unsupported file type. Only PDF, EPUB, TXT, and MD files are supported.',
+        'error'
+      );
+      return;
+    }
 
     try {
       const result = await importExternalStudyFile(file, {
@@ -459,7 +470,30 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     } catch (err) {
       showFeyNotice('Import failed: ' + (err as Error).message, 'error');
     }
+  };
+
+  const handleImportExternalFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
     e.target.value = '';
+    if (!file) return;
+    setIsNotebookMenuOpen(false);
+    await processImportedFile(file);
+  };
+
+  const triggerStudioImport = async () => {
+    setIsNotebookMenuOpen(false);
+    if (isAndroidNativeBridgeAvailable()) {
+      try {
+        const picked = await openNativeFilePicker(IMPORT_FILE_ACCEPT);
+        if (picked) {
+          await processImportedFile(picked);
+        }
+      } catch (err) {
+        showFeyNotice('Import failed: ' + (err as Error).message, 'error');
+      }
+      return;
+    }
+    feyImportInputRef.current?.click();
   };
 
   // Filter notes by search query
@@ -474,14 +508,35 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   });
 
   return (
-    <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden">
+    <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden relative">
+      {/* Floating Import/Export Feedback Toast (always visible even when no note is selected) */}
+      {feyNotice && (
+        <div
+          className={`absolute top-3 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl text-xs font-medium flex items-center gap-3 border shadow-2xl max-w-[90vw] ${
+            feyNotice.type === 'success'
+              ? 'bg-emerald-950/95 border-emerald-500/40 text-emerald-200'
+              : 'bg-red-950/95 border-red-500/40 text-red-200'
+          }`}
+        >
+          <span className="truncate">{feyNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setFeyNotice(null)}
+            className="p-0.5 hover:opacity-75 flex-shrink-0"
+            aria-label="Dismiss message"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Hidden multi-format file import input */}
       <input
         ref={feyImportInputRef}
         type="file"
-        accept=".pdf,.epub,.txt,.md,.markdown,.html,.htm,.fey,.json,application/pdf,application/epub+zip,text/plain,text/markdown,text/html,application/json"
+        accept={IMPORT_FILE_ACCEPT}
         onChange={handleImportExternalFile}
-        className="hidden"
+        className="sr-only"
       />
 
       {/* Collapsible File Tree Left Sidebar */}
@@ -506,9 +561,10 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
             </span>
             <div className="flex items-center gap-1">
               <button
-                onClick={() => feyImportInputRef.current?.click()}
+                type="button"
+                onClick={() => void triggerStudioImport()}
                 className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition"
-                title="Import PDF, EPUB, MD, TXT, HTML, or .fey Backup"
+                title="Import PDF, EPUB, TXT, or MD file"
               >
                 <Upload className="w-4 h-4" />
               </button>
@@ -809,9 +865,9 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 </button>
 
                 {isExportMenuOpen && (
-                  <div className="absolute right-0 top-10 w-52 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs animate-in fade-in zoom-in-95">
+                  <div className="absolute right-0 top-10 w-56 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs animate-in fade-in zoom-in-95">
                     <div className="px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-oled-muted border-b border-oled-border mb-1">
-                      Export Notebook As
+                      Export Current Note
                     </div>
                     <button
                       type="button"
@@ -820,7 +876,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                     >
                       <span className="flex items-center gap-2">
                         <FileText className="w-3.5 h-3.5 text-rose-400" />
-                        <span>PDF Document</span>
+                        <span>PDF (Note + Stylus)</span>
                       </span>
                       <span className="text-[10px] font-mono text-oled-muted">.pdf</span>
                     </button>
@@ -961,14 +1017,12 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                     <div className="my-1 border-t border-oled-border" />
 
                     <button
-                      onClick={() => {
-                        setIsNotebookMenuOpen(false);
-                        feyImportInputRef.current?.click();
-                      }}
+                      type="button"
+                      onClick={() => void triggerStudioImport()}
                       className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
                     >
                       <Upload className="w-3.5 h-3.5 text-accent-400 flex-shrink-0" />
-                      <span>Import File (.pdf/.epub/.md/.txt/.fey)</span>
+                      <span>Import File (.pdf/.epub/.md/.txt)</span>
                     </button>
                   </div>
                 )}
@@ -1028,22 +1082,6 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                   </div>
                 ))}
               </div>
-            </div>
-          )}
-
-          {/* .fey Backup / Restore Toast Banner */}
-          {feyNotice && (
-            <div
-              className={`px-4 py-2 text-xs font-medium flex items-center justify-between border-b ${
-                feyNotice.type === 'success'
-                  ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
-                  : 'bg-red-500/10 border-red-500/20 text-red-300'
-              }`}
-            >
-              <span>{feyNotice.text}</span>
-              <button onClick={() => setFeyNotice(null)} className="p-0.5 hover:opacity-75">
-                <X className="w-3.5 h-3.5" />
-              </button>
             </div>
           )}
 
