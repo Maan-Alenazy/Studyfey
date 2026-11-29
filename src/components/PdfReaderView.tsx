@@ -670,7 +670,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
           onScroll={handleHorizontalScroll}
           onWheel={handleHorizontalWheel}
           style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-x pan-y' }}
-          className="w-full min-w-0 flex flex-row items-start gap-6 overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain pb-6 px-4 scroll-smooth"
+          className="w-full min-w-0 flex flex-row items-start gap-6 overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain pb-6 px-4"
         >
           {pageNumbers.map((pNum) => (
             <PdfPageTile

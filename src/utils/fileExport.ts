@@ -58,8 +58,8 @@ export function validateImportFile(
   if (!ext || !allowed.includes(ext)) {
     const label = ext ? `.${ext}` : 'unknown format';
     const expected = options.allowBackup
-      ? 'PDF, EPUB, TXT, MD, JSON, CSV, TSV, Anki (.apkg/.colpkg), or .fey backup'
-      : 'PDF, EPUB, TXT, MD, JSON, CSV, TSV, or Anki (.apkg/.colpkg)';
+      ? 'PDF, EPUB, TXT, MD, JSON, CSV, TSV, Deck Package (.apkg/.colpkg), or .fey backup'
+      : 'PDF, EPUB, TXT, MD, JSON, CSV, TSV, or Deck Package (.apkg/.colpkg)';
     return {
       valid: false,
       ext,

@@ -4,6 +4,7 @@ import {
   FolderPlus,
   FileText,
   FilePlus,
+  ChevronLeft,
   ChevronRight,
   ChevronDown,
   Search,
@@ -37,6 +38,7 @@ import {
 import { db } from '../db';
 import { deleteNotePageAnnotations } from '../db/mediaAndTemplatesDb';
 import type {
+  BookNavMode,
   FlashcardSourceRef,
   Folder as FolderType,
   Note as NoteType,
@@ -78,6 +80,48 @@ import { BacklinksPanel } from '../components/BacklinksPanel';
 import { useNoteCommands } from '../hooks/useNoteCommands';
 import { normalizePaperTheme, PAPER_THEMES } from '../utils/paperThemes';
 import { slugifyHeading } from '../utils/transclusion';
+import {
+  BOOK_NAV_SETTINGS_EVENT,
+  loadBookNavSettings,
+  saveBookNavSettings,
+} from '../utils/bookNavSettings';
+
+function splitNoteIntoPages(content: string): string[] {
+  const trimmed = content.trim();
+  if (!trimmed) return [''];
+  // 1. Explicit horizontal rule page breaks (`---` on its own line)
+  const hrParts = trimmed
+    .split(/\n[ \t]*-{3,}[ \t]*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (hrParts.length >= 2) return hrParts;
+
+  // 2. Section breaks on H1/H2 headings
+  const headingParts = trimmed
+    .split(/(?=\n#{1,2}\s)/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (headingParts.length >= 2) return headingParts;
+
+  // 3. Long note fallback: group paragraphs into ~1100-char readable pages
+  if (trimmed.length > 1300) {
+    const paragraphs = trimmed.split(/\n{2,}/);
+    const pages: string[] = [];
+    let buf = '';
+    for (const para of paragraphs) {
+      if (buf && buf.length + para.length + 2 > 1100) {
+        pages.push(buf.trim());
+        buf = para;
+      } else {
+        buf = buf ? `${buf}\n\n${para}` : para;
+      }
+    }
+    if (buf.trim()) pages.push(buf.trim());
+    if (pages.length >= 2) return pages;
+  }
+
+  return [content];
+}
 
 interface FilesWorkspaceProps {
   initialNoteId?: string;
@@ -157,9 +201,31 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
+  const previewHorizRef = useRef<HTMLDivElement | null>(null);
   const notebookMenuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const feyImportInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Notes Page Navigation Mode ('vertical' | 'horizontal' | 'floating') synced with Settings
+  const [notesNavMode, setNotesNavMode] = useState<BookNavMode>(
+    () => loadBookNavSettings().notesNavMode
+  );
+  const [previewSectionIdx, setPreviewSectionIdx] = useState<number>(0);
+
+  useEffect(() => {
+    const sync = () => setNotesNavMode(loadBookNavSettings().notesNavMode);
+    window.addEventListener(BOOK_NAV_SETTINGS_EVENT, sync);
+    return () => window.removeEventListener(BOOK_NAV_SETTINGS_EVENT, sync);
+  }, []);
+
+  useEffect(() => {
+    setPreviewSectionIdx(0);
+  }, [selectedNote?.id]);
+
+  const handleSetNotesNavMode = (mode: BookNavMode) => {
+    setNotesNavMode(mode);
+    saveBookNavSettings({ notesNavMode: mode });
+  };
 
   // Selected text / KaTeX formula in Markdown editor or live preview -> "Make Flashcard"
   const [selectedMarkdownText, setSelectedMarkdownText] = useState<{
@@ -1598,40 +1664,254 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 )}
               </div>
             ) : (
-              <div
-                ref={previewContainerRef}
-                onMouseUp={() => handleMarkdownSelectionCapture('preview')}
-                onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
-                style={{ backgroundColor: activePaperSpec.fill }}
-                className="h-full overflow-y-auto select-text transition-colors"
-              >
-                <div
-                  className={`p-8 max-w-4xl mx-auto ${
-                    markdownJumpHighlight
-                      ? 'ring-2 ring-amber-400/80 rounded-2xl shadow-[0_0_28px_rgba(251,191,36,0.25)]'
-                      : ''
-                  }`}
-                >
-                  <RichNoteRenderer
-                    content={noteContent}
-                    currentNote={selectedNote}
-                    allNotes={notes}
-                    folderName={currentFolderName}
-                    paperTheme={normalizedPaper}
-                    onJumpToNote={handleJumpToLinkedNote}
-                    onUpdateCurrentNoteContent={setNoteContent}
-                    onUpdateOtherNote={handleUpdateOtherNote}
-                    onPinTimestamp={noteCommands.handlePinTimestampToNote}
-                  />
-                  <BacklinksPanel
-                    currentNote={selectedNote}
-                    allNotes={notes}
-                    isLightPaper={isLightNotePaper}
-                    isSepiaPaper={isSepiaNotePaper}
-                    onJumpToNote={(id) => handleJumpToLinkedNote(id)}
-                  />
-                </div>
-              </div>
+              (() => {
+                const noteSections = splitNoteIntoPages(noteContent);
+                const totalSections = Math.max(1, noteSections.length);
+                const safeSectionIdx = Math.min(
+                  totalSections - 1,
+                  Math.max(0, previewSectionIdx)
+                );
+                const navBarThemeClass =
+                  normalizedPaper === 'dark'
+                    ? 'floating-nav-bar-light'
+                    : 'floating-nav-bar-dark';
+
+                const goToSection = (nextIdx: number) => {
+                  const clamped = Math.min(totalSections - 1, Math.max(0, nextIdx));
+                  setPreviewSectionIdx(clamped);
+                  if (notesNavMode === 'horizontal' && previewHorizRef.current) {
+                    const el = previewHorizRef.current;
+                    el.scrollTo({
+                      left: clamped * el.clientWidth,
+                      behavior: 'smooth',
+                    });
+                  } else if (previewContainerRef.current) {
+                    previewContainerRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+                  }
+                };
+
+                return (
+                  <div
+                    style={{ backgroundColor: activePaperSpec.fill }}
+                    className="relative h-full w-full min-w-0 flex flex-col overflow-hidden transition-colors"
+                  >
+                    {/* Adaptive High-Contrast Top Bar for Floating Bar & Side Scroll Modes */}
+                    {notesNavMode === 'floating' && (
+                      <div
+                        className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-md border shadow-2xl text-xs ${navBarThemeClass}`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => goToSection(safeSectionIdx - 1)}
+                          disabled={safeSectionIdx <= 0}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold disabled:opacity-30 transition"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" />
+                          <span>Back</span>
+                        </button>
+                        <span className="font-mono text-[11px] font-bold px-2">
+                          Page {safeSectionIdx + 1} / {totalSections}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => goToSection(safeSectionIdx + 1)}
+                          disabled={safeSectionIdx >= totalSections - 1}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold disabled:opacity-30 transition"
+                        >
+                          <span>Forward</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {notesNavMode === 'horizontal' && (
+                      <div
+                        ref={previewHorizRef}
+                        onScroll={(e) => {
+                          const el = e.currentTarget;
+                          if (el.clientWidth > 0) {
+                            const idx = Math.round(el.scrollLeft / el.clientWidth);
+                            if (idx !== safeSectionIdx && idx >= 0 && idx < totalSections) {
+                              setPreviewSectionIdx(idx);
+                            }
+                          }
+                        }}
+                        onMouseUp={() => handleMarkdownSelectionCapture('preview')}
+                        onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
+                        className="flex-1 w-full min-w-0 flex flex-row overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain select-text"
+                      >
+                        {noteSections.map((sectionMd, idx) => (
+                          <div
+                            key={idx}
+                            className="w-full h-full flex-shrink-0 snap-center overflow-y-auto px-6 sm:px-8 pt-6 pb-20"
+                          >
+                            <div
+                              className={`max-w-4xl mx-auto ${
+                                markdownJumpHighlight
+                                  ? 'ring-2 ring-amber-400/80 rounded-2xl shadow-[0_0_28px_rgba(251,191,36,0.25)]'
+                                  : ''
+                              }`}
+                            >
+                              <RichNoteRenderer
+                                content={sectionMd}
+                                currentNote={selectedNote}
+                                allNotes={notes}
+                                folderName={currentFolderName}
+                                paperTheme={normalizedPaper}
+                                onJumpToNote={handleJumpToLinkedNote}
+                                onUpdateCurrentNoteContent={
+                                  totalSections === 1 ? setNoteContent : undefined
+                                }
+                                onUpdateOtherNote={handleUpdateOtherNote}
+                                onPinTimestamp={noteCommands.handlePinTimestampToNote}
+                              />
+                              {idx === totalSections - 1 && (
+                                <BacklinksPanel
+                                  currentNote={selectedNote}
+                                  allNotes={notes}
+                                  isLightPaper={isLightNotePaper}
+                                  isSepiaPaper={isSepiaNotePaper}
+                                  onJumpToNote={(id) => handleJumpToLinkedNote(id)}
+                                />
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {notesNavMode === 'floating' && (
+                      <div
+                        ref={previewContainerRef}
+                        onMouseUp={() => handleMarkdownSelectionCapture('preview')}
+                        onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
+                        className="flex-1 overflow-y-auto select-text"
+                      >
+                        <div
+                          className={`px-8 pt-16 pb-20 max-w-4xl mx-auto ${
+                            markdownJumpHighlight
+                              ? 'ring-2 ring-amber-400/80 rounded-2xl shadow-[0_0_28px_rgba(251,191,36,0.25)]'
+                              : ''
+                          }`}
+                        >
+                          <RichNoteRenderer
+                            content={noteSections[safeSectionIdx] ?? noteContent}
+                            currentNote={selectedNote}
+                            allNotes={notes}
+                            folderName={currentFolderName}
+                            paperTheme={normalizedPaper}
+                            onJumpToNote={handleJumpToLinkedNote}
+                            onUpdateCurrentNoteContent={
+                              totalSections === 1 ? setNoteContent : undefined
+                            }
+                            onUpdateOtherNote={handleUpdateOtherNote}
+                            onPinTimestamp={noteCommands.handlePinTimestampToNote}
+                          />
+                          {safeSectionIdx === totalSections - 1 && (
+                            <BacklinksPanel
+                              currentNote={selectedNote}
+                              allNotes={notes}
+                              isLightPaper={isLightNotePaper}
+                              isSepiaPaper={isSepiaNotePaper}
+                              onJumpToNote={(id) => handleJumpToLinkedNote(id)}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {notesNavMode === 'vertical' && (
+                      <div
+                        ref={previewContainerRef}
+                        onMouseUp={() => handleMarkdownSelectionCapture('preview')}
+                        onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
+                        className="flex-1 overflow-y-auto select-text"
+                      >
+                        <div
+                          className={`p-8 pb-20 max-w-4xl mx-auto ${
+                            markdownJumpHighlight
+                              ? 'ring-2 ring-amber-400/80 rounded-2xl shadow-[0_0_28px_rgba(251,191,36,0.25)]'
+                              : ''
+                          }`}
+                        >
+                          <RichNoteRenderer
+                            content={noteContent}
+                            currentNote={selectedNote}
+                            allNotes={notes}
+                            folderName={currentFolderName}
+                            paperTheme={normalizedPaper}
+                            onJumpToNote={handleJumpToLinkedNote}
+                            onUpdateCurrentNoteContent={setNoteContent}
+                            onUpdateOtherNote={handleUpdateOtherNote}
+                            onPinTimestamp={noteCommands.handlePinTimestampToNote}
+                          />
+                          <BacklinksPanel
+                            currentNote={selectedNote}
+                            allNotes={notes}
+                            isLightPaper={isLightNotePaper}
+                            isSepiaPaper={isSepiaNotePaper}
+                            onJumpToNote={(id) => handleJumpToLinkedNote(id)}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Compact Adaptive Mode Switcher Pill */}
+                    <div
+                      className={`absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-2xl backdrop-blur-md border shadow-2xl text-xs ${navBarThemeClass}`}
+                    >
+                      {notesNavMode !== 'vertical' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => goToSection(safeSectionIdx - 1)}
+                            disabled={safeSectionIdx <= 0}
+                            className="p-1 rounded-lg disabled:opacity-30 transition"
+                            title="Previous Page"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="font-mono text-[11px] font-semibold px-1">
+                            {safeSectionIdx + 1} / {totalSections}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => goToSection(safeSectionIdx + 1)}
+                            disabled={safeSectionIdx >= totalSections - 1}
+                            className="p-1 rounded-lg disabled:opacity-30 transition"
+                            title="Next Page"
+                          >
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                          <div className="h-4 w-[1px] border-l nav-bar-divider" />
+                        </>
+                      )}
+                      <div className="flex items-center gap-0.5 nav-bar-subtrack p-0.5 rounded-lg border">
+                        {(
+                          [
+                            { id: 'vertical', label: 'Scroll' },
+                            { id: 'horizontal', label: 'Side' },
+                            { id: 'floating', label: 'Bar' },
+                          ] as const
+                        ).map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => handleSetNotesNavMode(m.id)}
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition ${
+                              notesNavMode === m.id
+                                ? 'nav-bar-accent-btn bg-brand-500 text-white'
+                                : 'opacity-75 hover:opacity-100'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()
             )}
 
             {/* Jump-Back Animated Highlight Banner for Markdown Notes */}

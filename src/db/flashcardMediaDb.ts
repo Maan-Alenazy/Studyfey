@@ -8,7 +8,7 @@ let openPromise: Promise<IDBDatabase> | null = null;
 
 /**
  * Dedicated IndexedDB media store for flashcard diagrams & images (uploaded, pasted,
- * cropped from written notes, quick-sketched, or extracted from offline Anki .apkg decks).
+ * cropped from written notes, quick-sketched, or extracted from offline .apkg deck packages).
  * Keeps StudyFeyDB card records compact by storing Blobs separately via frontImageId / backImageId.
  */
 export function openFlashcardMediaDb(): Promise<IDBDatabase> {

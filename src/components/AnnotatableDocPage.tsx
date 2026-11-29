@@ -11,6 +11,8 @@ import type {
 } from '../types';
 import { getPageAnnotation, savePageAnnotation } from '../db/mediaAndTemplatesDb';
 import { renderSingleStroke } from '../utils/inkRenderer';
+import { loadStylusSettings } from '../utils/stylusSettings';
+import { detectScribbleToErase } from '../utils/scribbleToErase';
 
 export type AnnotatorTool =
   | 'ballpoint'
@@ -554,6 +556,23 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     currentPointsRef.current = [];
     if (pts.length === 0) return;
 
+    const prev = strokesRef.current;
+
+    // Optional Scribble-to-Erase gesture when enabled in Stylus Settings
+    if (loadStylusSettings().scribbleToErase && prev.length > 0) {
+      const scribble = detectScribbleToErase(pts, prev);
+      if (scribble.isScribble && scribble.hitStrokeIds.size > 0) {
+        const next = prev.filter((s) => !scribble.hitStrokeIds.has(s.id));
+        setUndoStack((u) => [...u.slice(-24), prev]);
+        setRedoStack([]);
+        strokesRef.current = next;
+        setStrokes(next);
+        redrawInkCanvas(null);
+        void persistInk(next);
+        return;
+      }
+    }
+
     const committed: Stroke = {
       id: `pstroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       noteId,
@@ -564,7 +583,6 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       createdAt: Date.now(),
     };
 
-    const prev = strokesRef.current;
     const next = [...prev, committed];
     setUndoStack((u) => [...u.slice(-24), prev]);
     setRedoStack([]);

@@ -28,7 +28,7 @@ export function findContainingPageRect(
       worldY >= rect.y &&
       worldY <= rect.y + rect.height
     ) {
-      return { index: i, ...rect };
+      return rect;
     }
   }
   return null;
@@ -159,7 +159,7 @@ export function isPointInPolygon(
 }
 
 /**
- * Returns true if a stroke falls inside a drawn lasso polygon (StarNote-style forgiving selection).
+ * Returns true if a stroke falls inside a drawn lasso polygon (forgiving selection).
  */
 export function isStrokeSelectedByLasso(
   stroke: Stroke,

@@ -28,8 +28,12 @@ import {
   renderPredictedStrokeTip,
   renderSingleStroke,
 } from '../utils/inkRenderer';
+import { detectScribbleToErase } from '../utils/scribbleToErase';
 
 interface PreviewStroke {
+  id: string;
+  noteId: string;
+  createdAt: number;
   points: StrokePoint[];
   tool: 'ballpoint' | 'fountain' | 'pencil';
   color: string;
@@ -424,10 +428,32 @@ export const StylusSettingsSection: React.FC = () => {
     }
 
     const tool = previewToolRef.current;
+
+    // Optional Scribble-to-Erase live test right inside the Settings preview pad
+    if (settingsRef.current.scribbleToErase && strokesRef.current.length > 0) {
+      const scribble = detectScribbleToErase(pts, strokesRef.current);
+      if (scribble.isScribble && scribble.hitStrokeIds.size > 0) {
+        strokesRef.current = strokesRef.current.filter(
+          (s) => !scribble.hitStrokeIds.has(s.id)
+        );
+        setStrokeCount(strokesRef.current.length);
+        setLastPointerInfo(
+          `Scribbled out ${scribble.hitStrokeIds.size} ${
+            scribble.hitStrokeIds.size === 1 ? 'stroke' : 'strokes'
+          }`
+        );
+        redrawBasePad();
+        return;
+      }
+    }
+
     const beautified = beautifyCompletedStroke(pts, tool, settingsRef.current);
     strokesRef.current = [
       ...strokesRef.current,
       {
+        id: `pad-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        noteId: 'settings-pad',
+        createdAt: Date.now(),
         points: beautified,
         tool,
         color: getPadStrokeColor(),
@@ -443,7 +469,8 @@ export const StylusSettingsSection: React.FC = () => {
     settings.pressureSensitivity !== DEFAULT_STYLUS_SETTINGS.pressureSensitivity ||
     settings.stabilization !== DEFAULT_STYLUS_SETTINGS.stabilization ||
     settings.beautificationEnabled !== DEFAULT_STYLUS_SETTINGS.beautificationEnabled ||
-    settings.beautificationIntensity !== DEFAULT_STYLUS_SETTINGS.beautificationIntensity;
+    settings.beautificationIntensity !== DEFAULT_STYLUS_SETTINGS.beautificationIntensity ||
+    settings.scribbleToErase !== DEFAULT_STYLUS_SETTINGS.scribbleToErase;
 
   return (
     <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-5">
@@ -664,6 +691,42 @@ export const StylusSettingsSection: React.FC = () => {
                 <span>Natural (40%)</span>
                 <span>Calligraphic (100%)</span>
               </div>
+            </div>
+          </div>
+
+          {/* 4. Optional Scribble-to-Erase Gesture */}
+          <div className="p-3.5 rounded-xl bg-oled-card border border-oled-border">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                  <Eraser className="w-3.5 h-3.5 text-brand-400" />
+                  <span>Scribble to Erase</span>
+                </div>
+                <p className="text-[11px] text-oled-muted mt-0.5 leading-snug">
+                  Scratch back and forth over handwritten ink with your stylus to erase strokes instantly without switching tools.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.scribbleToErase}
+                aria-label="Scribble to Erase"
+                onClick={() =>
+                  updateSettings({ scribbleToErase: !settings.scribbleToErase })
+                }
+                className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors ${
+                  settings.scribbleToErase ? 'bg-brand-500' : 'bg-zinc-600'
+                }`}
+              >
+                <span
+                  className="inline-block h-4 w-4 rounded-full bg-white shadow transition-transform"
+                  style={{
+                    transform: settings.scribbleToErase
+                      ? 'translateX(22px)'
+                      : 'translateX(4px)',
+                  }}
+                />
+              </button>
             </div>
           </div>
         </div>

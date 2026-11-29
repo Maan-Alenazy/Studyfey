@@ -23,6 +23,8 @@ import {
   Minus,
   ChevronUp,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   FilePlus,
   Lasso,
   Copy,
@@ -35,6 +37,7 @@ import {
 } from 'lucide-react';
 import { db } from '../db';
 import type {
+  BookNavMode,
   FlashcardBoundingBox,
   FlashcardSourceRef,
   HideTapeRegion,
@@ -72,11 +75,20 @@ import {
 } from '../utils/stylusProcessing';
 import { loadHideTapeBoxes, syncHideTapeBoxesToSM2 } from '../utils/hideTapeSync';
 import {
+  getCanonicalPageIndexForY,
   getPageRect,
+  getPageVisualOffset,
+  getVisualPageRect,
   PAGE_DIMENSIONS,
   PAGE_GAP,
   PAGE_TOP_MARGIN,
 } from '../utils/noteDefaults';
+import {
+  BOOK_NAV_SETTINGS_EVENT,
+  loadBookNavSettings,
+  saveBookNavSettings,
+} from '../utils/bookNavSettings';
+import { detectScribbleToErase } from '../utils/scribbleToErase';
 import {
   getPaperThemeDefinition,
   loadAutoInvertInk,
@@ -101,7 +113,6 @@ import {
 import {
   clampPointToRect,
   doesSegmentIntersectStroke,
-  findContainingPageRect,
   getStrokesSelectionBounds,
   isStrokeSelectedByLasso,
   translateStroke,
@@ -346,10 +357,23 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   const snappedShapeRef = useRef<SnappedShape | null>(null);
   const snappedShapeToolRef = useRef<StrokeTool>('ballpoint');
 
-  // Active page bounds lock for Normal Paged Notes
+  // Active page bounds lock & visual-to-canonical page offset for Normal Paged Notes
   const activeStrokePageRectRef = useRef<PageRect | null>(null);
+  const activeStrokePageOffsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
 
-  // Auto-add page feedback toast & cooldown
+  // Notes Page Navigation Mode ('vertical' Scroll Down | 'horizontal' Side Scrolling | 'floating' Floating Top Bar)
+  const [notesNavMode, setNotesNavMode] = useState<BookNavMode>(
+    () => loadBookNavSettings().notesNavMode
+  );
+  const notesNavModeRef = useRef<BookNavMode>(notesNavMode);
+  const [floatingPageIndex, setFloatingPageIndex] = useState<number>(0);
+  const floatingPageIndexRef = useRef<number>(0);
+
+  // Smooth momentum / inertia scrolling state after finger or pan lift
+  const inertiaRafRef = useRef<number | null>(null);
+  const panVelocitySamplesRef = useRef<Array<{ x: number; y: number; t: number }>>([]);
+
+  // Auto-add page / gesture feedback toast & cooldown
   const [autoPageToast, setAutoPageToast] = useState<string | null>(null);
   const lastAutoAddPageTimeRef = useRef<number>(0);
   const autoPageToastTimerRef = useRef<number | null>(null);
@@ -458,6 +482,21 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   }, [showCanvasToast]);
 
   useEffect(() => {
+    notesNavModeRef.current = notesNavMode;
+  }, [notesNavMode]);
+
+  useEffect(() => {
+    floatingPageIndexRef.current = floatingPageIndex;
+  }, [floatingPageIndex]);
+
+  const stopPanInertia = useCallback(() => {
+    if (inertiaRafRef.current !== null) {
+      window.cancelAnimationFrame(inertiaRafRef.current);
+      inertiaRafRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
     const syncZoomSetting = () => {
       const next = loadCenterLockZoom();
       centerLockZoomRef.current = next;
@@ -477,15 +516,23 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       stylusOnlyModeRef.current = next;
       setStylusOnlyMode(next);
     };
+    const syncNotesNavMode = () => {
+      const next = loadBookNavSettings().notesNavMode;
+      notesNavModeRef.current = next;
+      setNotesNavMode(next);
+    };
     window.addEventListener(STYLUS_ZOOM_SETTINGS_EVENT, syncZoomSetting);
     window.addEventListener(PAPER_SETTINGS_EVENT, syncPaperSetting);
     window.addEventListener(STYLUS_SETTINGS_EVENT, syncStylusSetting);
     window.addEventListener(STYLUS_ONLY_MODE_EVENT, syncStylusOnlySetting);
+    window.addEventListener(BOOK_NAV_SETTINGS_EVENT, syncNotesNavMode);
     return () => {
       window.removeEventListener(STYLUS_ZOOM_SETTINGS_EVENT, syncZoomSetting);
       window.removeEventListener(PAPER_SETTINGS_EVENT, syncPaperSetting);
       window.removeEventListener(STYLUS_SETTINGS_EVENT, syncStylusSetting);
       window.removeEventListener(STYLUS_ONLY_MODE_EVENT, syncStylusOnlySetting);
+      window.removeEventListener(BOOK_NAV_SETTINGS_EVENT, syncNotesNavMode);
+      stopPanInertia();
       if (autoPageToastTimerRef.current) {
         window.clearTimeout(autoPageToastTimerRef.current);
       }
@@ -496,7 +543,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         window.clearTimeout(shapeHoldTimerRef.current);
       }
     };
-  }, []);
+  }, [stopPanInertia]);
 
   // Clear clip box / eraser popover when switching tools
   useEffect(() => {
@@ -665,8 +712,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       const area = canvasAreaRef.current || containerRef.current;
       const viewWidth = area ? area.clientWidth : 900;
       const pageWidth = getReferencePageWidth(canvasMode, pageSize, viewWidth);
+      const allowCenterLock =
+        centerLockZoomRef.current &&
+        !(canvasMode === 'paged' && notesNavModeRef.current === 'horizontal');
       const finalCam = applyCenterLockToCamera(next, {
-        centerLockEnabled: centerLockZoomRef.current,
+        centerLockEnabled: allowCenterLock,
         viewportWidth: viewWidth,
         pageWidth,
       });
@@ -773,27 +823,106 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
   const safePageCount = Math.max(1, pageCount || 1);
 
-  // Helper to compute ideal centered camera for Paged mode
-  const getDefaultCameraForMode = useCallback((): CameraState => {
-    if (canvasMode !== 'paged') {
-      return { x: 0, y: 0, zoom: 1 };
-    }
-    const area = canvasAreaRef.current || containerRef.current;
-    const viewWidth = area ? area.clientWidth : 900;
-    const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
-    const padding = 48;
-    const fitZoom = Math.min(1, Math.max(0.45, (viewWidth - padding) / dim.width));
-    const centeredX = Math.round((viewWidth - dim.width * fitZoom) / 2);
-    return { x: centeredX, y: 12, zoom: fitZoom };
-  }, [canvasMode, pageSize]);
-
-  // Center camera cleanly when switching notes, canvasMode, or pageSize
+  // Clamp floatingPageIndex whenever note or pageCount changes
   useEffect(() => {
-    const nextCam = getDefaultCameraForMode();
-    updateCamera(nextCam);
-  }, [noteId, canvasMode, pageSize, getDefaultCameraForMode, updateCamera]);
+    setFloatingPageIndex((prev) => {
+      const clamped = Math.min(safePageCount - 1, Math.max(0, prev));
+      floatingPageIndexRef.current = clamped;
+      return clamped;
+    });
+  }, [safePageCount]);
 
-  // Draw discrete StarNote/Notability pages in world space when in 'paged' mode
+  useEffect(() => {
+    floatingPageIndexRef.current = 0;
+    setFloatingPageIndex(0);
+  }, [noteId]);
+
+  // Helper to compute ideal centered camera for Paged mode across vertical / horizontal / floating layouts
+  const getDefaultCameraForMode = useCallback(
+    (targetPageIdx = 0): CameraState => {
+      if (canvasMode !== 'paged') {
+        return { x: 0, y: 0, zoom: 1 };
+      }
+      const area = canvasAreaRef.current || containerRef.current;
+      const viewWidth = area ? area.clientWidth : 900;
+      const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+      const padding = 48;
+      const fitZoom = Math.min(1, Math.max(0.45, (viewWidth - padding) / dim.width));
+      const mode = notesNavModeRef.current;
+      const clampedIdx = Math.min(safePageCount - 1, Math.max(0, targetPageIdx));
+      const visualRect = getVisualPageRect(clampedIdx, pageSize, mode);
+      const centeredX = Math.round(
+        (viewWidth - visualRect.width * fitZoom) / 2 - visualRect.x * fitZoom
+      );
+      const topOffset = mode === 'floating' ? 54 : 12;
+      const startY = Math.round(topOffset - (visualRect.y - PAGE_TOP_MARGIN) * fitZoom);
+      return { x: centeredX, y: startY, zoom: fitZoom };
+    },
+    [canvasMode, pageSize, safePageCount]
+  );
+
+  // Center camera cleanly when switching notes, canvasMode, pageSize, or notesNavMode
+  useEffect(() => {
+    stopPanInertia();
+    const nextCam = getDefaultCameraForMode(
+      notesNavMode === 'floating' ? floatingPageIndexRef.current : 0
+    );
+    updateCamera(nextCam);
+  }, [noteId, canvasMode, pageSize, notesNavMode, getDefaultCameraForMode, updateCamera, stopPanInertia]);
+
+  // Helper to locate which visual page (and its canonical↔visual offset) contains a visual world point
+  const findVisualPageAt = useCallback(
+    (
+      visualX: number,
+      visualY: number
+    ): {
+      pageIndex: number;
+      canonicalRect: PageRect;
+      visualRect: PageRect;
+      offset: { dx: number; dy: number };
+    } | null => {
+      const mode = notesNavModeRef.current;
+      if (mode === 'floating') {
+        const idx = Math.min(safePageCount - 1, Math.max(0, floatingPageIndexRef.current));
+        const visualRect = getVisualPageRect(idx, pageSize, 'floating');
+        if (
+          visualX >= visualRect.x &&
+          visualX <= visualRect.x + visualRect.width &&
+          visualY >= visualRect.y &&
+          visualY <= visualRect.y + visualRect.height
+        ) {
+          return {
+            pageIndex: idx,
+            canonicalRect: getPageRect(idx, pageSize),
+            visualRect,
+            offset: getPageVisualOffset(idx, pageSize, 'floating'),
+          };
+        }
+        return null;
+      }
+
+      for (let i = 0; i < safePageCount; i++) {
+        const visualRect = getVisualPageRect(i, pageSize, mode);
+        if (
+          visualX >= visualRect.x &&
+          visualX <= visualRect.x + visualRect.width &&
+          visualY >= visualRect.y &&
+          visualY <= visualRect.y + visualRect.height
+        ) {
+          return {
+            pageIndex: i,
+            canonicalRect: getPageRect(i, pageSize),
+            visualRect,
+            offset: getPageVisualOffset(i, pageSize, mode),
+          };
+        }
+      }
+      return null;
+    },
+    [pageSize, safePageCount]
+  );
+
+  // Draw discrete notebook pages in world space when in 'paged' mode (supports vertical, horizontal & floating)
   const drawPagedSheets = useCallback(
     (
       ctx: CanvasRenderingContext2D,
@@ -806,6 +935,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       const palette = getPaperThemeDefinition(pageBackground);
       const viewBounds = getViewportBounds(viewWidth, viewHeight, cam);
+      const mode = notesNavModeRef.current;
+      const indices =
+        mode === 'floating'
+          ? [Math.min(safePageCount - 1, Math.max(0, floatingPageIndexRef.current))]
+          : Array.from({ length: safePageCount }, (_, idx) => idx);
 
       ctx.save();
       ctx.setTransform(
@@ -817,11 +951,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         cam.y * dpr
       );
 
-      for (let i = 0; i < safePageCount; i++) {
-        const page = getPageRect(i, pageSize);
+      for (const i of indices) {
+        const page = getVisualPageRect(i, pageSize, mode);
         if (
           page.y + page.height < viewBounds.minY - 80 ||
-          page.y > viewBounds.maxY + 80
+          page.y > viewBounds.maxY + 80 ||
+          page.x + page.width < viewBounds.minX - 80 ||
+          page.x > viewBounds.maxX + 80
         ) {
           continue;
         }
@@ -902,13 +1038,18 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       ctx.restore();
     },
-    [canvasMode, pageBackground, pageSize, paperType, safePageCount]
+    [canvasMode, pageBackground, pageSize, paperType, safePageCount, notesNavMode, floatingPageIndex]
   );
 
-  // Apply a clipping path covering all valid pages in 'paged' mode so ink NEVER bleeds outside page edges
+  // Apply a clipping path covering all visible pages in 'paged' mode so ink NEVER bleeds outside page edges
   const applyPagedClipIfNeeded = useCallback(
     (ctx: CanvasRenderingContext2D, dpr: number, cam: CameraState) => {
       if (canvasMode !== 'paged') return;
+      const mode = notesNavModeRef.current;
+      const indices =
+        mode === 'floating'
+          ? [Math.min(safePageCount - 1, Math.max(0, floatingPageIndexRef.current))]
+          : Array.from({ length: safePageCount }, (_, idx) => idx);
       ctx.setTransform(
         dpr * cam.zoom,
         0,
@@ -918,14 +1059,14 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         cam.y * dpr
       );
       ctx.beginPath();
-      for (let i = 0; i < safePageCount; i++) {
-        const p = getPageRect(i, pageSize);
+      for (const i of indices) {
+        const p = getVisualPageRect(i, pageSize, mode);
         ctx.rect(p.x, p.y, p.width, p.height);
       }
       ctx.clip();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
     },
-    [canvasMode, pageSize, safePageCount]
+    [canvasMode, pageSize, safePageCount, notesNavMode, floatingPageIndex]
   );
 
   // Draw Lasso selection bounding box, active freeform lasso polygon, and live eraser radius ring
@@ -1048,12 +1189,34 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       const dragDelta = lassoDragDeltaRef.current;
       const isDraggingSelection = Boolean(lassoDragStartRef.current) && (dragDelta.dx !== 0 || dragDelta.dy !== 0);
 
+      const mode = notesNavModeRef.current;
+      const activeFloatingIdx = Math.min(
+        safePageCount - 1,
+        Math.max(0, floatingPageIndexRef.current)
+      );
+
       for (const stroke of strokeList) {
         if (!stroke.points || stroke.points.length < 2) continue;
-        const renderTarget =
+        let renderTarget =
           isDraggingSelection && selIds.has(stroke.id)
             ? translateStroke(stroke, dragDelta.dx, dragDelta.dy)
             : stroke;
+
+        // Map canonical page coordinates to visual page position for horizontal/floating modes
+        if (canvasMode === 'paged' && mode !== 'vertical') {
+          const pIdx = getCanonicalPageIndexForY(
+            renderTarget.points[0].y,
+            pageSize,
+            safePageCount
+          );
+          if (mode === 'floating' && pIdx !== activeFloatingIdx) {
+            continue;
+          }
+          const off = getPageVisualOffset(pIdx, pageSize, mode);
+          if (off.dx !== 0 || off.dy !== 0) {
+            renderTarget = translateStroke(renderTarget, off.dx, off.dy);
+          }
+        }
 
         const bbox = getStrokeBoundingBox(renderTarget);
         if (!intersectsBoundingBox(bbox, viewBounds)) continue;
@@ -1101,6 +1264,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       drawPagedSheets,
       applyPagedClipIfNeeded,
       drawToolOverlays,
+      canvasMode,
+      pageSize,
+      safePageCount,
+      notesNavMode,
+      floatingPageIndex,
       pageBackground,
       autoInvertInk,
       stylusSettings,
@@ -1122,14 +1290,18 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     const eraserCursor = eraserCursorRef.current;
     if (lassoPts.length < 2 && !eraserCursor) return;
 
+    const off = activeStrokePageOffsetRef.current;
+    const effX = cam.x + off.dx * cam.zoom;
+    const effY = cam.y + off.dy * cam.zoom;
+
     activeCtx.save();
     activeCtx.setTransform(
       dpr * cam.zoom,
       0,
       0,
       dpr * cam.zoom,
-      cam.x * dpr,
-      cam.y * dpr
+      effX * dpr,
+      effY * dpr
     );
 
     if (lassoPts.length >= 2) {
@@ -1206,6 +1378,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           : activeTool;
       const settings = stylusSettingsRef.current;
 
+      const pageOff = activeStrokePageOffsetRef.current;
+      const effCamX = cam.x + pageOff.dx * cam.zoom;
+      const effCamY = cam.y + pageOff.dy * cam.zoom;
+
       // Highlighter is semi-transparent (alpha 0.30), so redraw only the single in-progress stroke on activeCtx
       if (tool === 'highlighter') {
         activeCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1218,8 +1394,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             0,
             0,
             dpr * cam.zoom,
-            cam.x * dpr,
-            cam.y * dpr
+            effCamX * dpr,
+            effCamY * dpr
           );
           renderSingleStroke(
             activeCtx,
@@ -1283,8 +1459,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             0,
             0,
             dpr * cam.zoom,
-            cam.x * dpr,
-            cam.y * dpr
+            effCamX * dpr,
+            effCamY * dpr
           );
           renderIncrementalStrokeSegments(
             targetCtx,
@@ -1312,8 +1488,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           0,
           0,
           dpr * cam.zoom,
-          cam.x * dpr,
-          cam.y * dpr
+          effCamX * dpr,
+          effCamY * dpr
         );
         renderPredictedStrokeTip(
           activeCtx,
@@ -1340,15 +1516,15 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           if (pp.y > maxY) maxY = pp.y;
         }
         const padPx = Math.ceil((strokeSize * 3.5 + 14) * cam.zoom * dpr);
-        const rx = Math.max(0, Math.floor((minX * cam.zoom + cam.x) * dpr) - padPx);
-        const ry = Math.max(0, Math.floor((minY * cam.zoom + cam.y) * dpr) - padPx);
+        const rx = Math.max(0, Math.floor((minX * cam.zoom + effCamX) * dpr) - padPx);
+        const ry = Math.max(0, Math.floor((minY * cam.zoom + effCamY) * dpr) - padPx);
         const rx2 = Math.min(
           activeCanvas.width,
-          Math.ceil((maxX * cam.zoom + cam.x) * dpr) + padPx
+          Math.ceil((maxX * cam.zoom + effCamX) * dpr) + padPx
         );
         const ry2 = Math.min(
           activeCanvas.height,
-          Math.ceil((maxY * cam.zoom + cam.y) * dpr) + padPx
+          Math.ceil((maxY * cam.zoom + effCamY) * dpr) + padPx
         );
         if (rx2 > rx && ry2 > ry) {
           predictedDirtyRectRef.current = { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry };
@@ -1383,6 +1559,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       const rawColor = tool === 'highlighter' ? highlighterColor : inkColor;
       const liveColor = resolveInkColorForPaper(rawColor, pageBackground, autoInvertInk, tool);
 
+      const shapeOff = activeStrokePageOffsetRef.current;
       activeCtx.save();
       applyPagedClipIfNeeded(activeCtx, dpr, cam);
       activeCtx.setTransform(
@@ -1390,8 +1567,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         0,
         0,
         dpr * cam.zoom,
-        cam.x * dpr,
-        cam.y * dpr
+        (cam.x + shapeOff.dx * cam.zoom) * dpr,
+        (cam.y + shapeOff.dy * cam.zoom) * dpr
       );
       renderSingleStroke(
         activeCtx,
@@ -1531,12 +1708,28 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     redrawAll(strokes, camera);
   }, [strokes, camera, selectedStrokeIds, redrawAll]);
 
-  // Auto-add a new page in Normal Notes mode when the user scrolls down far enough past the last page (StarNote style)
+  // Auto-add a new page in Normal Notes mode when the user scrolls far enough past the last page
   const maybeAutoAddPage = useCallback(
-    (nextCam: CameraState, scrollingDown: boolean) => {
-      if (canvasMode !== 'paged' || !onChangePageCount || !scrollingDown) return;
+    (nextCam: CameraState, scrollingForward: boolean) => {
+      if (canvasMode !== 'paged' || !onChangePageCount || !scrollingForward) return;
+      const mode = notesNavModeRef.current;
+      if (mode === 'floating') return;
       const now = Date.now();
       if (now - lastAutoAddPageTimeRef.current < 750) return;
+
+      if (mode === 'horizontal') {
+        const areaWidth = canvasAreaRef.current?.clientWidth || 800;
+        const lastPage = getVisualPageRect(safePageCount - 1, pageSize, 'horizontal');
+        const lastPageRightScreenX =
+          (lastPage.x + lastPage.width) * nextCam.zoom + nextCam.x;
+        if (lastPageRightScreenX < areaWidth - 75) {
+          lastAutoAddPageTimeRef.current = now;
+          const nextCount = safePageCount + 1;
+          onChangePageCount(nextCount);
+          showCanvasToast(`Page ${nextCount} added`, 1800);
+        }
+        return;
+      }
 
       const areaHeight = canvasAreaRef.current?.clientHeight || 600;
       const lastPage = getPageRect(safePageCount - 1, pageSize);
@@ -1552,6 +1745,130 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     },
     [canvasMode, onChangePageCount, pageSize, safePageCount, showCanvasToast]
   );
+
+  // Record screen-space pan samples over the last 90ms for momentum/inertia scrolling on release
+  const recordPanVelocitySample = useCallback((x: number, y: number) => {
+    const now = performance.now();
+    const samples = panVelocitySamplesRef.current;
+    samples.push({ x, y, t: now });
+    const cutoff = now - 95;
+    while (samples.length > 2 && samples[0].t < cutoff) {
+      samples.shift();
+    }
+  }, []);
+
+  // Launch smooth exponential-decay inertia scroll after finger/pan release
+  const launchPanInertiaIfMoving = useCallback(() => {
+    const samples = panVelocitySamplesRef.current;
+    panVelocitySamplesRef.current = [];
+    if (samples.length < 2) return;
+
+    const now = performance.now();
+    const latest = samples[samples.length - 1];
+    // If finger paused > 70ms before lifting, do not fling
+    if (now - latest.t > 70) return;
+
+    const oldest = samples[0];
+    const dt = latest.t - oldest.t;
+    if (dt < 8) return;
+
+    let vx = (latest.x - oldest.x) / dt; // px per ms
+    let vy = (latest.y - oldest.y) / dt; // px per ms
+    const speed = Math.hypot(vx, vy);
+    if (speed < 0.08) return;
+
+    // Cap peak fling speed so rapid flicks stay graceful and controllable
+    const maxSpeed = 3.2;
+    if (speed > maxSpeed) {
+      const scale = maxSpeed / speed;
+      vx *= scale;
+      vy *= scale;
+    }
+
+    stopPanInertia();
+    let lastTs = performance.now();
+
+    const step = (ts: number) => {
+      const frameDt = Math.min(32, Math.max(4, ts - lastTs));
+      lastTs = ts;
+
+      const cam = cameraRef.current;
+      let nextX = cam.x + vx * frameDt;
+      let nextY = cam.y + vy * frameDt;
+
+      // Soft bounds clamping in Paged mode so inertia coasts naturally without flying into void
+      if (canvasMode === 'paged') {
+        const area = canvasAreaRef.current || containerRef.current;
+        const viewW = area?.clientWidth || 800;
+        const viewH = area?.clientHeight || 600;
+        const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+        const mode = notesNavModeRef.current;
+
+        if (mode === 'vertical') {
+          const totalH =
+            PAGE_TOP_MARGIN * 2 +
+            safePageCount * dim.height +
+            Math.max(0, safePageCount - 1) * PAGE_GAP;
+          const minY = Math.min(24, viewH - totalH * cam.zoom - 180);
+          const maxY = 120;
+          if (nextY > maxY) {
+            nextY = maxY;
+            vy *= 0.25;
+          } else if (nextY < minY) {
+            nextY = minY;
+            vy *= 0.25;
+          }
+        } else if (mode === 'horizontal') {
+          const totalW =
+            PAGE_TOP_MARGIN * 2 +
+            safePageCount * dim.width +
+            Math.max(0, safePageCount - 1) * PAGE_GAP;
+          const minX = Math.min(24, viewW - totalW * cam.zoom - 180);
+          const maxX = 120;
+          if (nextX > maxX) {
+            nextX = maxX;
+            vx *= 0.25;
+          } else if (nextX < minX) {
+            nextX = minX;
+            vx *= 0.25;
+          }
+        } else if (mode === 'floating') {
+          const minY = Math.min(54, viewH - (PAGE_TOP_MARGIN + dim.height) * cam.zoom - 120);
+          const maxY = 120;
+          if (nextY > maxY) {
+            nextY = maxY;
+            vy *= 0.25;
+          } else if (nextY < minY) {
+            nextY = minY;
+            vy *= 0.25;
+          }
+        }
+      }
+
+      const nextCam: CameraState = { ...cam, x: nextX, y: nextY };
+      updateCamera(nextCam);
+
+      const mode = notesNavModeRef.current;
+      if (mode === 'horizontal' && vx < -0.05) {
+        maybeAutoAddPage(nextCam, true);
+      } else if (mode === 'vertical' && vy < -0.05) {
+        maybeAutoAddPage(nextCam, true);
+      }
+
+      // Smooth friction decay (~0.945 per 60Hz frame -> ~0.7-1.1s natural coast)
+      const decay = Math.pow(0.945, frameDt / 16.67);
+      vx *= decay;
+      vy *= decay;
+
+      if (Math.hypot(vx, vy) < 0.025) {
+        inertiaRafRef.current = null;
+        return;
+      }
+      inertiaRafRef.current = window.requestAnimationFrame(step);
+    };
+
+    inertiaRafRef.current = window.requestAnimationFrame(step);
+  }, [canvasMode, pageSize, safePageCount, stopPanInertia, updateCamera, maybeAutoAddPage]);
 
   // Helper to update Hide Tape boxes and auto-sync SM-2 occlusion flashcards
   const persistHideTapeBoxes = useCallback(
@@ -1673,6 +1990,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     const canvas = activeCanvasRef.current || e.currentTarget;
     if (!canvas) return;
 
+    // Immediately stop any active momentum coast on new touch/pen/mouse input
+    stopPanInertia();
+
     // 0. Auto-enable Strict Stylus-Only Mode whenever a stylus (pointerType === 'pen') touches the canvas
     if (e.pointerType === 'pen') {
       autoEnableStylusOnlyFromPen();
@@ -1698,10 +2018,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         const rect = canvas.getBoundingClientRect();
         canvas.setPointerCapture(e.pointerId);
         mousePanPointerIdRef.current = e.pointerId;
-        mousePanLastRef.current = {
-          x: e.clientX - rect.left,
-          y: e.clientY - rect.top,
-        };
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        mousePanLastRef.current = { x: sx, y: sy };
+        panVelocitySamplesRef.current = [];
+        recordPanVelocitySample(sx, sy);
         return;
       }
       if (e.button !== 0) {
@@ -1715,6 +2036,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     if (e.pointerType === 'touch') {
       if (stylusOnlyModeRef.current) {
         canvas.setPointerCapture(e.pointerId);
+        const rect = canvas.getBoundingClientRect();
+        panVelocitySamplesRef.current = [];
+        recordPanVelocitySample(e.clientX - rect.left, e.clientY - rect.top);
         registerTouchNavPointer(e);
         return;
       }
@@ -1775,21 +2099,23 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     const rect = canvas.getBoundingClientRect();
     const screenX = e.clientX - rect.left;
     const screenY = e.clientY - rect.top;
-    const world = screenToWorld(screenX, screenY, cameraRef.current);
+    const visualWorld = screenToWorld(screenX, screenY, cameraRef.current);
+    let world = visualWorld;
 
     // 5b. Customizable Ephemeral Laser Pointer (strictly in memory — never writes to IndexedDB)
     if (activeTool === 'laser') {
       canvas.setPointerCapture(e.pointerId);
       activeLaserPointerIdRef.current = e.pointerId;
-      laserOverlayRef.current?.beginPointer(world.x, world.y);
+      laserOverlayRef.current?.beginPointer(visualWorld.x, visualWorld.y);
       return;
     }
 
-    // 6. Lasso Tool (StarNote style): drag inside selection box to move, or draw freeform loop to select strokes
+    // 6. Lasso Tool: drag inside selection box to move, or draw freeform loop to select strokes
     if (activeTool === 'lasso') {
       canvas.setPointerCapture(e.pointerId);
       isDrawingRef.current = true;
       activeDrawPointerIdRef.current = e.pointerId;
+      activeStrokePageOffsetRef.current = { dx: 0, dy: 0 };
 
       const selIds = selectedStrokeIdsRef.current;
       const selBounds = getStrokesSelectionBounds(strokesRef.current, selIds);
@@ -1824,6 +2150,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       canvas.setPointerCapture(e.pointerId);
       isDrawingRef.current = true;
       activeDrawPointerIdRef.current = e.pointerId;
+      activeStrokePageOffsetRef.current = { dx: 0, dy: 0 };
       clipDragStartRef.current = { x: world.x, y: world.y };
       setClipCardFinished(false);
       setClipCardBox({ x: world.x, y: world.y, width: 1, height: 1 });
@@ -1836,23 +2163,24 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       selectedStrokeIdsRef.current = new Set();
     }
 
-    // 7. Normal Paged Notes: strictly disallow starting ink/eraser/hidetape outside page bounds
+    // 7. Normal Paged Notes: map visual page coords back to canonical page coords & lock inside sheet bounds
     if (canvasMode === 'paged') {
-      const containingPage = findContainingPageRect(
-        world.x,
-        world.y,
-        safePageCount,
-        pageSize
-      );
-      if (!containingPage) {
+      const hitPage = findVisualPageAt(visualWorld.x, visualWorld.y);
+      if (!hitPage) {
         if (e.pointerType === 'pen') {
           activePenPointerIdRef.current = null;
         }
         return;
       }
-      activeStrokePageRectRef.current = containingPage;
+      activeStrokePageRectRef.current = hitPage.canonicalRect;
+      activeStrokePageOffsetRef.current = hitPage.offset;
+      world = {
+        x: visualWorld.x - hitPage.offset.dx,
+        y: visualWorld.y - hitPage.offset.dy,
+      };
     } else {
       activeStrokePageRectRef.current = null;
+      activeStrokePageOffsetRef.current = { dx: 0, dy: 0 };
     }
 
     canvas.setPointerCapture(e.pointerId);
@@ -1935,13 +2263,17 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       const dx = sx - mousePanLastRef.current.x;
       const dy = sy - mousePanLastRef.current.y;
       mousePanLastRef.current = { x: sx, y: sy };
+      recordPanVelocitySample(sx, sy);
       const nextCam = {
         ...cameraRef.current,
         x: cameraRef.current.x + dx,
         y: cameraRef.current.y + dy,
       };
       updateCamera(nextCam);
-      maybeAutoAddPage(nextCam, dy < -2);
+      maybeAutoAddPage(
+        nextCam,
+        notesNavModeRef.current === 'horizontal' ? dx < -2 : dy < -2
+      );
       return;
     }
 
@@ -1952,6 +2284,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       navPointersRef.current.set(e.pointerId, { x: sx, y: sy });
 
       if (navPointersRef.current.size >= 2 && pinchStartRef.current) {
+        panVelocitySamplesRef.current = [];
         const pts = Array.from(navPointersRef.current.values());
         const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
         const scaleRatio = dist / pinchStartRef.current.distance;
@@ -1964,11 +2297,15 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         const midScreenY = (pts[0].y + pts[1].y) / 2;
         const nextX = midScreenX - pinchStartRef.current.midWorldX * nextZoom;
         const nextY = midScreenY - pinchStartRef.current.midWorldY * nextZoom;
+        const prevX = cameraRef.current.x;
         const prevY = cameraRef.current.y;
 
         const nextCam = { x: nextX, y: nextY, zoom: nextZoom };
         updateCamera(nextCam);
-        maybeAutoAddPage(nextCam, nextY < prevY - 1);
+        maybeAutoAddPage(
+          nextCam,
+          notesNavModeRef.current === 'horizontal' ? nextX < prevX - 1 : nextY < prevY - 1
+        );
         return;
       }
 
@@ -1981,6 +2318,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           const dx = sx - singleTouchLastRef.current.x;
           const dy = sy - singleTouchLastRef.current.y;
           singleTouchLastRef.current = { pointerId: e.pointerId, x: sx, y: sy };
+          recordPanVelocitySample(sx, sy);
           const prevCam = cameraRef.current;
           const nextCam: CameraState = {
             ...prevCam,
@@ -1988,9 +2326,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             y: prevCam.y + dy,
           };
           updateCamera(nextCam);
-          maybeAutoAddPage(nextCam, dy < -1);
+          maybeAutoAddPage(
+            nextCam,
+            notesNavModeRef.current === 'horizontal' ? dx < -1 : dy < -1
+          );
         } else {
           singleTouchLastRef.current = { pointerId: e.pointerId, x: sx, y: sy };
+          recordPanVelocitySample(sx, sy);
         }
         return;
       }
@@ -2067,8 +2409,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
 
     // Dual Eraser sweep (Stroke Eraser & Precision Eraser)
+    const activePageOff = activeStrokePageOffsetRef.current;
     if (activeTool === 'eraser') {
-      const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+      const rawVis = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+      const world = { x: rawVis.x - activePageOff.dx, y: rawVis.y - activePageOff.dy };
       const clamped =
         canvasMode === 'paged' && activeStrokePageRectRef.current
           ? clampPointToRect(world.x, world.y, activeStrokePageRectRef.current)
@@ -2099,7 +2443,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     // Hide Tape drag preview (clamped inside active page when paged)
     if (activeTool === 'hidetape' && tapeDragStartRef.current) {
-      const rawWorld = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+      const rawVis = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+      const rawWorld = { x: rawVis.x - activePageOff.dx, y: rawVis.y - activePageOff.dy };
       const world =
         canvasMode === 'paged' && activeStrokePageRectRef.current
           ? clampPointToRect(rawWorld.x, rawWorld.y, activeStrokePageRectRef.current)
@@ -2116,7 +2461,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     // Hold-to-Snap Live Endpoint / Size Drag Adjustment before lifting stylus
     if (snappedShapeRef.current) {
-      const rawWorld = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+      const rawVis = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+      const rawWorld = { x: rawVis.x - activePageOff.dx, y: rawVis.y - activePageOff.dy };
       const clamped =
         canvasMode === 'paged' && activeStrokePageRectRef.current
           ? clampPointToRect(rawWorld.x, rawWorld.y, activeStrokePageRectRef.current)
@@ -2143,7 +2489,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       const sx = evt.clientX - rect.left;
       const sy = evt.clientY - rect.top;
-      const rawWorld = screenToWorld(sx, sy, cam);
+      const rawVis = screenToWorld(sx, sy, cam);
+      const rawWorld = { x: rawVis.x - activePageOff.dx, y: rawVis.y - activePageOff.dy };
       const world =
         canvasMode === 'paged' && activeStrokePageRectRef.current
           ? clampPointToRect(rawWorld.x, rawWorld.y, activeStrokePageRectRef.current)
@@ -2197,7 +2544,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       const lastReal = currentPointsRef.current[currentPointsRef.current.length - 1];
       for (const pEvt of rawPredicted) {
         if (isLargePalmContact(pEvt)) continue;
-        const rawPWorld = screenToWorld(pEvt.clientX - rect.left, pEvt.clientY - rect.top, cam);
+        const rawPVis = screenToWorld(pEvt.clientX - rect.left, pEvt.clientY - rect.top, cam);
+        const rawPWorld = { x: rawPVis.x - activePageOff.dx, y: rawPVis.y - activePageOff.dy };
         const clampedPWorld =
           canvasMode === 'paged' && activeStrokePageRectRef.current
             ? clampPointToRect(rawPWorld.x, rawPWorld.y, activeStrokePageRectRef.current)
@@ -2238,6 +2586,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     if (mousePanPointerIdRef.current === e.pointerId) {
       mousePanPointerIdRef.current = null;
       mousePanLastRef.current = null;
+      launchPanInertiaIfMoving();
       return;
     }
 
@@ -2247,6 +2596,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
 
     if (navPointersRef.current.has(e.pointerId)) {
+      const wasSingleTouchPan =
+        stylusOnlyModeRef.current &&
+        navPointersRef.current.size === 1 &&
+        pinchStartRef.current === null;
       navPointersRef.current.delete(e.pointerId);
       if (navPointersRef.current.size < 2) {
         pinchStartRef.current = null;
@@ -2256,6 +2609,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         singleTouchLastRef.current = { pointerId: remId, x: remPos.x, y: remPos.y };
       } else {
         singleTouchLastRef.current = null;
+        if (wasSingleTouchPan) {
+          launchPanInertiaIfMoving();
+        } else {
+          panVelocitySamplesRef.current = [];
+        }
       }
     }
 
@@ -2477,6 +2835,46 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         ? lastWritingToolRef.current
         : activeTool;
 
+    // Optional Scribble-to-Erase: scratch back-and-forth over existing ink to erase without switching tools
+    if (
+      stylusSettingsRef.current.scribbleToErase &&
+      (resolvedTool === 'ballpoint' ||
+        resolvedTool === 'fountain' ||
+        resolvedTool === 'pencil' ||
+        resolvedTool === 'highlighter') &&
+      strokesRef.current.length > 0
+    ) {
+      const scribble = detectScribbleToErase(pts, strokesRef.current);
+      if (scribble.isScribble && scribble.hitStrokeIds.size > 0) {
+        const erasedStrokes = strokesRef.current.filter((s) =>
+          scribble.hitStrokeIds.has(s.id)
+        );
+        const remaining = strokesRef.current.filter(
+          (s) => !scribble.hitStrokeIds.has(s.id)
+        );
+        strokesRef.current = remaining;
+        setStrokes(remaining);
+        setHistoryUndoStack((prev) => [
+          ...prev,
+          { type: 'remove', strokes: erasedStrokes },
+        ]);
+        setHistoryRedoStack([]);
+        redrawAll(remaining, cameraRef.current);
+        showCanvasToast(
+          `Scribbled out ${erasedStrokes.length} ${
+            erasedStrokes.length === 1 ? 'stroke' : 'strokes'
+          }`,
+          1400
+        );
+        try {
+          await db.strokes.bulkDelete(Array.from(scribble.hitStrokeIds));
+        } catch (err) {
+          console.warn('Failed to persist scribble-erased strokes:', err);
+        }
+        return;
+      }
+    }
+
     // Post-stroke Handwriting Beautification (Chaikin curve smoothing + entry/exit nib taper)
     const finalPoints = beautifyCompletedStroke(
       pts,
@@ -2579,11 +2977,12 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   };
 
   // Mouse wheel / trackpad navigation:
-  // In Paged mode: scroll vertically through pages (auto-adding a new page when scrolled far enough down); Ctrl/Cmd + wheel zooms at cursor.
+  // In Paged mode: respects vertical (Scroll Down), horizontal (Side Scrolling), and floating (Floating Top Bar).
   // In Infinite mode: wheel zooms at cursor.
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    stopPanInertia();
 
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -2592,6 +2991,33 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     if (canvasMode === 'paged' && !e.ctrlKey && !e.metaKey) {
       const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+      const mode = notesNavModeRef.current;
+
+      if (mode === 'horizontal') {
+        const totalWorldWidth =
+          PAGE_TOP_MARGIN * 2 +
+          safePageCount * dim.width +
+          Math.max(0, safePageCount - 1) * PAGE_GAP;
+        const minX = Math.min(24, rect.width - totalWorldWidth * cam.zoom - 240);
+        const maxX = 120;
+        const primaryDelta =
+          Math.abs(e.deltaX) >= Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        const nextX = Math.min(maxX, Math.max(minX, cam.x - primaryDelta));
+        const nextCam = { ...cam, x: nextX };
+        updateCamera(nextCam);
+        maybeAutoAddPage(nextCam, primaryDelta > 0);
+        return;
+      }
+
+      if (mode === 'floating') {
+        const minY = Math.min(54, rect.height - (PAGE_TOP_MARGIN + dim.height) * cam.zoom - 120);
+        const maxY = 120;
+        const nextY = Math.min(maxY, Math.max(minY, cam.y - e.deltaY));
+        const nextX = cam.x - e.deltaX;
+        updateCamera({ ...cam, x: nextX, y: nextY });
+        return;
+      }
+
       const totalWorldHeight =
         PAGE_TOP_MARGIN * 2 +
         safePageCount * dim.height +
@@ -2614,12 +3040,15 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         focalScreenY: sy,
         viewportWidth: rect.width,
         pageWidth,
-        centerLockEnabled: centerLockZoomRef.current,
+        centerLockEnabled:
+          centerLockZoomRef.current &&
+          !(canvasMode === 'paged' && notesNavModeRef.current === 'horizontal'),
       })
     );
   };
 
   const handleZoomBy = (factor: number) => {
+    stopPanInertia();
     const area = canvasAreaRef.current || containerRef.current;
     const viewWidth = area ? area.clientWidth : 900;
     const viewHeight = area ? area.clientHeight : 600;
@@ -2630,15 +3059,26 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         focalScreenY: viewHeight / 2,
         viewportWidth: viewWidth,
         pageWidth,
-        centerLockEnabled: centerLockZoomRef.current,
+        centerLockEnabled:
+          centerLockZoomRef.current &&
+          !(canvasMode === 'paged' && notesNavModeRef.current === 'horizontal'),
       })
     );
   };
 
-  // Compute current active page index from camera center (1-based)
+  // Compute current active page index from camera center (1-based) across vertical / horizontal / floating
   const currentPageIndex = (() => {
     if (canvasMode !== 'paged') return 1;
+    if (notesNavMode === 'floating') {
+      return Math.min(safePageCount, Math.max(1, floatingPageIndex + 1));
+    }
     const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+    if (notesNavMode === 'horizontal') {
+      const areaWidth = canvasAreaRef.current?.clientWidth || 800;
+      const centerWorldX = (areaWidth / 2 - camera.x) / Math.max(0.1, camera.zoom);
+      const idx = Math.floor((centerWorldX - PAGE_TOP_MARGIN) / (dim.width + PAGE_GAP));
+      return Math.min(safePageCount, Math.max(1, idx + 1));
+    }
     const areaHeight = canvasAreaRef.current?.clientHeight || 600;
     const centerWorldY = (areaHeight / 2 - camera.y) / Math.max(0.1, camera.zoom);
     const idx = Math.floor((centerWorldY - PAGE_TOP_MARGIN) / (dim.height + PAGE_GAP));
@@ -2646,20 +3086,88 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   })();
 
   const jumpToPage = (targetOneBasedPage: number) => {
+    stopPanInertia();
     const clamped = Math.min(safePageCount, Math.max(1, targetOneBasedPage));
-    const pageRect = getPageRect(clamped - 1, pageSize);
+    const mode = notesNavModeRef.current;
     const cam = cameraRef.current;
+    const area = canvasAreaRef.current || containerRef.current;
+    const viewW = area?.clientWidth || 800;
+
+    if (mode === 'floating') {
+      floatingPageIndexRef.current = clamped - 1;
+      setFloatingPageIndex(clamped - 1);
+      const vis = getVisualPageRect(clamped - 1, pageSize, 'floating');
+      updateCamera({
+        ...cam,
+        x: Math.round((viewW - vis.width * cam.zoom) / 2),
+        y: 54,
+      });
+      return;
+    }
+
+    if (mode === 'horizontal') {
+      const vis = getVisualPageRect(clamped - 1, pageSize, 'horizontal');
+      updateCamera({
+        ...cam,
+        x: Math.round((viewW - vis.width * cam.zoom) / 2 - vis.x * cam.zoom),
+      });
+      return;
+    }
+
+    const pageRect = getPageRect(clamped - 1, pageSize);
     updateCamera({
       ...cam,
       y: Math.round(24 - pageRect.y * cam.zoom),
     });
   };
 
+  const handleChangeNotesNavMode = (nextMode: BookNavMode) => {
+    const activeZeroBased = Math.max(0, currentPageIndex - 1);
+    floatingPageIndexRef.current = activeZeroBased;
+    setFloatingPageIndex(activeZeroBased);
+    notesNavModeRef.current = nextMode;
+    setNotesNavMode(nextMode);
+    saveBookNavSettings({ notesNavMode: nextMode });
+    showCanvasToast(
+      nextMode === 'horizontal'
+        ? 'Side Scrolling'
+        : nextMode === 'floating'
+        ? 'Floating Top Bar'
+        : 'Scroll Down',
+      1200
+    );
+  };
+
   const handleAddPage = () => {
     const nextCount = safePageCount + 1;
     onChangePageCount?.(nextCount);
-    const newPageRect = getPageRect(nextCount - 1, pageSize);
+    const mode = notesNavModeRef.current;
     const cam = cameraRef.current;
+    const area = canvasAreaRef.current || containerRef.current;
+    const viewW = area?.clientWidth || 800;
+
+    if (mode === 'floating') {
+      floatingPageIndexRef.current = nextCount - 1;
+      setFloatingPageIndex(nextCount - 1);
+      const vis = getVisualPageRect(nextCount - 1, pageSize, 'floating');
+      updateCamera({
+        ...cam,
+        x: Math.round((viewW - vis.width * cam.zoom) / 2),
+        y: 54,
+      });
+      return;
+    }
+
+    if (mode === 'horizontal') {
+      const vis = getVisualPageRect(nextCount - 1, pageSize, 'horizontal');
+      updateCamera({
+        ...cam,
+        x: Math.round((viewW - vis.width * cam.zoom) / 2 - vis.x * cam.zoom),
+      });
+      return;
+    }
+
+    const newPageRect = getPageRect(nextCount - 1, pageSize);
     updateCamera({
       ...cam,
       y: Math.round(24 - newPageRect.y * cam.zoom),
@@ -3188,7 +3696,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
               />
             </div>
 
-            {/* StarNote-Style Lasso Selection Tool */}
+            {/* Lasso Selection Tool */}
             <button
               onClick={() => selectTool('lasso')}
               className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
@@ -3576,7 +4084,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           onDeleteBox={handleDeleteTapeBox}
         />
 
-        {/* Floating StarNote-Style Lasso Selection Action Bar */}
+        {/* Floating Lasso Selection Action Bar */}
         {(() => {
           if (selectedStrokeIds.size === 0) return null;
           const selBounds = getStrokesSelectionBounds(strokes, selectedStrokeIds);
@@ -3724,7 +4232,58 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           />
         )}
 
-        {/* Auto-Add Page Toast Indicator */}
+        {/* Adaptive High-Contrast Top Bar for Floating Bar & Side Scroll Modes */}
+        {canvasMode === 'paged' && notesNavMode === 'floating' && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-md border shadow-2xl text-xs ${
+              normalizePaperTheme(pageBackground) === 'dark'
+                ? 'floating-nav-bar-light'
+                : 'floating-nav-bar-dark'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => jumpToPage(currentPageIndex - 1)}
+              disabled={currentPageIndex <= 1}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold disabled:opacity-30 transition"
+              title="Previous Page"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Back</span>
+            </button>
+            <span className="font-mono text-[11px] font-bold px-2">
+              Page {currentPageIndex} / {safePageCount}
+            </span>
+            <button
+              type="button"
+              onClick={() => jumpToPage(currentPageIndex + 1)}
+              disabled={currentPageIndex >= safePageCount}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold disabled:opacity-30 transition"
+              title="Next Page"
+            >
+              <span>Forward</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {canvasMode === 'paged' && notesNavMode === 'horizontal' && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1 rounded-full backdrop-blur-md border shadow-lg text-[11px] font-semibold pointer-events-none ${
+              normalizePaperTheme(pageBackground) === 'dark'
+                ? 'floating-nav-bar-light'
+                : 'floating-nav-bar-dark'
+            }`}
+          >
+            <span>
+              Page {currentPageIndex} / {safePageCount} · Side Scroll ↔
+            </span>
+          </div>
+        )}
+
+        {/* Auto-Add Page / Scribble Feedback Toast Indicator */}
         {autoPageToast && (
           <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-30 px-3 py-1 rounded-full bg-brand-500 text-white text-[11px] font-semibold shadow-lg animate-in fade-in slide-in-from-bottom-2">
             {autoPageToast}
@@ -3734,6 +4293,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         {/* Floating Page Navigator & Sheet Controls (Adaptive Contrast: White on Dark paper, Black on Light/Sepia paper) */}
         {canvasMode === 'paged' && (
           <div
+            onPointerDown={(e) => e.stopPropagation()}
             className={`absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-2xl backdrop-blur-md border shadow-2xl text-xs ${
               normalizePaperTheme(pageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
@@ -3748,7 +4308,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
                 className="p-1 rounded-lg disabled:opacity-30 transition"
                 title="Previous Page"
               >
-                <ChevronUp className="w-4 h-4" />
+                {notesNavMode === 'vertical' ? (
+                  <ChevronUp className="w-4 h-4" />
+                ) : (
+                  <ChevronLeft className="w-4 h-4" />
+                )}
               </button>
               <span className="font-mono text-[11px] font-semibold px-1.5">
                 Page {currentPageIndex} / {safePageCount}
@@ -3760,8 +4324,39 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
                 className="p-1 rounded-lg disabled:opacity-30 transition"
                 title="Next Page"
               >
-                <ChevronDown className="w-4 h-4" />
+                {notesNavMode === 'vertical' ? (
+                  <ChevronDown className="w-4 h-4" />
+                ) : (
+                  <ChevronRight className="w-4 h-4" />
+                )}
               </button>
+            </div>
+
+            <div className="h-4 w-[1px] border-l nav-bar-divider" />
+            <div
+              className="flex items-center gap-0.5 nav-bar-subtrack p-0.5 rounded-lg border"
+              title="Notes Page Navigation Mode"
+            >
+              {(
+                [
+                  { id: 'vertical', label: 'Scroll' },
+                  { id: 'horizontal', label: 'Side' },
+                  { id: 'floating', label: 'Bar' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => handleChangeNotesNavMode(m.id)}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition ${
+                    notesNavMode === m.id
+                      ? 'nav-bar-accent-btn bg-brand-500 text-white'
+                      : 'opacity-75 hover:opacity-100'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
 
             {onChangePageCount && (

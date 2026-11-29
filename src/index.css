@@ -37,13 +37,24 @@
   }
 
   html:not(.dark) .bg-oled-panel,
-  html:not(.dark) [class*="bg-oled-panel/"] {
+  html:not(.dark) [class*="bg-oled-panel/"],
+  html:not(.dark) .bg-oled-elevated,
+  html:not(.dark) [class*="bg-oled-elevated/"] {
     background-color: #ffffff !important;
   }
 
   html:not(.dark) .bg-oled-card,
-  html:not(.dark) [class*="bg-oled-card/"] {
+  html:not(.dark) [class*="bg-oled-card/"],
+  html:not(.dark) .bg-oled-surface,
+  html:not(.dark) [class*="bg-oled-surface/"] {
     background-color: #f1f5f9 !important;
+  }
+
+  /* Native momentum/inertia scrolling across touch scroll containers */
+  .overflow-y-auto,
+  .overflow-x-auto,
+  .overflow-auto {
+    -webkit-overflow-scrolling: touch;
   }
 
   html:not(.dark) .hover\:bg-oled-hover:hover,

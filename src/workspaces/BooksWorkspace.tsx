@@ -1828,7 +1828,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                               }
                             }}
                             style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-x pan-y' }}
-                            className="w-full min-w-0 flex flex-row overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain gap-6 pb-4 scroll-smooth"
+                            className="w-full min-w-0 flex flex-row overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain gap-6 pb-4"
                           >
                             {parsedEpub.chapters.map((ch, idx) => (
                               <div
@@ -2031,7 +2031,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                             }
                           }}
                           style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-x pan-y' }}
-                          className="w-full min-w-0 flex flex-row overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain gap-6 pb-4 scroll-smooth"
+                          className="w-full min-w-0 flex flex-row overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain gap-6 pb-4"
                         >
                           {textBookPages.map((sec, idx) => (
                             <div

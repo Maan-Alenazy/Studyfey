@@ -840,7 +840,7 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
             style={{ WebkitOverflowScrolling: 'touch' }}
             className={`flex-1 min-w-0 min-h-0 p-4 sm:p-6 relative ${
               navMode === 'horizontal'
-                ? 'overflow-x-auto overflow-y-auto flex flex-row items-start gap-6 snap-x snap-mandatory overscroll-x-contain scroll-smooth'
+                ? 'overflow-x-auto overflow-y-auto flex flex-row items-start gap-6 snap-x snap-mandatory overscroll-x-contain'
                 : 'overflow-y-auto overflow-x-auto flex flex-col items-center gap-6'
             }`}
           >

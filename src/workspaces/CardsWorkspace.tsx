@@ -637,17 +637,17 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Quick Offline Anki / TSV / CSV Import Button */}
+        {/* Quick Offline Deck Package / TSV / CSV Import Button */}
         {onRequestImportFile && (
           <div className="px-3 pt-3">
             <button
               type="button"
               onClick={() => void handleTriggerDeckImport()}
               className="w-full py-2 px-3 rounded-xl bg-accent-500/15 border border-accent-500/35 hover:bg-accent-500/25 text-accent-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
-              title="Import offline Anki .apkg / .colpkg, .tsv, .csv, .md, or .pdf into Flashcards"
+              title="Import offline deck package (.apkg / .colpkg), .tsv, .csv, .md, or .pdf into Flashcards"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>Import Anki (.apkg) / Deck</span>
+              <span>Import Deck (.apkg / CSV)</span>
             </button>
           </div>
         )}
@@ -776,7 +776,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
             <div className="text-center py-8 px-3 text-xs text-oled-muted space-y-2">
               <p>No flashcard decks yet.</p>
               <p className="text-[11px] text-zinc-500">
-                Create a deck or import an Anki <span className="font-mono">.apkg</span> file.
+                Create a deck or import a <span className="font-mono">.apkg</span> deck package.
               </p>
             </div>
           )}
@@ -1339,7 +1339,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                   <div className="text-center py-12 text-oled-muted space-y-2">
                     <p className="text-sm">This deck has no flashcards yet.</p>
                     <p className="text-xs text-zinc-500">
-                      Click <strong className="text-brand-400">Add Card</strong> (supports Front/Back diagrams &amp; Ctrl+V paste) or import an Anki <strong className="text-accent-400">.apkg</strong> deck!
+                      Click <strong className="text-brand-400">Add Card</strong> (supports Front/Back diagrams &amp; Ctrl+V paste) or import a <strong className="text-accent-400">.apkg</strong> deck package!
                     </p>
                   </div>
                 )}
@@ -1352,7 +1352,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
           <Layers className="w-12 h-12 text-zinc-700" />
           <h3 className="text-base font-semibold text-zinc-300">No Deck Selected</h3>
           <p className="text-xs max-w-xs text-zinc-500">
-            Create a new deck or import an offline Anki <span className="font-mono">.apkg</span>, <span className="font-mono">.tsv</span>, or <span className="font-mono">.csv</span> deck to begin FSRS review.
+            Create a new deck or import an offline <span className="font-mono">.apkg</span>, <span className="font-mono">.tsv</span>, or <span className="font-mono">.csv</span> deck to begin FSRS review.
           </p>
           {onRequestImportFile && (
             <button
@@ -1361,7 +1361,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
               className="mt-1 px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold flex items-center gap-1.5 transition"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>Import Anki (.apkg) or CSV/TSV</span>
+              <span>Import Deck (.apkg / CSV / TSV)</span>
             </button>
           )}
         </main>

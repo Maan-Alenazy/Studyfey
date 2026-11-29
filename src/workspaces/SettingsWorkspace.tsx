@@ -642,7 +642,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                   Commands &amp; Shortcuts Guide
                 </h2>
                 <p className="text-xs text-oled-muted mt-0.5 max-w-xl">
-                  Searchable reference for live embeds (<code className="font-mono text-brand-300">/video</code>, <code className="font-mono text-brand-300">/web</code>, <code className="font-mono text-brand-300">![[Note#Heading]]</code>), Notion slash commands, Markdown auto-shortcuts, and <code className="font-mono text-brand-300">Ctrl+P</code> hotkeys.
+                  Searchable reference for live embeds (<code className="font-mono text-brand-300">/video</code>, <code className="font-mono text-brand-300">/web</code>, <code className="font-mono text-brand-300">![[Note#Heading]]</code>), slash commands, Markdown auto-shortcuts, and <code className="font-mono text-brand-300">Ctrl+P</code> hotkeys.
                 </p>
               </div>
             </div>
@@ -699,7 +699,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                   )}
                 </div>
                 <p className="text-[11px] text-oled-muted mt-0.5">
-                  Deep obsidian surfaces designed for late-night studying &amp; AMOLED battery savings.
+                  True dark surfaces designed for late-night studying &amp; AMOLED battery savings.
                 </p>
               </div>
             </button>
@@ -968,7 +968,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               <div>
                 <div className="text-xs font-bold text-white">Default: Normal Paged Notes</div>
                 <div className="text-[11px] text-oled-muted">
-                  Discrete pages (A4, Letter, Wide) like Notability &amp; StarNote
+                  Discrete pages (A4, Letter, Wide) for structured handwritten notebooks
                 </div>
               </div>
             </button>
@@ -1144,10 +1144,10 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
           <div>
             <h2 className="text-sm font-bold text-white flex items-center gap-2">
               <BookOpen className="w-4 h-4 text-brand-400" />
-              <span>Book &amp; Document Page Navigation</span>
+              <span>Books &amp; Notes Page Navigation</span>
             </h2>
             <p className="text-xs text-oled-muted mt-0.5 leading-relaxed">
-              Choose how imported PDF and EPUB pages move in the Books reader versus Notes annotations.
+              Choose how pages move in the Books reader versus Notes (written notebooks, typed notes, and imported PDF/EPUB pages).
             </p>
           </div>
 
@@ -1215,7 +1215,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
             {/* Notes Section Navigation Mode (Default: Scroll Down) */}
             <div className="p-3.5 rounded-xl bg-oled-card border border-oled-border space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-white">Notes (PDF / EPUB) Mode</span>
+                <span className="text-xs font-bold text-white">Notes Mode (All Notes)</span>
                 <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded-full">
                   Default: Scroll Down
                 </span>
@@ -1328,7 +1328,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-accent-500 hover:bg-accent-600 text-white font-semibold text-xs cursor-pointer transition shadow-sm"
             >
               <FileUp className="w-4 h-4" />
-              <span>Import Anki / PDF / Docs</span>
+              <span>Import Deck / PDF / Docs</span>
             </button>
 
             <button

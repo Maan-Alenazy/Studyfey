@@ -9,6 +9,8 @@ export interface StylusHandwritingSettings {
   beautificationEnabled: boolean;
   /** Post-stroke beautification intensity from 0 to 100 (default 40). */
   beautificationIntensity: number;
+  /** Scratch back-and-forth over existing ink with the stylus to erase intersected strokes. */
+  scribbleToErase: boolean;
 }
 
 export const STYLUS_SETTINGS_STORAGE_KEY = 'studyfey_stylus_handwriting_settings';
@@ -20,6 +22,7 @@ export const DEFAULT_STYLUS_SETTINGS: StylusHandwritingSettings = {
   stabilization: 25,
   beautificationEnabled: true,
   beautificationIntensity: 40,
+  scribbleToErase: true,
 };
 
 function clampPercent(value: unknown, fallback: number): number {
@@ -57,6 +60,10 @@ export function loadStylusSettings(): StylusHandwritingSettings {
         parsed.beautificationIntensity,
         DEFAULT_STYLUS_SETTINGS.beautificationIntensity
       ),
+      scribbleToErase:
+        typeof parsed.scribbleToErase === 'boolean'
+          ? parsed.scribbleToErase
+          : DEFAULT_STYLUS_SETTINGS.scribbleToErase,
     };
   } catch {
     return { ...DEFAULT_STYLUS_SETTINGS };
@@ -88,6 +95,10 @@ export function saveStylusSettings(
       patch.beautificationIntensity !== undefined
         ? clampPercent(patch.beautificationIntensity, current.beautificationIntensity)
         : current.beautificationIntensity,
+    scribbleToErase:
+      typeof patch.scribbleToErase === 'boolean'
+        ? patch.scribbleToErase
+        : current.scribbleToErase,
   };
 
   if (typeof localStorage !== 'undefined') {

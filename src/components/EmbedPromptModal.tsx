@@ -190,7 +190,7 @@ export const EmbedPromptModal: React.FC<EmbedPromptModalProps> = ({
       data-testid="embed_prompt_modal"
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-oled-border bg-oled-elevated p-5 shadow-2xl"
+        className="w-full max-w-md rounded-2xl border border-oled-border bg-oled-panel p-5 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <input
@@ -285,7 +285,7 @@ export const EmbedPromptModal: React.FC<EmbedPromptModalProps> = ({
                 type="button"
                 onClick={triggerFilePicker}
                 disabled={busy}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-oled-border bg-oled-surface px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/10 transition-colors disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-oled-border bg-oled-card px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/10 transition-colors disabled:opacity-50"
               >
                 {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderOpen className="w-3.5 h-3.5 text-brand-400" />}
                 {mode === 'video' ? 'Attach Local .mp4 / .webm' : 'Choose Image File'}

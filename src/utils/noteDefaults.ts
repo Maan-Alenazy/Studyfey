@@ -1,4 +1,5 @@
 import type {
+  BookNavMode,
   NoteCanvasMode,
   NotePageBackground,
   NotePageSize,
@@ -39,10 +40,63 @@ export const PAGE_TOP_MARGIN = 36;
 export function getPageRect(pageIndex: number, pageSize: NotePageSize) {
   const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
   return {
+    index: pageIndex,
     x: 0,
     y: PAGE_TOP_MARGIN + pageIndex * (dim.height + PAGE_GAP),
     width: dim.width,
     height: dim.height,
+  };
+}
+
+export function getVisualPageRect(
+  pageIndex: number,
+  pageSize: NotePageSize,
+  navMode: BookNavMode
+) {
+  const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+  if (navMode === 'horizontal') {
+    return {
+      index: pageIndex,
+      x: PAGE_TOP_MARGIN + pageIndex * (dim.width + PAGE_GAP),
+      y: PAGE_TOP_MARGIN,
+      width: dim.width,
+      height: dim.height,
+    };
+  }
+  if (navMode === 'floating') {
+    return {
+      index: pageIndex,
+      x: 0,
+      y: PAGE_TOP_MARGIN,
+      width: dim.width,
+      height: dim.height,
+    };
+  }
+  return getPageRect(pageIndex, pageSize);
+}
+
+export function getCanonicalPageIndexForY(
+  canonicalY: number,
+  pageSize: NotePageSize,
+  pageCount: number
+): number {
+  const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+  const safeCount = Math.max(1, pageCount);
+  const idx = Math.floor((canonicalY - PAGE_TOP_MARGIN + PAGE_GAP / 2) / (dim.height + PAGE_GAP));
+  return Math.min(safeCount - 1, Math.max(0, idx));
+}
+
+export function getPageVisualOffset(
+  pageIndex: number,
+  pageSize: NotePageSize,
+  navMode: BookNavMode
+): { dx: number; dy: number } {
+  if (navMode === 'vertical') return { dx: 0, dy: 0 };
+  const canon = getPageRect(pageIndex, pageSize);
+  const vis = getVisualPageRect(pageIndex, pageSize, navMode);
+  return {
+    dx: vis.x - canon.x,
+    dy: vis.y - canon.y,
   };
 }
 

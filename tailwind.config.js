@@ -12,6 +12,8 @@ export default {
           bg: '#09090b',
           panel: '#121215',
           card: '#18181b',
+          elevated: '#141418',
+          surface: '#111114',
           hover: '#1f1f23',
           border: '#27272a',
           muted: '#71717a',

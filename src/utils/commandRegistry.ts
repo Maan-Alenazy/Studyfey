@@ -2,6 +2,7 @@ export type SlashCommandGroup =
   | 'Embeds & Links'
   | 'Structure & Headings'
   | 'Lists & Interactive Blocks'
+  | 'Study & Templates'
   | 'Academic & Styling';
 
 export interface SlashCommandDef {
@@ -14,16 +15,27 @@ export interface SlashCommandDef {
   exampleInput: string;
   exampleResult: string;
   /** Insertion mode: template string inserts text directly; modal/action triggers interactive UI */
-  actionType: 'insert' | 'modal-web' | 'modal-video' | 'modal-image' | 'transclude-picker' | 'flashcard' | 'help';
+  actionType:
+    | 'insert'
+    | 'modal-web'
+    | 'modal-video'
+    | 'modal-image'
+    | 'transclude-picker'
+    | 'flashcard'
+    | 'help';
   template?: string;
+  /** Optional dynamic generator for live values like /date and /time */
+  dynamicTemplate?: () => string;
+  /** Optional placeholder substring inside the inserted template to highlight for instant overwrite */
+  selectText?: string;
   cursorOffsetFromEnd?: number;
 }
 
 export type GuideCategory =
   | 'Embeds & Transclusion'
-  | 'Notion Slash Commands'
+  | 'Slash Commands'
   | 'Markdown Auto-Shortcuts'
-  | 'Obsidian Navigation & Hotkeys';
+  | 'Navigation & Hotkeys';
 
 export interface CommandGuideEntry {
   id: string;
@@ -31,6 +43,55 @@ export interface CommandGuideEntry {
   syntax: string;
   whatItDoes: string;
   howToUse: string;
+}
+
+/**
+ * Ranked fuzzy matcher returning a numeric score (0 = no match, higher = closer match).
+ * Supports exact prefix matches, substring matches, and ordered subsequence matches (e.g. "fyn" -> "feynman").
+ */
+export function scoreFuzzyMatch(rawQuery: string, rawTarget: string): number {
+  const q = rawQuery.trim().toLowerCase();
+  const t = rawTarget.toLowerCase();
+  if (!q) return 1;
+  if (!t) return 0;
+  if (t === q) return 120;
+  if (t.startsWith(q)) return 95 - Math.min(25, t.length - q.length);
+  const idx = t.indexOf(q);
+  if (idx !== -1) {
+    // Word-boundary match ranks higher than mid-word match
+    const boundaryBonus = idx === 0 || /[\s/\-_#:]/.test(t[idx - 1]) ? 15 : 0;
+    return 65 + boundaryBonus - Math.min(20, idx);
+  }
+  // Ordered subsequence match
+  let qi = 0;
+  let consecutive = 0;
+  let score = 0;
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] === q[qi]) {
+      qi++;
+      consecutive++;
+      score += 4 + consecutive * 2;
+      if (ti === 0 || /[\s/\-_#:]/.test(t[ti - 1])) score += 4;
+    } else {
+      consecutive = 0;
+    }
+  }
+  return qi === q.length ? Math.min(58, score) : 0;
+}
+
+function formatLocalDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatLocalTime(): string {
+  const now = new Date();
+  const h = String(now.getHours()).padStart(2, '0');
+  const m = String(now.getMinutes()).padStart(2, '0');
+  return `${h}:${m}`;
 }
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
@@ -60,10 +121,10 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     id: 'video',
     command: '/video',
-    aliases: ['/yt', '/youtube'],
+    aliases: ['/vid', '/mp4'],
     label: 'Embed Video + Timestamps',
     group: 'Embeds & Links',
-    description: 'Embed YouTube, Vimeo, direct .mp4/.webm, or attach a local offline video.',
+    description: 'Embed a video link, direct .mp4/.webm, or attach a local offline video.',
     exampleInput: 'Type /video -> paste URL or attach local .mp4',
     exampleResult: 'Plays video inline with clickable [MM:SS] timestamp pinning.',
     actionType: 'modal-video',
@@ -106,7 +167,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     id: 'h1',
     command: '/h1',
-    aliases: ['/#'],
+    aliases: ['/#', '/title'],
     label: 'Heading 1',
     group: 'Structure & Headings',
     description: 'Large section title heading.',
@@ -118,10 +179,10 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     id: 'h2',
     command: '/h2',
-    aliases: ['/##'],
+    aliases: ['/##', '/section'],
     label: 'Heading 2',
     group: 'Structure & Headings',
-    description: 'Medium subsection heading.',
+    description: 'Medium subsection heading (also acts as page break in Side/Bar mode).',
     exampleInput: 'Type /h2 + Enter, then "Wave Equations"',
     exampleResult: 'Inserts "## Wave Equations" as a subsection heading.',
     actionType: 'insert',
@@ -130,7 +191,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     id: 'h3',
     command: '/h3',
-    aliases: ['/###'],
+    aliases: ['/###', '/sub'],
     label: 'Heading 3',
     group: 'Structure & Headings',
     description: 'Compact sub-heading for grouped notes.',
@@ -142,10 +203,10 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     id: 'divider',
     command: '/divider',
-    aliases: ['/div', '/hr', '/---'],
-    label: 'Horizontal Divider',
+    aliases: ['/div', '/hr', '/---', '/pagebreak'],
+    label: 'Horizontal Divider / Page Break',
     group: 'Structure & Headings',
-    description: 'Insert a clean subtle horizontal rule.',
+    description: 'Insert a clean horizontal rule (splits sections in Side/Bar reading mode).',
     exampleInput: 'Type /divider or --- at start of line',
     exampleResult: 'Renders a thin muted divider line between sections.',
     actionType: 'insert',
@@ -154,7 +215,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     id: 'toc',
     command: '/toc',
-    aliases: ['/contents'],
+    aliases: ['/contents', '/outline'],
     label: 'Table of Contents',
     group: 'Structure & Headings',
     description: 'Auto-generated clickable Table of Contents from note headings.',
@@ -174,6 +235,30 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleResult: 'Inserts ::breadcrumb showing Folder / Current Note.',
     actionType: 'insert',
     template: '::breadcrumb\n',
+  },
+  {
+    id: 'date',
+    command: '/date',
+    aliases: ['/today'],
+    label: 'Insert Today’s Date',
+    group: 'Structure & Headings',
+    description: 'Inserts the current date (YYYY-MM-DD) for lecture logs and study entries.',
+    exampleInput: 'Type /date + Enter',
+    exampleResult: 'Inserts today’s date directly at your cursor.',
+    actionType: 'insert',
+    dynamicTemplate: () => formatLocalDate(),
+  },
+  {
+    id: 'time',
+    command: '/time',
+    aliases: ['/now'],
+    label: 'Insert Current Time',
+    group: 'Structure & Headings',
+    description: 'Inserts the current local timestamp (HH:MM).',
+    exampleInput: 'Type /time + Enter',
+    exampleResult: 'Inserts the current time directly at your cursor.',
+    actionType: 'insert',
+    dynamicTemplate: () => formatLocalTime(),
   },
 
   // Lists & Interactive Blocks
@@ -224,7 +309,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleResult: 'Renders a collapsible toggle header hiding the answer until clicked.',
     actionType: 'insert',
     template: ':::toggle Question or Toggle Title\nWrite hidden details or answer here...\n:::\n',
-    cursorOffsetFromEnd: 41,
+    selectText: 'Question or Toggle Title',
   },
   {
     id: 'quote',
@@ -241,15 +326,85 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     id: 'callout',
     command: '/callout',
-    aliases: ['/note-box', '/tip', '/info'],
-    label: 'Low-Profile Callout',
+    aliases: ['/note-box', '/info'],
+    label: 'Info Callout',
     group: 'Lists & Interactive Blocks',
-    description: 'Subtle paper-matched callout block for key formulas or warnings.',
+    description: 'Subtle paper-matched callout block for key definitions or insights.',
     exampleInput: 'Type /callout + Enter',
     exampleResult: 'Inserts :::callout info Key Insight ... ::: rendered cleanly inline.',
     actionType: 'insert',
     template: ':::callout info Key Insight\nWrite your takeaway here...\n:::\n',
-    cursorOffsetFromEnd: 33,
+    selectText: 'Key Insight',
+  },
+  {
+    id: 'tip',
+    command: '/tip',
+    aliases: ['/hint', '/pro'],
+    label: 'Study Tip Callout',
+    group: 'Lists & Interactive Blocks',
+    description: 'Highlight a shortcut, memory hook, or problem-solving heuristic.',
+    exampleInput: 'Type /tip + Enter',
+    exampleResult: 'Inserts a green Tip callout ready to edit.',
+    actionType: 'insert',
+    template: ':::callout tip Study Tip\nRemember this trick or mnemonic...\n:::\n',
+    selectText: 'Study Tip',
+  },
+  {
+    id: 'warning',
+    command: '/warning',
+    aliases: ['/warn', '/trap', '/caution'],
+    label: 'Exam Trap / Warning Callout',
+    group: 'Lists & Interactive Blocks',
+    description: 'Flag a common mistake, sign error, or edge case to watch out for.',
+    exampleInput: 'Type /warning + Enter',
+    exampleResult: 'Inserts an amber Warning callout ready to edit.',
+    actionType: 'insert',
+    template: ':::callout warning Common Mistake\nWatch out for this edge case...\n:::\n',
+    selectText: 'Common Mistake',
+  },
+
+  // Study & Templates
+  {
+    id: 'feynman',
+    command: '/feynman',
+    aliases: ['/explain', '/breakdown'],
+    label: 'Feynman Breakdown Block',
+    group: 'Study & Templates',
+    description: 'Structured 4-step Feynman Technique block to expose and fix knowledge gaps.',
+    exampleInput: 'Type /feynman + Enter',
+    exampleResult: 'Inserts Concept, Plain-English Explanation, Gaps, and Analogy prompts.',
+    actionType: 'insert',
+    template:
+      '## Feynman Breakdown: Topic Name\n\n**Plain-English Explanation:**\nExplain this simply as if teaching a beginner...\n\n**Knowledge Gaps Spotted:**\n- \n\n**Analogy / Intuition:**\n- \n',
+    selectText: 'Topic Name',
+  },
+  {
+    id: 'cornell',
+    command: '/cornell',
+    aliases: ['/cues', '/summary'],
+    label: 'Cornell Study Section',
+    group: 'Study & Templates',
+    description: 'Inserts Cue Questions, Core Notes, and Summary sections.',
+    exampleInput: 'Type /cornell + Enter',
+    exampleResult: 'Inserts a structured Cornell review section ready for active recall.',
+    actionType: 'insert',
+    template:
+      '## Cornell Topic\n\n### Cue Questions\n- What is the core mechanism?\n\n### Key Notes\n- \n\n### 2-Sentence Summary\n> \n',
+    selectText: 'Cornell Topic',
+  },
+  {
+    id: 'proof',
+    command: '/proof',
+    aliases: ['/theorem', '/derivation'],
+    label: 'Theorem & Proof Block',
+    group: 'Study & Templates',
+    description: 'Structured mathematical Theorem, Derivation, and Q.E.D. template.',
+    exampleInput: 'Type /proof + Enter',
+    exampleResult: 'Inserts a clean theorem statement with display KaTeX proof area.',
+    actionType: 'insert',
+    template:
+      ':::callout info Theorem Name\nState the theorem or proposition here.\n:::\n\n**Proof:**\n$$\n\\text{Start derivation here}\n$$\n$\\blacksquare$\n',
+    selectText: 'Theorem Name',
   },
 
   // Academic & Styling
@@ -264,7 +419,20 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleResult: 'Inserts $$ ... $$ for crisp LaTeX equations.',
     actionType: 'insert',
     template: '$$\nE = mc^2\n$$\n',
-    cursorOffsetFromEnd: 5,
+    selectText: 'E = mc^2',
+  },
+  {
+    id: 'matrix',
+    command: '/matrix',
+    aliases: ['/mat', '/linear'],
+    label: 'KaTeX Matrix Block',
+    group: 'Academic & Styling',
+    description: 'Inserts a 2×2 bracketed KaTeX matrix ready for linear algebra.',
+    exampleInput: 'Type /matrix + Enter',
+    exampleResult: 'Renders a crisp 2×2 bmatrix equation.',
+    actionType: 'insert',
+    template: '$$\n\\begin{bmatrix}\na & b \\\\\nc & d\n\\end{bmatrix}\n$$\n',
+    selectText: 'a & b',
   },
   {
     id: 'code',
@@ -277,7 +445,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleResult: 'Inserts fenced ```python ... ``` block with syntax coloring.',
     actionType: 'insert',
     template: '```python\n# Code here\n```\n',
-    cursorOffsetFromEnd: 5,
+    selectText: '# Code here',
   },
   {
     id: 'table',
@@ -291,6 +459,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     actionType: 'insert',
     template:
       '| Concept | Formula | Notes |\n| --- | --- | --- |\n| Item 1 | $x = y$ | Key detail |\n',
+    selectText: 'Item 1',
   },
   {
     id: 'red',
@@ -303,7 +472,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleResult: 'Renders text with a subtle red highlight tint.',
     actionType: 'insert',
     template: '==red:highlighted text==',
-    cursorOffsetFromEnd: 2,
+    selectText: 'highlighted text',
   },
   {
     id: 'blue',
@@ -316,7 +485,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleResult: 'Renders text with a subtle blue highlight tint.',
     actionType: 'insert',
     template: '==blue:highlighted text==',
-    cursorOffsetFromEnd: 2,
+    selectText: 'highlighted text',
   },
   {
     id: 'green',
@@ -329,7 +498,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleResult: 'Renders text with a subtle green highlight tint.',
     actionType: 'insert',
     template: '==green:highlighted text==',
-    cursorOffsetFromEnd: 2,
+    selectText: 'highlighted text',
   },
   {
     id: 'yellow',
@@ -342,7 +511,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleResult: 'Renders text with a soft amber/yellow highlight.',
     actionType: 'insert',
     template: '==yellow:highlighted text==',
-    cursorOffsetFromEnd: 2,
+    selectText: 'highlighted text',
   },
   {
     id: 'purple',
@@ -355,7 +524,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleResult: 'Renders text with a subtle purple highlight tint.',
     actionType: 'insert',
     template: '==purple:highlighted text==',
-    cursorOffsetFromEnd: 2,
+    selectText: 'highlighted text',
   },
   {
     id: 'help',
@@ -376,63 +545,77 @@ export const COMMAND_GUIDE_ENTRIES: CommandGuideEntry[] = [
     id: 'guide-embed-note',
     category: 'Embeds & Transclusion',
     syntax: '![[Note Title]]',
-    whatItDoes: 'Live-embeds an entire note seamlessly onto the current page with a subtle 2px left accent line.',
-    howToUse: 'Type ![[ or /note, pick a note -> edits in either place stay live-synced (up to 3 nested levels).',
+    whatItDoes:
+      'Live-embeds an entire note seamlessly onto the current page with a subtle 2px left accent line.',
+    howToUse:
+      'Type ![[ or /note, pick a note -> edits in either place stay live-synced (up to 3 nested levels).',
   },
   {
     id: 'guide-embed-heading',
     category: 'Embeds & Transclusion',
     syntax: '![[Note Title#Heading]]',
-    whatItDoes: 'Embeds only a single heading section from another note with hover/tap Jump & Inline Edit pills.',
-    howToUse: 'Type ![[Physics# -> select "Thermodynamics" -> embeds just that section inline.',
+    whatItDoes:
+      'Embeds only a single heading section from another note with hover/tap Jump & Inline Edit pills.',
+    howToUse:
+      'Type ![[Physics# -> select "Thermodynamics" -> embeds just that section inline.',
   },
   {
     id: 'guide-embed-block',
     category: 'Embeds & Transclusion',
     syntax: '![[Note Title#^block-id]]',
     whatItDoes: 'Embeds one exact paragraph or formula block from another note.',
-    howToUse: 'Type ![[Note Title#^ -> pick any block; StudyFey auto-assigns a ^blk-id if missing.',
+    howToUse:
+      'Type ![[Note Title#^ -> pick any block; StudyFey auto-assigns a ^blk-id if missing.',
   },
   {
     id: 'guide-wikilink',
     category: 'Embeds & Transclusion',
     syntax: '[[Note Title]] or [[Note#Heading]]',
-    whatItDoes: 'Inserts a clickable Obsidian-style WikiLink and automatically populates Backlinks at the bottom of the target note.',
-    howToUse: 'Type [[ -> filter notes -> Enter -> click the link in Preview/Split to jump instantly.',
+    whatItDoes:
+      'Inserts a clickable bidirectional WikiLink and automatically populates Backlinks at the bottom of the target note.',
+    howToUse:
+      'Type [[ -> filter notes -> Enter or Tab -> click the link in Preview/Split to jump instantly.',
   },
   {
     id: 'guide-video',
     category: 'Embeds & Transclusion',
     syntax: '/video or ::video[url]',
-    whatItDoes: 'Embeds YouTube (privacy-enhanced nocookie), Vimeo, direct .mp4/.webm, or a local device video stored in IndexedDB.',
-    howToUse: 'Type /video -> paste URL or pick local .mp4 -> hover/tap player and click "Pin Timestamp" to drop [03:42] seek chips.',
+    whatItDoes:
+      'Embeds online video links, direct .mp4/.webm streams, or local device videos stored offline in IndexedDB.',
+    howToUse:
+      'Type /video -> paste URL or pick local .mp4 -> tap "Pin Timestamp" to drop clickable [03:42] seek chips.',
   },
   {
     id: 'guide-timestamp',
     category: 'Embeds & Transclusion',
     syntax: '[03:42] or [01:12:05]',
-    whatItDoes: 'Clickable timestamp chip that jumps the embedded video in the current note straight to that second.',
-    howToUse: 'Click "Pin Timestamp" on a video embed or type [02:15] in your notes -> tap the chip to seek.',
+    whatItDoes:
+      'Clickable timestamp chip that jumps the embedded video in the current note straight to that second.',
+    howToUse:
+      'Click "Pin Timestamp" on a video embed or type [02:15] in your notes -> tap the chip to seek.',
   },
   {
     id: 'guide-web',
     category: 'Embeds & Transclusion',
     syntax: '/web or ::web[https://...]',
-    whatItDoes: 'Embeds a live webpage inline with 1-tap "Save Offline" Readability extraction + sanitized Offline Reader View.',
-    howToUse: 'Type /web -> paste URL -> tap "Save Offline" on the hover pill to cache article text & images in IndexedDB.',
+    whatItDoes:
+      'Embeds a live webpage inline with 1-tap "Save Offline" Readability extraction + sanitized Offline Reader View.',
+    howToUse:
+      'Type /web -> paste URL -> tap "Save Offline" on the hover pill to cache article text & images locally.',
   },
   {
     id: 'guide-image',
     category: 'Embeds & Transclusion',
     syntax: '/image or ::image[asset=id]',
-    whatItDoes: 'Inserts a local diagram/photo saved as an IndexedDB Blob (never bloated base64 in note JSON).',
+    whatItDoes:
+      'Inserts a local diagram/photo saved as an IndexedDB Blob (never bloated base64 in note JSON).',
     howToUse: 'Type /image -> choose a PNG/JPG/WebP file -> renders seamlessly on the page.',
   },
 
-  // 2. Notion Slash Commands
+  // 2. Slash Commands
   ...SLASH_COMMANDS.map((cmd) => ({
     id: `guide-slash-${cmd.id}`,
-    category: 'Notion Slash Commands' as const,
+    category: 'Slash Commands' as const,
     syntax:
       cmd.aliases.length > 0
         ? `${cmd.command} (${cmd.aliases.slice(0, 2).join(', ')})`
@@ -482,13 +665,15 @@ export const COMMAND_GUIDE_ENTRIES: CommandGuideEntry[] = [
     category: 'Markdown Auto-Shortcuts',
     syntax: '[] + Space',
     whatItDoes: 'Auto-expands into an interactive "- [ ] " checkbox.',
-    howToUse: 'Type "[] Solve problem 5" -> auto-converts to "- [ ] Solve problem 5" (clickable in Preview/Split!).',
+    howToUse:
+      'Type "[] Solve problem 5" -> auto-converts to "- [ ] Solve problem 5" (clickable in Preview/Split!).',
   },
   {
     id: 'auto-toggle',
     category: 'Markdown Auto-Shortcuts',
     syntax: '> + Space or >> + Space',
-    whatItDoes: 'Creates a blockquote (> ) or auto-expands >> + Space into a collapsible Q&A toggle block.',
+    whatItDoes:
+      'Creates a blockquote (> ) or auto-expands >> + Space into a collapsible Q&A toggle block.',
     howToUse: 'Type ">> Why does entropy increase?" -> expands into a collapsible :::toggle block.',
   },
   {
@@ -496,20 +681,21 @@ export const COMMAND_GUIDE_ENTRIES: CommandGuideEntry[] = [
     category: 'Markdown Auto-Shortcuts',
     syntax: '" + Space',
     whatItDoes: 'Auto-expands into a blockquote ("> ") at the start of a line.',
-    howToUse: 'Type \'" Richard Feynman\' -> auto-converts to "> Richard Feynman".',
+    howToUse: 'Type \'" Study insight\' -> auto-converts to "> Study insight".',
   },
   {
     id: 'auto-divider',
     category: 'Markdown Auto-Shortcuts',
     syntax: '--- + Enter',
-    whatItDoes: 'Inserts a clean horizontal divider rule.',
+    whatItDoes: 'Inserts a clean horizontal divider rule (and page break in Side/Bar reading mode).',
     howToUse: 'Type "---" on an empty line and press Enter -> renders a subtle divider.',
   },
   {
     id: 'auto-math',
     category: 'Markdown Auto-Shortcuts',
     syntax: '$$ + Enter or $...$',
-    whatItDoes: 'Auto-expands $$ into a KaTeX display math block, or wraps inline equations with $...$.',
+    whatItDoes:
+      'Auto-expands $$ into a KaTeX display math block, or wraps inline equations with $...$.',
     howToUse: 'Type "$$" then Enter -> inserts a fenced KaTeX block ready for LaTeX.',
   },
   {
@@ -520,45 +706,59 @@ export const COMMAND_GUIDE_ENTRIES: CommandGuideEntry[] = [
     howToUse: 'Type "==yellow:conservation law==" or use /yellow -> highlights the phrase.',
   },
 
-  // 4. Obsidian Navigation & Hotkeys
+  // 4. Navigation & Hotkeys
   {
     id: 'hotkey-palette',
-    category: 'Obsidian Navigation & Hotkeys',
+    category: 'Navigation & Hotkeys',
     syntax: 'Ctrl+P / Cmd+P',
-    whatItDoes: 'Opens the Obsidian-style Command Palette for instant actions, embeds, and view switching.',
-    howToUse: 'Press Ctrl+P anywhere -> type "video", "split", "export", or "help" -> press Enter.',
+    whatItDoes:
+      'Opens the Command Palette for instant actions, embeds, page scroll mode switching, and workspace navigation.',
+    howToUse:
+      'Press Ctrl+P anywhere -> fuzzy-type "feynman", "side", "scribble", "books", or "help" -> press Enter.',
   },
   {
     id: 'hotkey-search',
-    category: 'Obsidian Navigation & Hotkeys',
+    category: 'Navigation & Hotkeys',
     syntax: 'Ctrl+K / Cmd+K',
     whatItDoes: 'Opens Global Vault Search across all notes, books, flashcards, and templates.',
     howToUse: 'Press Ctrl+K anywhere -> type keywords -> jump straight to any matching note or card.',
   },
   {
     id: 'hotkey-slash',
-    category: 'Obsidian Navigation & Hotkeys',
+    category: 'Navigation & Hotkeys',
     syntax: '/ (in Note Editor)',
-    whatItDoes: 'Opens the searchable Notion Slash Command menu with ArrowUp/ArrowDown/Enter/Escape.',
-    howToUse: 'Type "/" at the start of a line or after a space -> type to filter -> press Enter.',
+    whatItDoes:
+      'Opens the fuzzy-searchable Slash Command menu with ArrowUp/ArrowDown, Enter or Tab to insert, and Escape to dismiss.',
+    howToUse: 'Type "/" at the start of a line or after a space -> type to filter -> press Enter or Tab.',
   },
   {
     id: 'hotkey-autocomplete',
-    category: 'Obsidian Navigation & Hotkeys',
+    category: 'Navigation & Hotkeys',
     syntax: '[[ or ![[ (in Note Editor)',
     whatItDoes: 'Opens the floating Note, #Heading, and ^Block autocomplete popover.',
-    howToUse: 'Type "![[" -> choose a note -> optionally type "#" for headings or "^" for blocks -> Enter.',
+    howToUse:
+      'Type "![[" -> choose a note -> optionally type "#" for headings or "^" for blocks -> Enter or Tab.',
+  },
+  {
+    id: 'hotkey-scribble',
+    category: 'Navigation & Hotkeys',
+    syntax: 'Scribble to Erase (Stylus)',
+    whatItDoes:
+      'Scratch back and forth over handwritten ink to erase intersected strokes without switching tools (toggle in Settings or Ctrl+P).',
+    howToUse: 'Enable in Settings -> Stylus & Handwriting -> scribble over any mistake to erase it.',
   },
   {
     id: 'hotkey-backlinks',
-    category: 'Obsidian Navigation & Hotkeys',
+    category: 'Navigation & Hotkeys',
     syntax: 'Backlinks & Outgoing Embeds Pill',
-    whatItDoes: 'Quiet, collapsed-by-default pill at the bottom of every note listing incoming & outgoing links.',
-    howToUse: 'Scroll to the bottom of a note -> tap the Backlinks pill to expand and jump to connected notes.',
+    whatItDoes:
+      'Quiet, collapsed-by-default pill at the bottom of every note listing incoming & outgoing links.',
+    howToUse:
+      'Scroll to the bottom of a note -> tap the Backlinks pill to expand and jump to connected notes.',
   },
   {
     id: 'hotkey-help',
-    category: 'Obsidian Navigation & Hotkeys',
+    category: 'Navigation & Hotkeys',
     syntax: '/help or Settings -> Commands & Shortcuts Guide',
     whatItDoes: 'Opens this searchable Commands & Shortcuts Reference modal anytime.',
     howToUse: 'Type /help in a note, pick it in Ctrl+P, or click the button in Settings.',

@@ -9,20 +9,20 @@ interface CommandGuideModalProps {
 
 const CATEGORIES: GuideCategory[] = [
   'Embeds & Transclusion',
-  'Notion Slash Commands',
+  'Slash Commands',
   'Markdown Auto-Shortcuts',
-  'Obsidian Navigation & Hotkeys',
+  'Navigation & Hotkeys',
 ];
 
 function categoryIcon(cat: GuideCategory) {
   switch (cat) {
     case 'Embeds & Transclusion':
       return <Layers className="w-3.5 h-3.5 text-brand-400" />;
-    case 'Notion Slash Commands':
+    case 'Slash Commands':
       return <Slash className="w-3.5 h-3.5 text-emerald-400" />;
     case 'Markdown Auto-Shortcuts':
       return <Sparkles className="w-3.5 h-3.5 text-amber-400" />;
-    case 'Obsidian Navigation & Hotkeys':
+    case 'Navigation & Hotkeys':
       return <Keyboard className="w-3.5 h-3.5 text-sky-400" />;
   }
 }
@@ -83,7 +83,7 @@ export const CommandGuideModal: React.FC<CommandGuideModalProps> = ({ isOpen, on
       data-testid="command_guide_modal"
     >
       <div
-        className="w-full max-w-3xl max-h-[86vh] flex flex-col rounded-2xl border border-oled-border bg-oled-elevated shadow-2xl overflow-hidden"
+        className="w-full max-w-3xl max-h-[86vh] flex flex-col rounded-2xl border border-oled-border bg-oled-panel shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -97,14 +97,14 @@ export const CommandGuideModal: React.FC<CommandGuideModalProps> = ({ isOpen, on
                 Commands & Shortcuts Guide
               </h2>
               <p className="text-[11px] text-oled-muted">
-                Every Notion slash command, Markdown auto-shortcut, Obsidian hotkey, and live embed syntax.
+                Every slash command, Markdown auto-shortcut, hotkey, stylus gesture, and live embed syntax.
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-white/10 transition-colors"
+            className="p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition-colors"
             aria-label="Close guide"
           >
             <X className="w-4 h-4" />
@@ -112,7 +112,7 @@ export const CommandGuideModal: React.FC<CommandGuideModalProps> = ({ isOpen, on
         </div>
 
         {/* Search & Category Filter Pills */}
-        <div className="px-5 py-3 border-b border-oled-border space-y-2.5 bg-oled-surface/50">
+        <div className="px-5 py-3 border-b border-oled-border space-y-2.5 bg-oled-card/50">
           <div className="flex items-center gap-2 rounded-xl border border-oled-border bg-oled-bg px-3 py-2">
             <Search className="w-4 h-4 text-oled-muted flex-shrink-0" />
             <input
@@ -215,12 +215,12 @@ export const CommandGuideModal: React.FC<CommandGuideModalProps> = ({ isOpen, on
           )}
         </div>
 
-        <div className="px-5 py-2.5 border-t border-oled-border bg-oled-surface/40 flex items-center justify-between text-[11px] text-oled-muted">
+        <div className="px-5 py-2.5 border-t border-oled-border bg-oled-card/50 flex items-center justify-between text-[11px] text-oled-muted">
           <span>Tip: Type /help inside any note or press Ctrl+P anytime to reopen this guide.</span>
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1 rounded-lg bg-white/10 text-white hover:bg-white/15 font-medium"
+            className="px-3 py-1 rounded-lg bg-brand-500 text-white hover:bg-brand-600 font-medium"
           >
             Done
           </button>

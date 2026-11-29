@@ -151,7 +151,7 @@ function parseMarkdownOrTextCards(text: string): ParsedCardPair[] {
     if (pairs.length > 0) return pairs;
   }
 
-  // 2. Check tab-separated or "::" separated lines (common Quizlet / Obsidian flashcard syntax)
+  // 2. Check tab-separated or "::" separated lines (standard flashcard syntax)
   const nonEmptyLines = normalized
     .split('\n')
     .map((l) => l.trim())
@@ -183,11 +183,12 @@ function parseMarkdownOrTextCards(text: string): ParsedCardPair[] {
         .slice(1, -1)
         .split('|')
         .map((c) => c.trim());
+      const isSeparatorCell = cells[0].replace(/[:\s-]/g, '').length === 0;
       if (
         cells.length >= 2 &&
         cells[0] &&
         cells[1] &&
-        !/^[-:\s]+$/.test(cells[0]) &&
+        !isSeparatorCell &&
         !isLikelyHeaderRow(cells).isHeader
       ) {
         pairs.push({ front: cells[0], back: cells[1] });

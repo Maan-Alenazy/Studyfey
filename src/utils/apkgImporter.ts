@@ -175,7 +175,7 @@ function extractDeckNameMap(sqlDb: { exec: (sql: string) => Array<{ columns: str
  */
 export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSummary> {
   const fallbackDeckTitle =
-    file.name.replace(/\.(apkg|colpkg)$/i, '').trim() || 'Imported Anki Deck';
+    file.name.replace(/\.(apkg|colpkg)$/i, '').trim() || 'Imported Deck';
 
   const buffer = await file.arrayBuffer();
   const zip = await JSZip.loadAsync(buffer);
@@ -194,11 +194,11 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       Object.values(zip.files).some((f) => f.name.endsWith('.anki21b'));
     if (hasAnki21b) {
       throw new Error(
-        'This Anki package uses compressed .anki21b format. Re-export from Anki with "Support older Anki versions" enabled so it includes collection.anki21.'
+        'This deck package uses a newer compressed archive format. Re-export the package with legacy compatibility enabled so it includes a standard SQLite deck database.'
       );
     }
     throw new Error(
-      'Invalid Anki package: no collection.anki21 or collection.anki2 database was found inside the archive.'
+      'Invalid deck package: no readable deck database was found inside this .apkg archive.'
     );
   }
 
@@ -249,7 +249,7 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
     const notesRes = sqlDb.exec('SELECT id, flds FROM notes');
     const noteRows = notesRes?.[0]?.values || [];
     if (noteRows.length === 0) {
-      throw new Error('This Anki deck contains no flashcards.');
+      throw new Error('This deck package contains no flashcards.');
     }
 
     // Deduplicate media extraction across cards referencing the same image filename
@@ -280,7 +280,7 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
         extractedMediaCount++;
         return saved.id;
       } catch (err) {
-        console.warn(`Skipped unreadable Anki media "${cleanName}":`, err);
+        console.warn(`Skipped unreadable deck media "${cleanName}":`, err);
         return undefined;
       }
     };
@@ -362,7 +362,7 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
     }
 
     if (createdCards.length === 0) {
-      throw new Error('No importable cards were found inside this Anki package.');
+      throw new Error('No importable cards were found inside this deck package.');
     }
 
     const decks = Array.from(decksByName.values());

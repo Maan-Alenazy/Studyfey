@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { FileText, Hash, Pilcrow } from 'lucide-react';
 import { Note } from '../types';
 import { extractBlocks, extractHeadings, findNoteByTitle } from '../utils/transclusion';
@@ -133,27 +133,36 @@ export const WikiLinkAutocomplete: React.FC<WikiLinkAutocompleteProps> = ({
     () => buildWikiAutocompleteItems(notes, query, currentNoteId),
     [notes, query, currentNoteId]
   );
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = listRef.current?.querySelector(`[data-wiki-idx="${selectedIndex}"]`);
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIndex]);
 
   return (
     <div
-      className="absolute left-3 bottom-3 z-40 w-[350px] max-w-[calc(100%-24px)] rounded-xl border border-oled-border bg-oled-elevated/95 shadow-2xl backdrop-blur-xl overflow-hidden"
+      className="absolute left-3 bottom-3 z-40 w-[350px] max-w-[calc(100%-24px)] rounded-xl border border-oled-border bg-oled-panel shadow-2xl overflow-hidden"
       data-testid="wikilink_autocomplete"
     >
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-oled-border text-[11px] text-oled-muted">
+      <div className="flex items-center justify-between px-3 py-1.5 border-b border-oled-border bg-oled-card/70 text-[11px] text-oled-muted">
         <span>
           {isEmbed ? 'Embed Note / #Heading / #^Block' : 'Link Note / #Heading'}
           {query ? <span className="ml-1.5 font-mono text-brand-400">{query}</span> : ''}
         </span>
         <button
           type="button"
-          onClick={onClose}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            onClose();
+          }}
           className="text-[10px] hover:text-white transition-colors"
         >
           Esc
         </button>
       </div>
 
-      <div className="max-h-[240px] overflow-y-auto p-1.5 space-y-0.5">
+      <div ref={listRef} className="max-h-[240px] overflow-y-auto p-1.5 space-y-0.5">
         {items.length === 0 ? (
           <div className="px-3 py-4 text-center text-xs text-oled-muted">
             No matching notes, headings, or blocks.
@@ -165,16 +174,17 @@ export const WikiLinkAutocomplete: React.FC<WikiLinkAutocompleteProps> = ({
               <button
                 key={item.id}
                 type="button"
+                data-wiki-idx={idx}
                 onMouseEnter={() => onHoverIndex(idx)}
-                onMouseDown={(e) => {
+                onPointerDown={(e) => {
                   e.preventDefault();
                   onSelect(item);
                 }}
-                className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-left transition-colors ${
-                  active ? 'bg-brand-500/20 text-white' : 'text-zinc-300 hover:bg-white/5'
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left transition-colors ${
+                  active ? 'bg-brand-500/20 text-white' : 'text-zinc-300 hover:bg-oled-hover'
                 }`}
               >
-                <span className="w-6 h-6 rounded-md bg-white/5 flex items-center justify-center flex-shrink-0">
+                <span className="w-6 h-6 rounded-md bg-oled-card border border-oled-border/60 flex items-center justify-center flex-shrink-0">
                   {item.kind === 'heading' ? (
                     <Hash className="w-3.5 h-3.5 text-brand-400" />
                   ) : item.kind === 'block' ? (

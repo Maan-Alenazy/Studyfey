@@ -412,7 +412,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('hashchange', handleHashChange);
 
-    // 3. Global Ctrl+K (Vault Search) and Ctrl+P (Obsidian Command Palette) shortcuts
+    // 3. Global Ctrl+K (Vault Search) and Ctrl+P (Command Palette) shortcuts
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -765,12 +765,12 @@ export const App: React.FC = () => {
               className="sr-only"
             />
 
-            {/* Main Import Button (Smart 3-Way Router + Direct Anki .apkg/.tsv Import) */}
+            {/* Main Import Button (Smart 3-Way Router + Direct .apkg/.tsv Import) */}
             <button
               type="button"
               onClick={() => void triggerGlobalImport()}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-brand-500/15 border border-brand-500/30 hover:bg-brand-500/25 text-brand-300 text-xs font-semibold transition"
-              title="Import Anki (.apkg/.colpkg), TSV, CSV, PDF, EPUB, TXT, MD, or JSON into Notes, Books, or Flashcards"
+              title="Import Deck Packages (.apkg/.colpkg), TSV, CSV, PDF, EPUB, TXT, MD, or JSON into Notes, Books, or Flashcards"
             >
               <Upload className="w-3.5 h-3.5" />
               <span className="hidden md:inline">Import</span>
@@ -987,7 +987,7 @@ export const App: React.FC = () => {
         onJumpToBook={handleNavigateToBook}
       />
 
-      {/* Obsidian-Style Command Palette Modal (Ctrl+P / Cmd+P) */}
+      {/* Command Palette Modal (Ctrl+P / Cmd+P) */}
       <CommandPaletteModal
         isOpen={isCommandPaletteOpen}
         activeTab={currentTab}
