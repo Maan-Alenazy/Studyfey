@@ -71,7 +71,7 @@ const FourStateStatusSelector: React.FC<StatusSelectorProps> = ({
       role="group"
       aria-label={ariaLabel}
       onClick={(e) => e.stopPropagation()}
-      className={`inline-flex items-center rounded-xl border border-oled-border bg-oled-bg/90 p-0.5 gap-0.5 ${
+      className={`inline-flex items-center rounded-xl border border-oled-border bg-oled-bg p-0.5 gap-0.5 ${
         compact ? '' : 'flex-wrap sm:flex-nowrap'
       }`}
     >
@@ -89,7 +89,7 @@ const FourStateStatusSelector: React.FC<StatusSelectorProps> = ({
             } ${
               active
                 ? meta.segmentActiveClass
-                : 'border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-oled-card'
+                : 'border-transparent text-oled-muted hover:text-oled-text hover:bg-oled-hover'
             }`}
           >
             <span
@@ -599,7 +599,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
         key={task.id}
         className={`rounded-2xl bg-oled-card border transition shadow-md ${
           normStatus === 'Finished'
-            ? 'border-emerald-500/30 bg-emerald-950/10'
+            ? 'border-emerald-500/40 bg-emerald-500/10'
             : isGroup
             ? 'border-brand-500/30 hover:border-brand-500/55'
             : 'border-oled-border hover:border-brand-500/45'
@@ -771,7 +771,6 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
                     <option
                       key={opt.id}
                       value={opt.id}
-                      className="bg-zinc-900 text-white"
                     >
                       {opt.shortLabel}
                     </option>
@@ -780,21 +779,21 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
               </div>
 
               {/* Folder Quick Assigner */}
-              <div className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-oled-bg border border-oled-border text-[11px] text-zinc-300">
+              <div className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-oled-bg border border-oled-border text-[11px] text-oled-text">
                 <FolderIcon className="w-3 h-3 text-brand-400 flex-shrink-0" />
                 <select
                   value={effectiveFolderId || ''}
                   onChange={(e) =>
                     handleChangeFolder(task.id, e.target.value || null)
                   }
-                  className="bg-transparent text-zinc-200 focus:outline-none cursor-pointer max-w-[115px]"
+                  className="bg-transparent text-oled-text focus:outline-none cursor-pointer max-w-[115px]"
                   aria-label="Assign folder"
                 >
-                  <option value="" className="bg-zinc-900 text-white">
+                  <option value="">
                     Unfiled
                   </option>
                   {taskFolders.map((f) => (
-                    <option key={f.id} value={f.id} className="bg-zinc-900 text-white">
+                    <option key={f.id} value={f.id}>
                       {f.name}
                     </option>
                   ))}
@@ -1247,7 +1246,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
                   aria-label="Filter by subject"
                 >
                   {subjects.map((s) => (
-                    <option key={s} value={s} className="bg-zinc-900 text-white">
+                    <option key={s} value={s}>
                       {s === 'All' ? 'All Subjects' : s}
                     </option>
                   ))}
@@ -1259,14 +1258,14 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
                 onChange={(e) =>
                   setStatusFilter(e.target.value as 'All' | TaskFourStatus)
                 }
-                className="bg-oled-card px-2.5 py-1.5 rounded-xl border border-oled-border text-xs text-white focus:outline-none cursor-pointer"
+                className="bg-oled-card px-2.5 py-1.5 rounded-xl border border-oled-border text-xs text-oled-text focus:outline-none cursor-pointer"
                 aria-label="Filter by status"
               >
-                <option value="All" className="bg-zinc-900 text-white">
+                <option value="All">
                   All Statuses
                 </option>
                 {TASK_FOUR_STATUSES.map((st) => (
-                  <option key={st} value={st} className="bg-zinc-900 text-white">
+                  <option key={st} value={st}>
                     {st}
                   </option>
                 ))}
@@ -1483,7 +1482,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
                     className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
                   >
                     {TASK_HORIZON_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id} className="bg-zinc-900">
+                      <option key={opt.id} value={opt.id}>
                         {opt.label}
                       </option>
                     ))}
@@ -1497,13 +1496,13 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
                   <select
                     value={taskFolderId}
                     onChange={(e) => setTaskFolderId(e.target.value)}
-                    className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+                    className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-oled-text focus:outline-none focus:border-brand-500"
                   >
-                    <option value="" className="bg-zinc-900">
+                    <option value="">
                       Unfiled
                     </option>
                     {taskFolders.map((f) => (
-                      <option key={f.id} value={f.id} className="bg-zinc-900">
+                      <option key={f.id} value={f.id}>
                         {f.name}
                       </option>
                     ))}

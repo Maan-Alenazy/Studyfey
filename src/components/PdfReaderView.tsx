@@ -44,6 +44,7 @@ interface PdfPageTileProps {
   availWidth: number;
   fontSize: number;
   canvasFilter: string;
+  isDarkBg: boolean;
   eager: boolean;
   onSelectionCapture: () => void;
   onRegisterEl?: (pageNumber: number, el: HTMLDivElement | null) => void;
@@ -55,6 +56,7 @@ const PdfPageTile: React.FC<PdfPageTileProps> = ({
   availWidth,
   fontSize,
   canvasFilter,
+  isDarkBg,
   eager,
   onSelectionCapture,
   onRegisterEl,
@@ -200,7 +202,9 @@ const PdfPageTile: React.FC<PdfPageTileProps> = ({
       className="relative flex flex-col items-center flex-shrink-0 snap-center"
     >
       <div
-        className="relative shadow-2xl rounded-lg overflow-hidden border border-black/15 bg-white"
+        className={`relative shadow-2xl rounded-lg overflow-hidden border ${
+          isDarkBg ? 'border-white/15 bg-zinc-950' : 'border-black/15 bg-white'
+        }`}
         style={{
           minWidth: `${renderedSize.w}px`,
           minHeight: `${renderedSize.h}px`,
@@ -211,7 +215,11 @@ const PdfPageTile: React.FC<PdfPageTileProps> = ({
         <canvas ref={canvasRef} style={{ filter: canvasFilter }} className="block" />
         <div ref={textLayerRef} className="textLayer select-text" />
       </div>
-      <div className="mt-2 px-2.5 py-0.5 rounded-full bg-black/50 text-[10px] font-mono text-zinc-200 select-none">
+      <div
+        className={`mt-2 px-2.5 py-0.5 rounded-full border text-[10px] font-mono font-semibold select-none ${
+          isDarkBg ? 'floating-nav-bar-light' : 'floating-nav-bar-dark'
+        }`}
+      >
         Page {pageNumber}
       </div>
     </div>
@@ -485,19 +493,23 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       ? 'sepia(0.32) brightness(0.97) contrast(0.98)'
       : 'none';
 
+  const isDarkBg = readerTheme === 'dark';
+  const navBarContrastClass = isDarkBg ? 'floating-nav-bar-light' : 'floating-nav-bar-dark';
   const safeCurrent = Math.min(Math.max(1, currentPage || 1), numPages);
   const pageNumbers = Array.from({ length: numPages }, (_, idx) => idx + 1);
 
   return (
     <div ref={containerRef} className="w-full flex flex-col items-center gap-4 relative">
-      {/* Floating Black Pill Top Bar (Mode 3: Floating Top Bar) */}
+      {/* Adaptive High-Contrast Floating Top Bar (White on Dark bg, Black on Light/Sepia bg) */}
       {navMode === 'floating' && (
-        <div className="sticky top-2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/90 backdrop-blur-md border border-zinc-700/80 text-xs text-white shadow-2xl select-none">
+        <div
+          className={`sticky top-2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-md border text-xs shadow-2xl select-none ${navBarContrastClass}`}
+        >
           <button
             type="button"
             onClick={() => goToPage(safeCurrent - 1)}
             disabled={safeCurrent <= 1 || loading}
-            className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+            className="flex items-center gap-0.5 px-2.5 py-1 rounded-full disabled:opacity-35 font-semibold transition"
             title="Back Page"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
@@ -510,7 +522,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
               const parsed = parseInt(pageInput, 10);
               if (!Number.isNaN(parsed)) goToPage(parsed);
             }}
-            className="flex items-center gap-1.5 px-2 border-x border-zinc-700/80"
+            className="flex items-center gap-1.5 px-2 border-x nav-bar-divider"
           >
             <input
               type="number"
@@ -522,16 +534,16 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
                 const parsed = parseInt(pageInput, 10);
                 if (!Number.isNaN(parsed)) goToPage(parsed);
               }}
-              className="w-11 bg-zinc-900 border border-zinc-700 rounded-md px-1 py-0.5 text-center font-mono text-white text-xs focus:outline-none focus:border-brand-400"
+              className="w-11 border rounded-md px-1 py-0.5 text-center font-mono text-xs focus:outline-none focus:border-brand-400"
             />
-            <span className="text-zinc-400 font-mono text-[11px]">/ {numPages}</span>
+            <span className="nav-bar-muted font-mono text-[11px]">/ {numPages}</span>
           </form>
 
           <button
             type="button"
             onClick={() => goToPage(safeCurrent + 1)}
             disabled={safeCurrent >= numPages || loading}
-            className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+            className="flex items-center gap-0.5 px-2.5 py-1 rounded-full disabled:opacity-35 font-semibold transition"
             title="Forward Page"
           >
             <span>Forward</span>
@@ -540,14 +552,16 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         </div>
       )}
 
-      {/* Subtle status/jump hint for Side Scrolling mode */}
+      {/* Adaptive High-Contrast Side Scrolling Indicator */}
       {navMode === 'horizontal' && !loading && numPages > 1 && (
-        <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-black/60 border border-zinc-700/60 text-[11px] text-zinc-200 select-none">
+        <div
+          className={`flex items-center gap-2 px-3 py-1 rounded-full border text-[11px] font-semibold shadow-md select-none ${navBarContrastClass}`}
+        >
           <button
             type="button"
             onClick={() => goToPage(safeCurrent - 1)}
             disabled={safeCurrent <= 1}
-            className="p-0.5 rounded hover:bg-white/15 disabled:opacity-30"
+            className="p-0.5 rounded disabled:opacity-30 transition"
             title="Scroll left to previous page"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
@@ -559,7 +573,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
             type="button"
             onClick={() => goToPage(safeCurrent + 1)}
             disabled={safeCurrent >= numPages}
-            className="p-0.5 rounded hover:bg-white/15 disabled:opacity-30"
+            className="p-0.5 rounded disabled:opacity-30 transition"
             title="Scroll right to next page"
           >
             <ChevronRight className="w-3.5 h-3.5" />
@@ -581,6 +595,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
           availWidth={availWidth}
           fontSize={fontSize}
           canvasFilter={canvasFilter}
+          isDarkBg={isDarkBg}
           eager
           onSelectionCapture={onSelectionCapture}
         />
@@ -598,6 +613,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
               availWidth={Math.min(availWidth, 760)}
               fontSize={fontSize}
               canvasFilter={canvasFilter}
+              isDarkBg={isDarkBg}
               eager={Math.abs(pNum - safeCurrent) <= 1}
               onSelectionCapture={onSelectionCapture}
               onRegisterEl={registerPageEl}
@@ -614,6 +630,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
               availWidth={availWidth}
               fontSize={fontSize}
               canvasFilter={canvasFilter}
+              isDarkBg={isDarkBg}
               eager={Math.abs(pNum - safeCurrent) <= 1}
               onSelectionCapture={onSelectionCapture}
               onRegisterEl={registerPageEl}

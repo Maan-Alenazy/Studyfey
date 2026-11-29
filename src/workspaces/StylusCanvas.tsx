@@ -3731,27 +3731,33 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           </div>
         )}
 
-        {/* Floating Page Navigator & Sheet Controls (Normal Paged Notes Mode) */}
+        {/* Floating Page Navigator & Sheet Controls (Adaptive Contrast: White on Dark paper, Black on Light/Sepia paper) */}
         {canvasMode === 'paged' && (
-          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-2xl bg-oled-panel/95 backdrop-blur-md border border-oled-border shadow-2xl text-xs">
+          <div
+            className={`absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-2xl backdrop-blur-md border shadow-2xl text-xs ${
+              normalizePaperTheme(pageBackground) === 'dark'
+                ? 'floating-nav-bar-light'
+                : 'floating-nav-bar-dark'
+            }`}
+          >
             <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => jumpToPage(currentPageIndex - 1)}
                 disabled={currentPageIndex <= 1}
-                className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover disabled:opacity-30 transition"
+                className="p-1 rounded-lg disabled:opacity-30 transition"
                 title="Previous Page"
               >
                 <ChevronUp className="w-4 h-4" />
               </button>
-              <span className="font-mono text-[11px] font-semibold text-white px-1.5">
+              <span className="font-mono text-[11px] font-semibold px-1.5">
                 Page {currentPageIndex} / {safePageCount}
               </span>
               <button
                 type="button"
                 onClick={() => jumpToPage(currentPageIndex + 1)}
                 disabled={currentPageIndex >= safePageCount}
-                className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover disabled:opacity-30 transition"
+                className="p-1 rounded-lg disabled:opacity-30 transition"
                 title="Next Page"
               >
                 <ChevronDown className="w-4 h-4" />
@@ -3760,11 +3766,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
             {onChangePageCount && (
               <>
-                <div className="h-4 w-[1px] bg-oled-border" />
+                <div className="h-4 w-[1px] border-l nav-bar-divider" />
                 <button
                   type="button"
                   onClick={handleAddPage}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-brand-500 hover:bg-brand-600 text-white font-semibold text-[11px] transition"
+                  className="nav-bar-accent-btn flex items-center gap-1 px-2.5 py-1 rounded-lg bg-brand-500 hover:bg-brand-600 text-white font-semibold text-[11px] transition"
                   title="Append a new blank page"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -3774,7 +3780,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
                   <button
                     type="button"
                     onClick={handleRemoveLastPage}
-                    className="p-1 rounded-lg text-oled-muted hover:text-red-400 hover:bg-oled-hover transition"
+                    className="p-1 rounded-lg transition"
                     title="Remove last page"
                   >
                     <Minus className="w-3.5 h-3.5" />
@@ -3785,8 +3791,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
             {onChangePageSize && (
               <>
-                <div className="h-4 w-[1px] bg-oled-border hidden sm:block" />
-                <div className="hidden sm:flex items-center gap-0.5 bg-oled-bg p-0.5 rounded-lg border border-oled-border">
+                <div className="h-4 w-[1px] border-l nav-bar-divider hidden sm:block" />
+                <div className="hidden sm:flex items-center gap-0.5 nav-bar-subtrack p-0.5 rounded-lg border">
                   {(Object.keys(PAGE_DIMENSIONS) as NotePageSize[]).map((sz) => (
                     <button
                       key={sz}
@@ -3794,8 +3800,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
                       onClick={() => onChangePageSize(sz)}
                       className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition ${
                         pageSize === sz
-                          ? 'bg-brand-500 text-white'
-                          : 'text-oled-muted hover:text-white'
+                          ? 'nav-bar-accent-btn bg-brand-500 text-white'
+                          : 'opacity-75 hover:opacity-100'
                       }`}
                     >
                       {PAGE_DIMENSIONS[sz].shortLabel}
@@ -3807,7 +3813,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
             {onChangePageBackground && (
               <>
-                <div className="h-4 w-[1px] bg-oled-border hidden md:block" />
+                <div className="h-4 w-[1px] border-l nav-bar-divider hidden md:block" />
                 <div className="hidden md:flex items-center gap-1.5" title="Paper Theme">
                   {PAPER_THEME_LIST.map((theme) => {
                     const isActive = normalizePaperTheme(pageBackground) === theme.id;

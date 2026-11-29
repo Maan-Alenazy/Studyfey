@@ -742,27 +742,27 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
               : 'overflow-auto flex flex-col items-center gap-6'
           }`}
         >
-          {/* Floating Black Pill Top Bar (Mode 3: Floating Top Bar) */}
+          {/* Adaptive High-Contrast Floating Top Bar (White on dark #0c0d10 canvas) */}
           {!loadingDoc && !docError && navMode === 'floating' && (
             <div className="sticky top-1 z-30 flex justify-center w-full pointer-events-none">
-              <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/90 backdrop-blur-md border border-zinc-700/80 text-xs text-white shadow-2xl select-none">
+              <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-md border text-xs shadow-2xl select-none floating-nav-bar-light">
                 <button
                   type="button"
                   disabled={currentPage <= 1}
                   onClick={() => goToPage(currentPage - 1)}
-                  className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+                  className="flex items-center gap-0.5 px-2.5 py-1 rounded-full disabled:opacity-35 font-semibold transition"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
                   <span>Back</span>
                 </button>
-                <span className="px-2.5 border-x border-zinc-700/80 font-mono text-[11px] text-zinc-200">
+                <span className="px-2.5 border-x nav-bar-divider font-mono text-[11px] font-semibold">
                   {sourceFileType === 'epub' ? 'Ch' : 'Page'} {currentPage} / {totalPages}
                 </span>
                 <button
                   type="button"
                   disabled={currentPage >= totalPages}
                   onClick={() => goToPage(currentPage + 1)}
-                  className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+                  className="flex items-center gap-0.5 px-2.5 py-1 rounded-full disabled:opacity-35 font-semibold transition"
                 >
                   <span>Forward</span>
                   <ChevronRight className="w-3.5 h-3.5" />

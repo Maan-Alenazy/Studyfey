@@ -123,7 +123,31 @@ $$\\Delta E \\cdot \\Delta t \\ge \\frac{\\hbar}{2}$$
 `;
 
 const LS_READER_THEME = 'studyfey_reader_theme';
+const LS_BOOK_THEMES = 'studyfey_book_themes';
 const LS_READER_FONT_SIZE = 'studyfey_reader_font_size';
+
+function loadBookThemeMap(): Record<string, ReaderTheme> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(LS_BOOK_THEMES);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveBookThemeForId(bookId: string, theme: ReaderTheme): void {
+  if (typeof localStorage === 'undefined' || !bookId) return;
+  try {
+    const current = loadBookThemeMap();
+    current[bookId] = theme;
+    localStorage.setItem(LS_BOOK_THEMES, JSON.stringify(current));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function deriveShortConceptTitle(bookTitle: string, passage: string): string {
   const cleaned = passage.replace(/\s+/g, ' ').trim();
@@ -221,7 +245,29 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     []
   );
 
-  // Persist font size & theme
+  // Sync per-book reading theme when switching books
+  useEffect(() => {
+    if (!selectedBook?.id) return;
+    const perBook = loadBookThemeMap()[selectedBook.id];
+    if (perBook === 'light' || perBook === 'sepia' || perBook === 'dark') {
+      setReaderTheme(perBook);
+    }
+  }, [selectedBook?.id]);
+
+  const handleSelectReaderTheme = useCallback(
+    (nextTheme: ReaderTheme) => {
+      setReaderTheme(nextTheme);
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(LS_READER_THEME, nextTheme);
+      }
+      if (selectedBook?.id) {
+        saveBookThemeForId(selectedBook.id, nextTheme);
+      }
+    },
+    [selectedBook?.id]
+  );
+
+  // Persist font size & global default theme
   useEffect(() => {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(LS_READER_THEME, readerTheme);
@@ -857,10 +903,10 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
 
   const surfaceThemeClass =
     readerTheme === 'light'
-      ? 'reader-light bg-white text-zinc-900'
+      ? 'reader-light'
       : readerTheme === 'sepia'
-      ? 'reader-sepia bg-[#f4ecd8] text-[#3d2e1e]'
-      : 'reader-dark bg-oled-bg text-zinc-200';
+      ? 'reader-sepia'
+      : 'reader-dark';
 
   return (
     <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden select-none relative">
@@ -1063,49 +1109,49 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {/* Light / Sepia / Dark Reading Theme Switcher */}
+              {/* Light / Sepia / Dark Book Mode Switcher */}
               <div
                 className="flex items-center gap-0.5 bg-oled-card p-1 rounded-xl border border-oled-border"
-                title="Reading Theme"
+                title="Book Reading Mode (Light / Sepia / Dark)"
               >
                 <button
                   type="button"
-                  onClick={() => setReaderTheme('light')}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition ${
+                  onClick={() => handleSelectReaderTheme('light')}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition border ${
                     readerTheme === 'light'
-                      ? 'bg-white text-zinc-950 shadow-sm'
-                      : 'text-oled-muted hover:text-white'
+                      ? 'floating-nav-bar-light shadow-sm'
+                      : 'border-transparent text-oled-muted hover:text-oled-text'
                   }`}
-                  title="Light Reading Theme"
+                  title="Light Mode for this book"
                 >
-                  <Sun className="w-3 h-3" />
-                  <span className="hidden lg:inline">Light</span>
+                  <Sun className="w-3.5 h-3.5" />
+                  <span>Light</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setReaderTheme('sepia')}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition ${
+                  onClick={() => handleSelectReaderTheme('sepia')}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold transition border ${
                     readerTheme === 'sepia'
-                      ? 'bg-[#e6d5b8] text-[#3d2e1e] shadow-sm'
-                      : 'text-oled-muted hover:text-white'
+                      ? 'bg-[#e6d5b8] text-[#3d2e1e] border-[#c8b28c] shadow-sm'
+                      : 'border-transparent text-oled-muted hover:text-oled-text'
                   }`}
-                  title="Sepia Reading Theme"
+                  title="Sepia Mode for this book"
                 >
-                  <Coffee className="w-3 h-3" />
-                  <span className="hidden lg:inline">Sepia</span>
+                  <Coffee className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Sepia</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setReaderTheme('dark')}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition ${
+                  onClick={() => handleSelectReaderTheme('dark')}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition border ${
                     readerTheme === 'dark'
-                      ? 'bg-zinc-800 text-white shadow-sm'
-                      : 'text-oled-muted hover:text-white'
+                      ? 'floating-nav-bar-dark shadow-sm'
+                      : 'border-transparent text-oled-muted hover:text-oled-text'
                   }`}
-                  title="Dark Reading Theme"
+                  title="Dark Mode for this book"
                 >
-                  <Moon className="w-3 h-3" />
-                  <span className="hidden lg:inline">Dark</span>
+                  <Moon className="w-3.5 h-3.5" />
+                  <span>Dark</span>
                 </button>
               </div>
 
@@ -1391,21 +1437,27 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                     ) : parsedEpub && parsedEpub.chapters.length > 0 ? (
                       booksNavMode === 'floating' ? (
                         <>
-                          {/* Mode 3: Floating Black Top Pill Bar */}
+                          {/* Mode 3: Adaptive High-Contrast Floating Top Bar (White on dark bg, Black on light bg) */}
                           <div className="sticky top-2 z-30 flex justify-center pointer-events-none">
-                            <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/90 backdrop-blur-md border border-zinc-700/80 text-xs text-white shadow-2xl select-none">
+                            <div
+                              className={`pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-md border text-xs shadow-2xl select-none ${
+                                readerTheme === 'dark'
+                                  ? 'floating-nav-bar-light'
+                                  : 'floating-nav-bar-dark'
+                              }`}
+                            >
                               <button
                                 type="button"
                                 disabled={activeEpubChapterIdx <= 0}
                                 onClick={() =>
                                   handleJumpToPageOrChapter(activeEpubChapterIdx, 0)
                                 }
-                                className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+                                className="flex items-center gap-0.5 px-2.5 py-1 rounded-full disabled:opacity-35 font-semibold transition"
                               >
                                 <ChevronLeft className="w-3.5 h-3.5" />
                                 <span>Back</span>
                               </button>
-                              <span className="px-2.5 border-x border-zinc-700/80 font-mono text-[11px] text-zinc-200">
+                              <span className="px-2.5 border-x nav-bar-divider font-mono text-[11px] font-semibold">
                                 Ch {activeEpubChapterIdx + 1} / {parsedEpub.chapters.length}
                               </span>
                               <button
@@ -1414,7 +1466,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                                 onClick={() =>
                                   handleJumpToPageOrChapter(activeEpubChapterIdx + 2, 0)
                                 }
-                                className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+                                className="flex items-center gap-0.5 px-2.5 py-1 rounded-full disabled:opacity-35 font-semibold transition"
                               >
                                 <span>Forward</span>
                                 <ChevronRight className="w-3.5 h-3.5" />
@@ -1445,17 +1497,23 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                         </>
                       ) : booksNavMode === 'horizontal' ? (
                         <div className="space-y-3">
-                          {/* Subtle Side-Scrolling Indicator & Arrow Nudge */}
+                          {/* Adaptive High-Contrast Side-Scrolling Indicator */}
                           {parsedEpub.chapters.length > 1 && (
                             <div className="flex justify-center">
-                              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/60 border border-zinc-700/60 text-[11px] text-zinc-200 select-none">
+                              <div
+                                className={`inline-flex items-center gap-2 px-3 py-1 rounded-full border text-[11px] font-semibold shadow-md select-none ${
+                                  readerTheme === 'dark'
+                                    ? 'floating-nav-bar-light'
+                                    : 'floating-nav-bar-dark'
+                                }`}
+                              >
                                 <button
                                   type="button"
                                   disabled={activeEpubChapterIdx <= 0}
                                   onClick={() =>
                                     handleJumpToPageOrChapter(activeEpubChapterIdx, 0)
                                   }
-                                  className="p-0.5 rounded hover:bg-white/15 disabled:opacity-30"
+                                  className="p-0.5 rounded disabled:opacity-30 transition"
                                 >
                                   <ChevronLeft className="w-3.5 h-3.5" />
                                 </button>
@@ -1469,7 +1527,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                                   onClick={() =>
                                     handleJumpToPageOrChapter(activeEpubChapterIdx + 2, 0)
                                   }
-                                  className="p-0.5 rounded hover:bg-white/15 disabled:opacity-30"
+                                  className="p-0.5 rounded disabled:opacity-30 transition"
                                 >
                                   <ChevronRight className="w-3.5 h-3.5" />
                                 </button>

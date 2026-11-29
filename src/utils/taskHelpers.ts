@@ -49,8 +49,8 @@ export const TASK_STATUS_META: Record<TaskFourStatus, TaskStatusMeta> = {
     label: 'Not Started',
     shortLabel: 'Not Started',
     dotClass: 'bg-zinc-400',
-    badgeClass: 'bg-zinc-800/90 border-zinc-600/60 text-zinc-300',
-    segmentActiveClass: 'bg-zinc-700 text-white border-zinc-500 shadow-sm',
+    badgeClass: 'bg-oled-hover border-oled-border text-oled-text',
+    segmentActiveClass: 'bg-slate-600 text-white border-slate-500 shadow-sm',
   },
   Starting: {
     id: 'Starting',
@@ -58,7 +58,7 @@ export const TASK_STATUS_META: Record<TaskFourStatus, TaskStatusMeta> = {
     shortLabel: 'Starting',
     dotClass: 'bg-blue-400',
     badgeClass: 'bg-blue-500/15 border-blue-500/40 text-blue-300',
-    segmentActiveClass: 'bg-blue-600 text-white border-blue-400 shadow-sm shadow-blue-500/20',
+    segmentActiveClass: 'bg-blue-600 text-white border-blue-500 shadow-sm shadow-blue-500/20',
   },
   Doing: {
     id: 'Doing',
@@ -66,7 +66,7 @@ export const TASK_STATUS_META: Record<TaskFourStatus, TaskStatusMeta> = {
     shortLabel: 'Doing',
     dotClass: 'bg-amber-400',
     badgeClass: 'bg-amber-500/15 border-amber-500/40 text-amber-300',
-    segmentActiveClass: 'bg-amber-600 text-white border-amber-400 shadow-sm shadow-amber-500/20',
+    segmentActiveClass: 'bg-amber-600 text-white border-amber-500 shadow-sm shadow-amber-500/20',
   },
   Finished: {
     id: 'Finished',
@@ -74,7 +74,7 @@ export const TASK_STATUS_META: Record<TaskFourStatus, TaskStatusMeta> = {
     shortLabel: 'Finished',
     dotClass: 'bg-emerald-400',
     badgeClass: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300',
-    segmentActiveClass: 'bg-emerald-600 text-white border-emerald-400 shadow-sm shadow-emerald-500/20',
+    segmentActiveClass: 'bg-emerald-600 text-white border-emerald-500 shadow-sm shadow-emerald-500/20',
   },
 };
 
