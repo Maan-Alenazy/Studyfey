@@ -287,8 +287,29 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
     (targetPage: number, smooth = true) => {
       if (navMode === 'floating') return;
       const el = pageElMapRef.current.get(targetPage);
+      const scroller = scrollContainerRef.current;
       if (!el) return;
       programmaticScrollRef.current = Date.now();
+      if (scroller) {
+        if (navMode === 'horizontal') {
+          const targetLeft = Math.max(
+            0,
+            el.offsetLeft - Math.max(0, (scroller.clientWidth - el.offsetWidth) / 2)
+          );
+          scroller.scrollTo({
+            left: targetLeft,
+            behavior: smooth ? 'smooth' : 'auto',
+          });
+          return;
+        } else {
+          const targetTop = Math.max(0, el.offsetTop - 16);
+          scroller.scrollTo({
+            top: targetTop,
+            behavior: smooth ? 'smooth' : 'auto',
+          });
+          return;
+        }
+      }
       el.scrollIntoView({
         behavior: smooth ? 'smooth' : 'auto',
         block: navMode === 'vertical' ? 'start' : 'nearest',
@@ -312,9 +333,9 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
   // Re-align scroll when navMode switches
   useEffect(() => {
     if (loadingDoc || navMode === 'floating') return;
-    const t = window.setTimeout(() => scrollToPageEl(currentPage, false), 60);
+    const t = window.setTimeout(() => scrollToPageEl(currentPage, false), 80);
     return () => window.clearTimeout(t);
-  }, [navMode, loadingDoc]);
+  }, [navMode, loadingDoc, scrollToPageEl]);
 
   // 3. Handle Jump-Back from Flashcard Source Reference
   useEffect(() => {
@@ -495,7 +516,7 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
                   title={opt.title}
                 >
                   <Icon className="w-3 h-3" />
-                  <span className="hidden 2xl:inline">{opt.label}</span>
+                  <span className="hidden lg:inline">{opt.label}</span>
                 </button>
               );
             })}
@@ -731,21 +752,13 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
       </div>
 
       {/* Main Split Area: Document + Transparent Ink Overlay | Per-Page Typed Annotations */}
-      <div className="flex-1 flex overflow-hidden relative">
-        {/* Document + Ink Canvas Scroll Viewport */}
-        <div
-          ref={scrollContainerRef}
-          onScroll={handleViewportScroll}
-          className={`flex-1 bg-[#0c0d10] p-4 sm:p-6 relative ${
-            navMode === 'horizontal'
-              ? 'overflow-x-auto overflow-y-auto flex flex-row items-start gap-6 snap-x snap-mandatory scroll-smooth'
-              : 'overflow-auto flex flex-col items-center gap-6'
-          }`}
-        >
-          {/* Adaptive High-Contrast Floating Top Bar (White on dark #0c0d10 canvas) */}
+      <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden relative">
+        {/* Document + Ink Canvas Column (Keeps Floating / Side-Scroll Bars Centered & Scrollable Viewport Unclipped) */}
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#0c0d10] relative overflow-hidden">
+          {/* Adaptive High-Contrast Floating Top Bar (Mode 3: Floating Top Bar) */}
           {!loadingDoc && !docError && navMode === 'floating' && (
-            <div className="sticky top-1 z-30 flex justify-center w-full pointer-events-none">
-              <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-md border text-xs shadow-2xl select-none floating-nav-bar-light">
+            <div className="pt-3 pb-1 z-30 flex justify-center w-full flex-shrink-0">
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-md border text-xs shadow-2xl select-none floating-nav-bar-light">
                 <button
                   type="button"
                   disabled={currentPage <= 1}
@@ -770,6 +783,67 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
               </div>
             </div>
           )}
+
+          {/* Adaptive Side-Scrolling Bar Indicator (Mode 1: Side Scrolling) */}
+          {!loadingDoc && !docError && navMode === 'horizontal' && totalPages > 1 && (
+            <div className="pt-3 pb-1 z-30 flex justify-center w-full flex-shrink-0">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full border text-[11px] font-semibold shadow-md select-none floating-nav-bar-light">
+                <button
+                  type="button"
+                  disabled={currentPage <= 1}
+                  onClick={() => goToPage(currentPage - 1)}
+                  className="p-0.5 rounded disabled:opacity-30 transition"
+                  title="Previous page"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span className="font-mono">
+                  Side Scroll · {sourceFileType === 'epub' ? 'Ch' : 'Page'} {currentPage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={currentPage >= totalPages}
+                  onClick={() => goToPage(currentPage + 1)}
+                  className="p-0.5 rounded disabled:opacity-30 transition"
+                  title="Next page"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Scrollable Pages Viewport */}
+          <div
+            ref={scrollContainerRef}
+            onScroll={handleViewportScroll}
+            onWheel={(e) => {
+              if (navMode !== 'horizontal') return;
+              const scroller = scrollContainerRef.current;
+              if (!scroller) return;
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && Math.abs(e.deltaY) > 0) {
+                const canScrollXLeft = scroller.scrollLeft > 0;
+                const canScrollXRight =
+                  scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 2;
+                const canScrollY = scroller.scrollHeight > scroller.clientHeight + 8;
+                const atTopY = scroller.scrollTop <= 0;
+                const atBottomY =
+                  scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
+                if (
+                  (!canScrollY || (e.deltaY < 0 && atTopY) || (e.deltaY > 0 && atBottomY)) &&
+                  ((e.deltaY < 0 && canScrollXLeft) || (e.deltaY > 0 && canScrollXRight))
+                ) {
+                  scroller.scrollLeft += e.deltaY;
+                }
+              }
+            }}
+            style={{ WebkitOverflowScrolling: 'touch' }}
+            className={`flex-1 min-w-0 min-h-0 p-4 sm:p-6 relative ${
+              navMode === 'horizontal'
+                ? 'overflow-x-auto overflow-y-auto flex flex-row items-start gap-6 snap-x snap-mandatory overscroll-x-contain scroll-smooth'
+                : 'overflow-y-auto overflow-x-auto flex flex-col items-center gap-6'
+            }`}
+          >
 
           {loadingDoc ? (
             <div className="m-auto flex flex-col items-center gap-3 text-xs text-oled-muted">
@@ -878,6 +952,7 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
               />
             ))
           )}
+          </div>
         </div>
 
         {/* Floating "Make Flashcard" Action Pill for Selected Text */}

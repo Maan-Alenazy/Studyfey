@@ -250,9 +250,16 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pageInput, setPageInput] = useState(String(currentPage || 1));
-  const [availWidth, setAvailWidth] = useState(680);
+  const [availWidth, setAvailWidth] = useState(640);
 
+  const onPageChangeRef = useRef(onPageChange);
   useEffect(() => {
+    onPageChangeRef.current = onPageChange;
+  }, [onPageChange]);
+
+  const currentPageRef = useRef(currentPage);
+  useEffect(() => {
+    currentPageRef.current = currentPage;
     setPageInput(String(currentPage || 1));
   }, [currentPage]);
 
@@ -261,7 +268,8 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     const el = containerRef.current;
     if (!el) return;
     const measure = () => {
-      const w = Math.max(300, el.clientWidth - (navMode === 'horizontal' ? 56 : 32));
+      const parentW = el.clientWidth || window.innerWidth - 64;
+      const w = Math.max(280, parentW - (navMode === 'horizontal' ? 48 : 32));
       setAvailWidth(w);
     };
     measure();
@@ -377,19 +385,57 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     }
   }, []);
 
+  const getVerticalScrollParent = useCallback((): HTMLElement | null => {
+    let node: HTMLElement | null = containerRef.current?.parentElement || null;
+    while (node) {
+      const style = window.getComputedStyle(node);
+      if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }, []);
+
   const scrollToPageTile = useCallback(
     (targetPage: number, smooth = true) => {
       if (navMode === 'floating') return;
       const el = pageElMapRef.current.get(targetPage);
       if (!el) return;
       programmaticScrollRef.current = Date.now();
+      if (navMode === 'horizontal') {
+        const strip = horizontalStripRef.current;
+        if (strip) {
+          const targetLeft = Math.max(
+            0,
+            el.offsetLeft - Math.max(0, (strip.clientWidth - el.offsetWidth) / 2)
+          );
+          strip.scrollTo({
+            left: targetLeft,
+            behavior: smooth ? 'smooth' : 'auto',
+          });
+          return;
+        }
+      } else {
+        const scroller = getVerticalScrollParent();
+        if (scroller) {
+          const sRect = scroller.getBoundingClientRect();
+          const eRect = el.getBoundingClientRect();
+          const targetTop = Math.max(0, scroller.scrollTop + (eRect.top - sRect.top) - 16);
+          scroller.scrollTo({
+            top: targetTop,
+            behavior: smooth ? 'smooth' : 'auto',
+          });
+          return;
+        }
+      }
       el.scrollIntoView({
         behavior: smooth ? 'smooth' : 'auto',
         block: navMode === 'vertical' ? 'start' : 'nearest',
         inline: navMode === 'horizontal' ? 'center' : 'nearest',
       });
     },
-    [navMode]
+    [navMode, getVerticalScrollParent]
   );
 
   // Sync external currentPage jumps (TOC / bookmarks / mode switch) into scroll position
@@ -406,10 +452,12 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   useEffect(() => {
     if (loading || !pdfDoc || navMode === 'floating') return;
     const t = window.setTimeout(() => {
-      scrollToPageTile(Math.min(Math.max(1, currentPage || 1), numPages), false);
-    }, 60);
+      const target = Math.min(Math.max(1, currentPageRef.current || 1), numPages);
+      lastExternalPageRef.current = target;
+      scrollToPageTile(target, false);
+    }, 80);
     return () => window.clearTimeout(t);
-  }, [navMode, loading, pdfDoc]);
+  }, [navMode, loading, pdfDoc, numPages, scrollToPageTile]);
 
   // Track active page while scrolling horizontally
   const handleHorizontalScroll = () => {
@@ -418,7 +466,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     if (!strip) return;
     const stripRect = strip.getBoundingClientRect();
     const centerX = stripRect.left + stripRect.width / 2;
-    let bestPage = currentPage;
+    let bestPage = currentPageRef.current;
     let bestDist = Infinity;
     pageElMapRef.current.forEach((el, pNum) => {
       const r = el.getBoundingClientRect();
@@ -428,43 +476,60 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         bestPage = pNum;
       }
     });
-    if (bestPage !== currentPage) {
+    if (bestPage !== currentPageRef.current) {
       lastExternalPageRef.current = bestPage;
-      onPageChange(bestPage, numPages);
+      onPageChangeRef.current(bestPage, numPages);
     }
   };
 
-  // Track active page while scrolling vertically via IntersectionObserver
+  // Allow mouse wheel / trackpad vertical scroll to glide horizontally in Side Scroll mode
+  const handleHorizontalWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const strip = horizontalStripRef.current;
+    if (!strip || numPages <= 1) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && Math.abs(e.deltaY) > 0) {
+      const canScrollLeft = strip.scrollLeft > 0;
+      const canScrollRight = strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 2;
+      if ((e.deltaY < 0 && canScrollLeft) || (e.deltaY > 0 && canScrollRight)) {
+        strip.scrollLeft += e.deltaY;
+      }
+    }
+  };
+
+  // Track active page while scrolling vertically via scroll listener on scrollable ancestor
   useEffect(() => {
     if (navMode !== 'vertical' || loading || !pdfDoc) return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (Date.now() - programmaticScrollRef.current < 450) return;
-        let topBest: { page: number; ratio: number } | null = null;
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            const p = Number((entry.target as HTMLElement).dataset.pdfPage || 0);
-            if (p > 0 && (!topBest || entry.intersectionRatio > topBest.ratio)) {
-              topBest = { page: p, ratio: entry.intersectionRatio };
-            }
-          }
-        }
-        if (topBest && topBest.page !== currentPage) {
-          lastExternalPageRef.current = topBest.page;
-          onPageChange(topBest.page, numPages);
-        }
-      },
-      { threshold: [0.35, 0.6] }
-    );
+    const scroller = getVerticalScrollParent();
+    if (!scroller) return;
 
-    pageElMapRef.current.forEach((el) => io.observe(el));
-    return () => io.disconnect();
-  }, [navMode, loading, pdfDoc, numPages, currentPage, onPageChange]);
+    const handleVerticalScroll = () => {
+      if (Date.now() - programmaticScrollRef.current < 450) return;
+      const sRect = scroller.getBoundingClientRect();
+      const targetLineY = sRect.top + sRect.height * 0.35;
+      let bestPage = currentPageRef.current;
+      let bestDist = Infinity;
+      pageElMapRef.current.forEach((el, pNum) => {
+        const r = el.getBoundingClientRect();
+        const anchorY = r.top + Math.min(r.height * 0.35, 220);
+        const d = Math.abs(anchorY - targetLineY);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPage = pNum;
+        }
+      });
+      if (bestPage !== currentPageRef.current) {
+        lastExternalPageRef.current = bestPage;
+        onPageChangeRef.current(bestPage, numPages);
+      }
+    };
+
+    scroller.addEventListener('scroll', handleVerticalScroll, { passive: true });
+    return () => scroller.removeEventListener('scroll', handleVerticalScroll);
+  }, [navMode, loading, pdfDoc, numPages, getVerticalScrollParent]);
 
   const goToPage = (target: number) => {
     const clamped = Math.min(Math.max(1, target), numPages);
     lastExternalPageRef.current = clamped;
-    onPageChange(clamped, numPages);
+    onPageChangeRef.current(clamped, numPages);
     if (navMode !== 'floating') {
       scrollToPageTile(clamped, true);
     }
@@ -499,7 +564,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   const pageNumbers = Array.from({ length: numPages }, (_, idx) => idx + 1);
 
   return (
-    <div ref={containerRef} className="w-full flex flex-col items-center gap-4 relative">
+    <div ref={containerRef} className="w-full min-w-0 flex flex-col items-center gap-4 relative">
       {/* Adaptive High-Contrast Floating Top Bar (White on Dark bg, Black on Light/Sepia bg) */}
       {navMode === 'floating' && (
         <div
@@ -603,14 +668,16 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         <div
           ref={horizontalStripRef}
           onScroll={handleHorizontalScroll}
-          className="w-full flex flex-row items-start gap-6 overflow-x-auto snap-x snap-mandatory pb-6 px-4 scroll-smooth"
+          onWheel={handleHorizontalWheel}
+          style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-x pan-y' }}
+          className="w-full min-w-0 flex flex-row items-start gap-6 overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain pb-6 px-4 scroll-smooth"
         >
           {pageNumbers.map((pNum) => (
             <PdfPageTile
               key={`pdf-h-${pNum}`}
               pdfDoc={pdfDoc}
               pageNumber={pNum}
-              availWidth={Math.min(availWidth, 760)}
+              availWidth={Math.min(availWidth, 720)}
               fontSize={fontSize}
               canvasFilter={canvasFilter}
               isDarkBg={isDarkBg}

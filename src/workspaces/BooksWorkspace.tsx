@@ -149,6 +149,86 @@ function saveBookThemeForId(bookId: string, theme: ReaderTheme): void {
   }
 }
 
+interface TextBookPageSection {
+  id: string;
+  title: string;
+  content: string;
+}
+
+function splitTextBookIntoPages(content: string, type: 'md' | 'txt'): TextBookPageSection[] {
+  const raw = (content || '').trim();
+  if (!raw) {
+    return [{ id: 'sec-1', title: 'Page 1', content: '' }];
+  }
+
+  if (type === 'md') {
+    // 1. Prefer splitting on horizontal rules (---)
+    const hrParts = raw
+      .split(/\n\s*---+\s*\n/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (hrParts.length > 1) {
+      return hrParts.map((part, idx) => {
+        const headingMatch = part.match(/^#{1,3}\s+(.+)$/m);
+        return {
+          id: `md-sec-${idx + 1}`,
+          title: headingMatch ? headingMatch[1].trim() : `Section ${idx + 1}`,
+          content: part,
+        };
+      });
+    }
+
+    // 2. Next try splitting on ## / # headings
+    const headingParts = raw
+      .split(/\n(?=#{1,2}\s)/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (headingParts.length > 1) {
+      return headingParts.map((part, idx) => {
+        const headingMatch = part.match(/^#{1,3}\s+(.+)$/m);
+        return {
+          id: `md-sec-${idx + 1}`,
+          title: headingMatch ? headingMatch[1].trim() : `Section ${idx + 1}`,
+          content: part,
+        };
+      });
+    }
+  }
+
+  // 3. Chunk paragraphs into ~1800-char readable pages
+  const paras =
+    type === 'txt'
+      ? formatPlainTextParagraphs(raw)
+      : raw.split(/\n\n+/).map((p) => p.trim()).filter(Boolean);
+
+  const pages: TextBookPageSection[] = [];
+  let bucket: string[] = [];
+  let bucketLen = 0;
+
+  for (const p of paras) {
+    if (bucket.length > 0 && bucketLen + p.length > 1800) {
+      pages.push({
+        id: `txt-page-${pages.length + 1}`,
+        title: `Page ${pages.length + 1}`,
+        content: bucket.join('\n\n'),
+      });
+      bucket = [];
+      bucketLen = 0;
+    }
+    bucket.push(p);
+    bucketLen += p.length;
+  }
+  if (bucket.length > 0) {
+    pages.push({
+      id: `txt-page-${pages.length + 1}`,
+      title: `Page ${pages.length + 1}`,
+      content: bucket.join('\n\n'),
+    });
+  }
+
+  return pages.length > 0 ? pages : [{ id: 'sec-1', title: 'Page 1', content: raw }];
+}
+
 function deriveShortConceptTitle(bookTitle: string, passage: string): string {
   const cleaned = passage.replace(/\s+/g, ' ').trim();
   const words = cleaned.split(' ').slice(0, 6).join(' ');
@@ -200,6 +280,10 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
   const epubHorizontalStripRef = useRef<HTMLDivElement | null>(null);
   const epubChapterRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const epubProgrammaticScrollRef = useRef<number>(0);
+
+  const textHorizontalStripRef = useRef<HTMLDivElement | null>(null);
+  const textSectionRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const textProgrammaticScrollRef = useRef<number>(0);
 
   useEffect(() => {
     const syncNav = () => setBooksNavMode(loadBookNavSettings().booksNavMode);
@@ -770,51 +854,91 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
   // Jump to bookmark or chapter/page
   const handleJumpToPageOrChapter = async (targetPage: number, scrollRatio?: number) => {
     if (!selectedBook) return;
-    const clampedPage = Math.min(Math.max(1, targetPage), Math.max(1, selectedBook.totalPages));
-    const total = Math.max(1, selectedBook.totalPages);
+    const effectiveTotal =
+      selectedBook.type === 'md' || selectedBook.type === 'txt'
+        ? Math.max(1, textBookPages.length)
+        : Math.max(1, selectedBook.totalPages);
+    const clampedPage = Math.min(Math.max(1, targetPage), effectiveTotal);
 
     if (selectedBook.type === 'epub') {
-      const pct = Math.round((clampedPage / total) * 100);
-      scrollRestorePendingRef.current = true;
+      const pct = Math.round((clampedPage / effectiveTotal) * 100);
       await updateBookProgressState(selectedBook.id, {
         currentPage: clampedPage,
+        totalPages: effectiveTotal,
         progress: pct,
         lastScrollRatio: scrollRatio ?? 0,
       });
-      if (booksNavMode !== 'floating') {
+      if (booksNavMode === 'floating') {
+        if (contentAreaRef.current) contentAreaRef.current.scrollTop = 0;
+      } else if (booksNavMode === 'horizontal') {
         const chEl = epubChapterRefs.current.get(clampedPage - 1);
-        if (chEl) {
+        const strip = epubHorizontalStripRef.current;
+        if (chEl && strip) {
           epubProgrammaticScrollRef.current = Date.now();
-          chEl.scrollIntoView({
-            behavior: 'smooth',
-            block: booksNavMode === 'vertical' ? 'start' : 'nearest',
-            inline: booksNavMode === 'horizontal' ? 'center' : 'nearest',
-          });
+          const targetLeft = Math.max(
+            0,
+            chEl.offsetLeft - Math.max(0, (strip.clientWidth - chEl.offsetWidth) / 2)
+          );
+          strip.scrollTo({ left: targetLeft, behavior: 'smooth' });
+        }
+      } else {
+        const chEl = epubChapterRefs.current.get(clampedPage - 1);
+        const area = contentAreaRef.current;
+        if (chEl && area) {
+          epubProgrammaticScrollRef.current = Date.now();
+          const aRect = area.getBoundingClientRect();
+          const eRect = chEl.getBoundingClientRect();
+          const targetTop = Math.max(0, area.scrollTop + (eRect.top - aRect.top) - 16);
+          area.scrollTo({ top: targetTop, behavior: 'smooth' });
         }
       }
     } else if (selectedBook.type === 'pdf') {
-      const pct = Math.round((clampedPage / total) * 100);
+      const pct = Math.round((clampedPage / effectiveTotal) * 100);
       await updateBookProgressState(selectedBook.id, {
         currentPage: clampedPage,
         progress: pct,
       });
     } else {
+      const pct = Math.round((clampedPage / effectiveTotal) * 100);
       const ratio =
         scrollRatio !== undefined
           ? scrollRatio
-          : total > 1
-          ? (clampedPage - 1) / (total - 1)
+          : effectiveTotal > 1
+          ? (clampedPage - 1) / (effectiveTotal - 1)
           : 0;
-      const area = contentAreaRef.current;
-      if (area) {
-        const maxScroll = Math.max(0, area.scrollHeight - area.clientHeight);
-        area.scrollTo({ top: Math.round(maxScroll * ratio), behavior: 'smooth' });
-      }
       await updateBookProgressState(selectedBook.id, {
         currentPage: clampedPage,
-        progress: Math.round(ratio * 100),
+        totalPages: effectiveTotal,
+        progress: pct,
         lastScrollRatio: ratio,
       });
+      if (booksNavMode === 'floating') {
+        if (contentAreaRef.current) contentAreaRef.current.scrollTop = 0;
+      } else if (booksNavMode === 'horizontal') {
+        const secEl = textSectionRefs.current.get(clampedPage - 1);
+        const strip = textHorizontalStripRef.current;
+        if (secEl && strip) {
+          textProgrammaticScrollRef.current = Date.now();
+          const targetLeft = Math.max(
+            0,
+            secEl.offsetLeft - Math.max(0, (strip.clientWidth - secEl.offsetWidth) / 2)
+          );
+          strip.scrollTo({ left: targetLeft, behavior: 'smooth' });
+        }
+      } else {
+        const secEl = textSectionRefs.current.get(clampedPage - 1);
+        const area = contentAreaRef.current;
+        if (secEl && area) {
+          textProgrammaticScrollRef.current = Date.now();
+          const aRect = area.getBoundingClientRect();
+          const eRect = secEl.getBoundingClientRect();
+          const targetTop = Math.max(0, area.scrollTop + (eRect.top - aRect.top) - 16);
+          area.scrollTo({ top: targetTop, behavior: 'smooth' });
+        } else if (area) {
+          const maxScroll = Math.max(0, area.scrollHeight - area.clientHeight);
+          area.scrollTo({ top: Math.round(maxScroll * ratio), behavior: 'smooth' });
+        }
+      }
     }
   };
 
@@ -835,15 +959,43 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     }
   };
 
-  // Track automatic reading progress on scroll (.txt, .md, .epub)
+  // Track automatic reading progress on vertical scroll (.txt, .md, .epub)
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     if (!selectedBook || selectedBook.type === 'pdf') return;
+    if (booksNavMode === 'horizontal') return;
     const target = e.currentTarget;
     const maxScroll = Math.max(1, target.scrollHeight - target.clientHeight);
     const ratio = Math.min(1, Math.max(0, target.scrollTop / maxScroll));
 
     if (selectedBook.type === 'epub') {
       const totalCh = Math.max(1, parsedEpub?.chapters.length || selectedBook.totalPages || 1);
+      if (booksNavMode === 'vertical') {
+        if (Date.now() - epubProgrammaticScrollRef.current < 450) return;
+        const aRect = target.getBoundingClientRect();
+        const readingLineY = aRect.top + aRect.height * 0.3;
+        let bestIdx = Math.max(0, (selectedBook.currentPage || 1) - 1);
+        let bestDist = Infinity;
+        epubChapterRefs.current.forEach((el, idx) => {
+          const r = el.getBoundingClientRect();
+          const dist = Math.abs(r.top - readingLineY);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+        });
+        const nextCh = Math.min(totalCh, bestIdx + 1);
+        const pct = Math.round((nextCh / totalCh) * 100);
+        if (nextCh !== selectedBook.currentPage || Math.abs(selectedBook.progress - pct) >= 2) {
+          updateBookProgressState(selectedBook.id, {
+            currentPage: nextCh,
+            totalPages: totalCh,
+            progress: pct,
+            lastScrollRatio: ratio,
+          });
+        }
+        return;
+      }
+
       const currCh = Math.min(totalCh, Math.max(1, selectedBook.currentPage || 1));
       const overallPct = Math.round((((currCh - 1) + ratio) / totalCh) * 100);
       if (
@@ -858,19 +1010,35 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
       return;
     }
 
-    const scrollProgress = Math.round(ratio * 100);
-    const total = Math.max(1, selectedBook.totalPages || 1);
-    const computedPage = Math.min(total, Math.max(1, Math.round(ratio * (total - 1)) + 1));
-
-    if (
-      Math.abs(selectedBook.progress - scrollProgress) >= 2 ||
-      computedPage !== selectedBook.currentPage
-    ) {
-      updateBookProgressState(selectedBook.id, {
-        progress: scrollProgress,
-        currentPage: computedPage,
-        lastScrollRatio: ratio,
+    // Markdown / Plain Text in vertical mode
+    if (booksNavMode === 'vertical') {
+      if (Date.now() - textProgrammaticScrollRef.current < 450) return;
+      const total = Math.max(1, textBookPages.length);
+      const aRect = target.getBoundingClientRect();
+      const readingLineY = aRect.top + aRect.height * 0.3;
+      let bestIdx = Math.max(0, (selectedBook.currentPage || 1) - 1);
+      let bestDist = Infinity;
+      textSectionRefs.current.forEach((el, idx) => {
+        const r = el.getBoundingClientRect();
+        const dist = Math.abs(r.top - readingLineY);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+        }
       });
+      const computedPage = Math.min(total, bestIdx + 1);
+      const scrollProgress = Math.round(ratio * 100);
+      if (
+        Math.abs(selectedBook.progress - scrollProgress) >= 2 ||
+        computedPage !== selectedBook.currentPage
+      ) {
+        updateBookProgressState(selectedBook.id, {
+          progress: scrollProgress,
+          currentPage: computedPage,
+          totalPages: total,
+          lastScrollRatio: ratio,
+        });
+      }
     }
   };
 
@@ -882,11 +1050,88 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     return extractTextToc(selectedBook.contentOrData, selectedBook.type);
   }, [selectedBook?.id, selectedBook?.type, selectedBook?.contentOrData]);
 
-  // Plain text paragraphs
-  const plainTextParagraphs = useMemo(() => {
-    if (!selectedBook || selectedBook.type !== 'txt') return [];
-    return formatPlainTextParagraphs(selectedBook.contentOrData);
+  // Paginated sections for .md and .txt books (enables Side Scroll, Scroll Down, & Floating Bar)
+  const textBookPages = useMemo(() => {
+    if (!selectedBook || (selectedBook.type !== 'md' && selectedBook.type !== 'txt')) {
+      return [];
+    }
+    return splitTextBookIntoPages(selectedBook.contentOrData, selectedBook.type);
   }, [selectedBook?.id, selectedBook?.type, selectedBook?.contentOrData]);
+
+  // Keep MD/TXT totalPages synced with paginated sections count
+  useEffect(() => {
+    if (!selectedBook || (selectedBook.type !== 'md' && selectedBook.type !== 'txt')) return;
+    const total = Math.max(1, textBookPages.length);
+    if (selectedBook.totalPages !== total) {
+      updateBookProgressState(selectedBook.id, {
+        totalPages: total,
+        currentPage: Math.min(Math.max(1, selectedBook.currentPage || 1), total),
+      });
+    }
+  }, [selectedBook?.id, selectedBook?.type, textBookPages.length]);
+
+  // Align EPUB or MD/TXT scroll viewport cleanly whenever booksNavMode changes
+  useEffect(() => {
+    if (!selectedBook || selectedBook.type === 'pdf') return;
+    if (selectedBook.type === 'epub' && epubLoading) return;
+    const timer = window.setTimeout(() => {
+      const idx = Math.max(0, (selectedBook.currentPage || 1) - 1);
+      if (booksNavMode === 'floating') {
+        if (contentAreaRef.current) contentAreaRef.current.scrollTop = 0;
+        return;
+      }
+      if (selectedBook.type === 'epub') {
+        const chEl = epubChapterRefs.current.get(idx);
+        if (!chEl) return;
+        epubProgrammaticScrollRef.current = Date.now();
+        if (booksNavMode === 'horizontal' && epubHorizontalStripRef.current) {
+          const strip = epubHorizontalStripRef.current;
+          const targetLeft = Math.max(
+            0,
+            chEl.offsetLeft - Math.max(0, (strip.clientWidth - chEl.offsetWidth) / 2)
+          );
+          strip.scrollTo({ left: targetLeft, behavior: 'auto' });
+        } else if (booksNavMode === 'vertical' && contentAreaRef.current) {
+          const area = contentAreaRef.current;
+          const aRect = area.getBoundingClientRect();
+          const eRect = chEl.getBoundingClientRect();
+          area.scrollTo({
+            top: Math.max(0, area.scrollTop + (eRect.top - aRect.top) - 16),
+            behavior: 'auto',
+          });
+        }
+      } else {
+        const secEl = textSectionRefs.current.get(idx);
+        if (!secEl) return;
+        textProgrammaticScrollRef.current = Date.now();
+        if (booksNavMode === 'horizontal' && textHorizontalStripRef.current) {
+          const strip = textHorizontalStripRef.current;
+          const targetLeft = Math.max(
+            0,
+            secEl.offsetLeft - Math.max(0, (strip.clientWidth - secEl.offsetWidth) / 2)
+          );
+          strip.scrollTo({ left: targetLeft, behavior: 'auto' });
+        } else if (booksNavMode === 'vertical' && contentAreaRef.current) {
+          const area = contentAreaRef.current;
+          const aRect = area.getBoundingClientRect();
+          const eRect = secEl.getBoundingClientRect();
+          area.scrollTo({
+            top: Math.max(0, area.scrollTop + (eRect.top - aRect.top) - 16),
+            behavior: 'auto',
+          });
+        }
+      }
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [booksNavMode, selectedBook?.id, selectedBook?.type, epubLoading]);
+
+  const activeTextPageIdx = useMemo(() => {
+    if (textBookPages.length === 0 || !selectedBook) return 0;
+    return Math.min(
+      Math.max(0, (selectedBook.currentPage || 1) - 1),
+      textBookPages.length - 1
+    );
+  }, [textBookPages.length, selectedBook?.currentPage]);
 
   const activeEpubChapterIdx = useMemo(() => {
     if (!parsedEpub || !selectedBook) return 0;
@@ -1074,7 +1319,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
 
       {/* Main Reading View */}
       {selectedBook ? (
-        <main className="flex-1 flex flex-col h-full overflow-hidden bg-oled-bg relative">
+        <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-oled-bg relative">
           {/* Top Reader Controls Header */}
           <header className="flex flex-wrap items-center justify-between gap-2 px-4 md:px-6 py-2.5 bg-oled-panel border-b border-oled-border z-20">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -1155,40 +1400,38 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                 </button>
               </div>
 
-              {/* 3-Way Page Navigation Mode Switcher (PDF / EPUB) */}
-              {(selectedBook.type === 'pdf' || selectedBook.type === 'epub') && (
-                <div
-                  className="flex items-center gap-0.5 bg-oled-card p-1 rounded-xl border border-oled-border"
-                  title="Page Navigation Mode (also configurable in Settings)"
-                >
-                  {(
-                    [
-                      { id: 'horizontal', label: 'Side', icon: ArrowLeftRight, title: 'Side Scrolling (Default)' },
-                      { id: 'vertical', label: 'Scroll', icon: ArrowUpDown, title: 'Scroll Down' },
-                      { id: 'floating', label: 'Bar', icon: PanelTop, title: 'Floating Top Bar' },
-                    ] as const
-                  ).map((opt) => {
-                    const Icon = opt.icon;
-                    const active = booksNavMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => handleSetBooksNavMode(opt.id)}
-                        className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition ${
-                          active
-                            ? 'bg-brand-500 text-white shadow-sm'
-                            : 'text-oled-muted hover:text-white'
-                        }`}
-                        title={opt.title}
-                      >
-                        <Icon className="w-3 h-3" />
-                        <span className="hidden xl:inline">{opt.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+              {/* 3-Way Page Navigation Mode Switcher (PDF / EPUB / MD / TXT) */}
+              <div
+                className="flex items-center gap-0.5 bg-oled-card p-1 rounded-xl border border-oled-border"
+                title="Page Navigation Mode (Side Scrolling, Scroll Down, or Floating Bar)"
+              >
+                {(
+                  [
+                    { id: 'horizontal', label: 'Side', icon: ArrowLeftRight, title: 'Side Scrolling (Swipe left & right)' },
+                    { id: 'vertical', label: 'Scroll', icon: ArrowUpDown, title: 'Scroll Down (Continuous up/down)' },
+                    { id: 'floating', label: 'Bar', icon: PanelTop, title: 'Floating Top Bar (Back / Forward)' },
+                  ] as const
+                ).map((opt) => {
+                  const Icon = opt.icon;
+                  const active = booksNavMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => handleSetBooksNavMode(opt.id)}
+                      className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold transition ${
+                        active
+                          ? 'bg-brand-500 text-white shadow-sm'
+                          : 'text-oled-muted hover:text-oled-text'
+                      }`}
+                      title={opt.title}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
 
               {/* Font scaling control */}
               <div className="hidden sm:flex items-center gap-1.5 bg-oled-card px-2.5 py-1 rounded-xl border border-oled-border text-xs text-oled-muted">
@@ -1262,7 +1505,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
           </header>
 
           {/* Reader Body + Optional TOC + Side Capture Drawer */}
-          <div className="flex-1 flex overflow-hidden relative">
+          <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden relative">
             {/* Table of Contents Slide-In Drawer */}
             {isTocOpen && (
               <aside className="w-64 bg-oled-panel border-r border-oled-border flex flex-col h-full z-20 flex-shrink-0 animate-in slide-in-from-left duration-150">
@@ -1387,15 +1630,14 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
               onScroll={handleScroll}
               onMouseUp={handleCaptureSelection}
               onTouchEnd={handleCaptureSelection}
-              className={`ebook-reader-surface ${surfaceThemeClass} flex-1 overflow-y-auto p-6 md:p-10 transition-colors duration-200 selection:bg-brand-500/40 select-text`}
-              style={{ fontSize: `${fontSize}px` }}
+              className={`ebook-reader-surface ${surfaceThemeClass} flex-1 min-w-0 h-full overflow-y-auto overflow-x-hidden p-4 sm:p-6 md:p-10 transition-colors duration-200 selection:bg-brand-500/40 select-text`}
+              style={{ fontSize: `${fontSize}px`, WebkitOverflowScrolling: 'touch' }}
             >
               <div
                 className={
-                  (selectedBook.type === 'pdf' || selectedBook.type === 'epub') &&
                   booksNavMode === 'horizontal'
-                    ? 'w-full max-w-5xl mx-auto'
-                    : 'max-w-3xl mx-auto'
+                    ? 'w-full min-w-0 max-w-5xl mx-auto'
+                    : 'w-full min-w-0 max-w-3xl mx-auto'
                 }
               >
                 {/* 1. PDF Reader */}
@@ -1562,28 +1804,55 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                                 });
                               }
                             }}
-                            className="flex flex-row overflow-x-auto snap-x snap-mandatory gap-6 pb-6 scroll-smooth"
+                            onWheel={(e) => {
+                              const strip = epubHorizontalStripRef.current;
+                              if (!strip || parsedEpub.chapters.length <= 1) return;
+                              if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && Math.abs(e.deltaY) > 0) {
+                                const slide = (e.target as HTMLElement | null)?.closest(
+                                  '[data-epub-slide]'
+                                ) as HTMLElement | null;
+                                const slideCanScrollY = slide
+                                  ? slide.scrollHeight > slide.clientHeight + 6
+                                  : false;
+                                const atTop = !slide || slide.scrollTop <= 0;
+                                const atBottom =
+                                  !slide || slide.scrollTop + slide.clientHeight >= slide.scrollHeight - 4;
+                                if (!slideCanScrollY || (e.deltaY < 0 && atTop) || (e.deltaY > 0 && atBottom)) {
+                                  const canLeft = strip.scrollLeft > 0;
+                                  const canRight =
+                                    strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 2;
+                                  if ((e.deltaY < 0 && canLeft) || (e.deltaY > 0 && canRight)) {
+                                    strip.scrollLeft += e.deltaY;
+                                  }
+                                }
+                              }
+                            }}
+                            style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-x pan-y' }}
+                            className="w-full min-w-0 flex flex-row overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain gap-6 pb-4 scroll-smooth"
                           >
                             {parsedEpub.chapters.map((ch, idx) => (
                               <div
                                 key={`epub-h-${ch.id}-${idx}`}
+                                data-epub-slide="true"
                                 ref={(el) => {
                                   if (el) epubChapterRefs.current.set(idx, el);
                                   else epubChapterRefs.current.delete(idx);
                                 }}
-                                className="w-full max-w-3xl flex-shrink-0 snap-center px-2 sm:px-6"
+                                className="w-full flex-shrink-0 snap-center px-2 sm:px-6 max-h-[calc(100vh-14rem)] overflow-y-auto"
                               >
-                                <div className="pb-4 mb-5 border-b border-current/15">
-                                  <span className="text-[11px] uppercase tracking-wider font-mono opacity-60 block">
-                                    Chapter {idx + 1} of {parsedEpub.chapters.length}
-                                  </span>
-                                  <h1 className="text-xl font-bold mt-0.5">{ch.title}</h1>
+                                <div className="max-w-3xl mx-auto">
+                                  <div className="pb-4 mb-5 border-b border-current/15">
+                                    <span className="text-[11px] uppercase tracking-wider font-mono opacity-60 block">
+                                      Chapter {idx + 1} of {parsedEpub.chapters.length}
+                                    </span>
+                                    <h1 className="text-xl font-bold mt-0.5">{ch.title}</h1>
+                                  </div>
+                                  <article
+                                    onClick={handleEpubContainerClick}
+                                    className="epub-prose leading-relaxed font-serif"
+                                    dangerouslySetInnerHTML={{ __html: ch.html }}
+                                  />
                                 </div>
-                                <article
-                                  onClick={handleEpubContainerClick}
-                                  className="epub-prose leading-relaxed font-serif"
-                                  dangerouslySetInnerHTML={{ __html: ch.html }}
-                                />
                               </div>
                             ))}
                           </div>
@@ -1597,16 +1866,6 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                               ref={(el) => {
                                 if (el) epubChapterRefs.current.set(idx, el as HTMLDivElement);
                                 else epubChapterRefs.current.delete(idx);
-                              }}
-                              onMouseEnter={() => {
-                                if (selectedBook && selectedBook.currentPage !== idx + 1) {
-                                  const total = parsedEpub.chapters.length;
-                                  updateBookProgressState(selectedBook.id, {
-                                    currentPage: idx + 1,
-                                    totalPages: total,
-                                    progress: Math.round(((idx + 1) / total) * 100),
-                                  });
-                                }
                               }}
                               className="pb-8 border-b border-current/15 last:border-b-0"
                             >
@@ -1631,22 +1890,208 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                   </div>
                 )}
 
-                {/* 3. Markdown Reader */}
-                {selectedBook.type === 'md' && (
-                  <article className="leading-relaxed font-sans">
-                    <MarkdownWithMath content={selectedBook.contentOrData} />
-                  </article>
-                )}
+                {/* 3 & 4. Markdown / Plain Text Reader (Supports Side Scrolling, Scroll Down, & Floating Top Bar) */}
+                {(selectedBook.type === 'md' || selectedBook.type === 'txt') && (
+                  <div className="space-y-4 relative w-full min-w-0">
+                    {booksNavMode === 'floating' ? (
+                      <>
+                        {/* Mode 3: Adaptive High-Contrast Floating Top Bar */}
+                        <div className="sticky top-2 z-30 flex justify-center pointer-events-none">
+                          <div
+                            className={`pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-md border text-xs shadow-2xl select-none ${
+                              readerTheme === 'dark'
+                                ? 'floating-nav-bar-light'
+                                : 'floating-nav-bar-dark'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              disabled={activeTextPageIdx <= 0}
+                              onClick={() => handleJumpToPageOrChapter(activeTextPageIdx, 0)}
+                              className="flex items-center gap-0.5 px-2.5 py-1 rounded-full disabled:opacity-35 font-semibold transition"
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                              <span>Back</span>
+                            </button>
+                            <span className="px-2.5 border-x nav-bar-divider font-mono text-[11px] font-semibold">
+                              Page {activeTextPageIdx + 1} / {Math.max(1, textBookPages.length)}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={activeTextPageIdx >= textBookPages.length - 1}
+                              onClick={() => handleJumpToPageOrChapter(activeTextPageIdx + 2, 0)}
+                              className="flex items-center gap-0.5 px-2.5 py-1 rounded-full disabled:opacity-35 font-semibold transition"
+                            >
+                              <span>Forward</span>
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
 
-                {/* 4. Formatted Plain Text Reader */}
-                {selectedBook.type === 'txt' && (
-                  <article className="leading-relaxed font-serif space-y-5">
-                    {plainTextParagraphs.map((para, idx) => (
-                      <p key={idx} className="leading-[1.8] whitespace-pre-wrap">
-                        {para}
-                      </p>
-                    ))}
-                  </article>
+                        {textBookPages[activeTextPageIdx] && (
+                          selectedBook.type === 'md' ? (
+                            <article className="leading-relaxed font-sans">
+                              <MarkdownWithMath content={textBookPages[activeTextPageIdx].content} />
+                            </article>
+                          ) : (
+                            <article className="leading-relaxed font-serif space-y-5">
+                              {formatPlainTextParagraphs(textBookPages[activeTextPageIdx].content).map(
+                                (para, idx) => (
+                                  <p key={idx} className="leading-[1.8] whitespace-pre-wrap">
+                                    {para}
+                                  </p>
+                                )
+                              )}
+                            </article>
+                          )
+                        )}
+                      </>
+                    ) : booksNavMode === 'horizontal' ? (
+                      <div className="space-y-3 w-full min-w-0">
+                        {textBookPages.length > 1 && (
+                          <div className="flex justify-center">
+                            <div
+                              className={`inline-flex items-center gap-2 px-3 py-1 rounded-full border text-[11px] font-semibold shadow-md select-none ${
+                                readerTheme === 'dark'
+                                  ? 'floating-nav-bar-light'
+                                  : 'floating-nav-bar-dark'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                disabled={activeTextPageIdx <= 0}
+                                onClick={() => handleJumpToPageOrChapter(activeTextPageIdx, 0)}
+                                className="p-0.5 rounded disabled:opacity-30 transition"
+                              >
+                                <ChevronLeft className="w-3.5 h-3.5" />
+                              </button>
+                              <span className="font-mono">
+                                Side Scroll · Page {activeTextPageIdx + 1} / {textBookPages.length}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={activeTextPageIdx >= textBookPages.length - 1}
+                                onClick={() => handleJumpToPageOrChapter(activeTextPageIdx + 2, 0)}
+                                className="p-0.5 rounded disabled:opacity-30 transition"
+                              >
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div
+                          ref={textHorizontalStripRef}
+                          onScroll={() => {
+                            if (Date.now() - textProgrammaticScrollRef.current < 450) return;
+                            const strip = textHorizontalStripRef.current;
+                            if (!strip || !selectedBook) return;
+                            const stripRect = strip.getBoundingClientRect();
+                            const cx = stripRect.left + stripRect.width / 2;
+                            let bestIdx = activeTextPageIdx;
+                            let bestDist = Infinity;
+                            textSectionRefs.current.forEach((el, idx) => {
+                              const r = el.getBoundingClientRect();
+                              const d = Math.abs(r.left + r.width / 2 - cx);
+                              if (d < bestDist) {
+                                bestDist = d;
+                                bestIdx = idx;
+                              }
+                            });
+                            if (bestIdx + 1 !== (selectedBook.currentPage || 1)) {
+                              const total = Math.max(1, textBookPages.length);
+                              updateBookProgressState(selectedBook.id, {
+                                currentPage: bestIdx + 1,
+                                totalPages: total,
+                                progress: Math.round(((bestIdx + 1) / total) * 100),
+                              });
+                            }
+                          }}
+                          onWheel={(e) => {
+                            const strip = textHorizontalStripRef.current;
+                            if (!strip || textBookPages.length <= 1) return;
+                            if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && Math.abs(e.deltaY) > 0) {
+                              const slide = (e.target as HTMLElement | null)?.closest(
+                                '[data-text-slide]'
+                              ) as HTMLElement | null;
+                              const slideCanScrollY = slide
+                                ? slide.scrollHeight > slide.clientHeight + 6
+                                : false;
+                              const atTop = !slide || slide.scrollTop <= 0;
+                              const atBottom =
+                                !slide || slide.scrollTop + slide.clientHeight >= slide.scrollHeight - 4;
+                              if (!slideCanScrollY || (e.deltaY < 0 && atTop) || (e.deltaY > 0 && atBottom)) {
+                                const canLeft = strip.scrollLeft > 0;
+                                const canRight =
+                                  strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 2;
+                                if ((e.deltaY < 0 && canLeft) || (e.deltaY > 0 && canRight)) {
+                                  strip.scrollLeft += e.deltaY;
+                                }
+                              }
+                            }
+                          }}
+                          style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-x pan-y' }}
+                          className="w-full min-w-0 flex flex-row overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain gap-6 pb-4 scroll-smooth"
+                        >
+                          {textBookPages.map((sec, idx) => (
+                            <div
+                              key={`txt-h-${sec.id}`}
+                              data-text-slide="true"
+                              ref={(el) => {
+                                if (el) textSectionRefs.current.set(idx, el);
+                                else textSectionRefs.current.delete(idx);
+                              }}
+                              className="w-full flex-shrink-0 snap-center px-2 sm:px-6 max-h-[calc(100vh-14rem)] overflow-y-auto"
+                            >
+                              <div className="max-w-3xl mx-auto">
+                                {selectedBook.type === 'md' ? (
+                                  <article className="leading-relaxed font-sans">
+                                    <MarkdownWithMath content={sec.content} />
+                                  </article>
+                                ) : (
+                                  <article className="leading-relaxed font-serif space-y-5">
+                                    {formatPlainTextParagraphs(sec.content).map((para, pIdx) => (
+                                      <p key={pIdx} className="leading-[1.8] whitespace-pre-wrap">
+                                        {para}
+                                      </p>
+                                    ))}
+                                  </article>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      /* Mode 2: Continuous Scroll Down */
+                      <div className="space-y-10 pb-12">
+                        {textBookPages.map((sec, idx) => (
+                          <section
+                            key={`txt-v-${sec.id}`}
+                            ref={(el) => {
+                              if (el) textSectionRefs.current.set(idx, el as HTMLDivElement);
+                              else textSectionRefs.current.delete(idx);
+                            }}
+                            className="pb-6 border-b border-current/15 last:border-b-0"
+                          >
+                            {selectedBook.type === 'md' ? (
+                              <article className="leading-relaxed font-sans">
+                                <MarkdownWithMath content={sec.content} />
+                              </article>
+                            ) : (
+                              <article className="leading-relaxed font-serif space-y-5">
+                                {formatPlainTextParagraphs(sec.content).map((para, pIdx) => (
+                                  <p key={pIdx} className="leading-[1.8] whitespace-pre-wrap">
+                                    {para}
+                                  </p>
+                                ))}
+                              </article>
+                            )}
+                          </section>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
