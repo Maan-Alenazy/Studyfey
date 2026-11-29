@@ -1,167 +1,143 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Search, FileText, Sparkles, X, CornerDownLeft, AlignLeft } from 'lucide-react';
-import { db } from '../db';
-import type { FeynmanSession, Note } from '../types';
-
-export interface SearchMatch {
-  id: string;
-  kind: 'notebook-title' | 'text-block' | 'feynman-node';
-  targetId: string;
-  title: string;
-  subtitle: string;
-  badge: string;
-}
+import React, { useState, useEffect, useMemo, useRef, useDeferredValue } from 'react';
+import {
+  BookOpen,
+  CornerDownLeft,
+  FileText,
+  Layers,
+  Search,
+  Sigma,
+  X,
+} from 'lucide-react';
+import {
+  buildHighlightSegments,
+  loadVaultSearchIndex,
+  searchVaultIndex,
+  type VaultSearchCategory,
+  type VaultSearchIndex,
+  type VaultSearchResult,
+} from '../utils/vaultSearch';
 
 interface GlobalSearchPaletteProps {
   isOpen: boolean;
   onClose: () => void;
-  onJumpToNote: (noteId: string) => void;
-  onJumpToFeynmanSession: (sessionId: string) => void;
+  onJumpToNote: (noteId: string, pageNumber?: number) => void;
+  onJumpToDeck: (deckId: string) => void;
+  onJumpToBook: (bookId: string, pageNumber?: number) => void;
 }
 
-function getEffectiveTag(session: FeynmanSession): 'Clear' | 'Fuzzy' | 'Gap' {
-  if (
-    session.masteryTag === 'Clear' ||
-    session.masteryTag === 'Fuzzy' ||
-    session.masteryTag === 'Gap'
-  ) {
-    return session.masteryTag;
-  }
-  if (session.status === 'mastered') return 'Clear';
-  if (session.status === 'reviewed') return 'Fuzzy';
-  return 'Gap';
-}
+const HighlightedText: React.FC<{ text: string; query: string }> = ({
+  text,
+  query,
+}) => {
+  const parts = useMemo(() => buildHighlightSegments(text, query), [text, query]);
+  return (
+    <>
+      {parts.map((part, idx) =>
+        part.isMatch ? (
+          <mark
+            key={idx}
+            className="bg-brand-500/35 text-white rounded px-0.5 font-semibold"
+          >
+            {part.text}
+          </mark>
+        ) : (
+          <React.Fragment key={idx}>{part.text}</React.Fragment>
+        )
+      )}
+    </>
+  );
+};
 
 export const GlobalSearchPalette: React.FC<GlobalSearchPaletteProps> = ({
   isOpen,
   onClose,
   onJumpToNote,
-  onJumpToFeynmanSession,
+  onJumpToDeck,
+  onJumpToBook,
 }) => {
   const [query, setQuery] = useState('');
-  const [notes, setNotes] = useState<Note[]>([]);
-  const [sessions, setSessions] = useState<FeynmanSession[]>([]);
+  const deferredQuery = useDeferredValue(query);
+  const [activeFilter, setActiveFilter] = useState<'all' | VaultSearchCategory>('all');
+  const [index, setIndex] = useState<VaultSearchIndex | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setQuery('');
+    setActiveFilter('all');
     setSelectedIndex(0);
 
     let cancelled = false;
-    Promise.all([db.notes.toArray(), db.feynmanSessions.toArray()])
-      .then(([allNotes, allSessions]) => {
-        if (cancelled) return;
-        setNotes(allNotes);
-        setSessions(allSessions);
+    setIsLoading(true);
+    loadVaultSearchIndex()
+      .then((loaded) => {
+        if (!cancelled) {
+          setIndex(loaded);
+          setIsLoading(false);
+        }
       })
-      .catch((err) => console.warn('Search load failed:', err));
+      .catch((err) => {
+        console.warn('Global vault search index failed:', err);
+        if (!cancelled) setIsLoading(false);
+      });
 
-    const t = setTimeout(() => inputRef.current?.focus(), 20);
+    const t = window.setTimeout(() => inputRef.current?.focus(), 20);
     return () => {
       cancelled = true;
-      clearTimeout(t);
+      window.clearTimeout(t);
     };
   }, [isOpen]);
 
-  const results = useMemo<SearchMatch[]>(() => {
-    const q = query.trim().toLowerCase();
-    const matches: SearchMatch[] = [];
+  const grouped = useMemo(() => {
+    if (!index) {
+      return { notes: [], flashcards: [], books: [], flat: [] };
+    }
+    return searchVaultIndex(index, deferredQuery);
+  }, [index, deferredQuery]);
 
-    if (!q) {
-      // Show recent notebooks and Feynman nodes for instant 1-tap navigation
-      for (const note of notes.slice(0, 5)) {
-        matches.push({
-          id: `note-title-${note.id}`,
-          kind: 'notebook-title',
-          targetId: note.id,
-          title: note.title || 'Untitled Note',
-          subtitle: `${note.content.split(/\r?\n/).filter((l) => l.trim()).length} text blocks`,
-          badge: 'Notebook',
-        });
-      }
-      for (const sess of sessions.slice(0, 5)) {
-        matches.push({
-          id: `feynman-${sess.id}`,
-          kind: 'feynman-node',
-          targetId: sess.id,
-          title: sess.conceptName || 'Untitled Concept',
-          subtitle: `Feynman Node • ${getEffectiveTag(sess)}`,
-          badge: getEffectiveTag(sess),
-        });
-      }
-      return matches;
+  const visibleGroups = useMemo(() => {
+    const groups: Array<{
+      key: VaultSearchCategory;
+      label: string;
+      items: VaultSearchResult[];
+    }> = [];
+
+    if ((activeFilter === 'all' || activeFilter === 'notes') && grouped.notes.length > 0) {
+      groups.push({ key: 'notes', label: 'Notes', items: grouped.notes });
+    }
+    if (
+      (activeFilter === 'all' || activeFilter === 'flashcards') &&
+      grouped.flashcards.length > 0
+    ) {
+      groups.push({ key: 'flashcards', label: 'Flashcards', items: grouped.flashcards });
+    }
+    if ((activeFilter === 'all' || activeFilter === 'books') && grouped.books.length > 0) {
+      groups.push({ key: 'books', label: 'Books', items: grouped.books });
     }
 
-    // 1. Notebook titles
-    for (const note of notes) {
-      const title = note.title || 'Untitled Note';
-      if (title.toLowerCase().includes(q)) {
-        matches.push({
-          id: `note-title-${note.id}`,
-          kind: 'notebook-title',
-          targetId: note.id,
-          title,
-          subtitle: 'Notebook page title match',
-          badge: 'Notebook',
-        });
-      }
+    return groups;
+  }, [grouped, activeFilter]);
 
-      // 2. Typed text blocks inside the notebook (up to 3 matching blocks per note)
-      const blocks = note.content
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
-
-      let blockHits = 0;
-      for (let i = 0; i < blocks.length; i++) {
-        const block = blocks[i];
-        if (block.toLowerCase().includes(q)) {
-          matches.push({
-            id: `note-block-${note.id}-${i}`,
-            kind: 'text-block',
-            targetId: note.id,
-            title: block.replace(/^#+\s*/, '').slice(0, 90),
-            subtitle: `In "${title}"`,
-            badge: 'Text Block',
-          });
-          blockHits++;
-          if (blockHits >= 3) break;
-        }
-      }
-    }
-
-    // 3. Feynman node titles
-    for (const sess of sessions) {
-      const name = sess.conceptName || 'Untitled Concept';
-      if (name.toLowerCase().includes(q)) {
-        const tag = getEffectiveTag(sess);
-        matches.push({
-          id: `feynman-${sess.id}`,
-          kind: 'feynman-node',
-          targetId: sess.id,
-          title: name,
-          subtitle: `Feynman Studio Node (${sess.confusionPoints?.length || 0} gaps)`,
-          badge: tag,
-        });
-      }
-    }
-
-    return matches.slice(0, 24);
-  }, [query, notes, sessions]);
+  const flatVisible = useMemo(
+    () => visibleGroups.flatMap((g) => g.items),
+    [visibleGroups]
+  );
 
   useEffect(() => {
     setSelectedIndex(0);
-  }, [query]);
+  }, [deferredQuery, activeFilter]);
 
   if (!isOpen) return null;
 
-  const activateMatch = (match: SearchMatch) => {
-    if (match.kind === 'feynman-node') {
-      onJumpToFeynmanSession(match.targetId);
-    } else {
-      onJumpToNote(match.targetId);
+  const activateMatch = (match: VaultSearchResult) => {
+    if (match.category === 'notes' && match.noteId) {
+      onJumpToNote(match.noteId, match.pageNumber);
+    } else if (match.category === 'flashcards' && match.deckId) {
+      onJumpToDeck(match.deckId);
+    } else if (match.category === 'books' && match.bookId) {
+      onJumpToBook(match.bookId, match.pageNumber);
     }
     onClose();
   };
@@ -172,40 +148,45 @@ export const GlobalSearchPalette: React.FC<GlobalSearchPaletteProps> = ({
       onClose();
       return;
     }
-    if (results.length === 0) return;
+    if (flatVisible.length === 0) return;
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedIndex((prev) => (prev + 1) % results.length);
+      setSelectedIndex((prev) => (prev + 1) % flatVisible.length);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setSelectedIndex((prev) => (prev - 1 + results.length) % results.length);
+      setSelectedIndex((prev) => (prev - 1 + flatVisible.length) % flatVisible.length);
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      const chosen = results[selectedIndex];
+      const chosen = flatVisible[selectedIndex];
       if (chosen) activateMatch(chosen);
     }
   };
 
+  const totalCount =
+    grouped.notes.length + grouped.flashcards.length + grouped.books.length;
+
+  let runningFlatIndex = -1;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-16 sm:pt-20 px-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-150"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-12 sm:pt-16 px-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-150"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[75vh]"
+        className="w-full max-w-2xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[80vh]"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
         {/* Search Input Header */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-oled-border bg-oled-card/60">
+        <div className="flex items-center gap-3 px-4 py-3.5 border-b border-oled-border bg-oled-card/60">
           <Search className="w-4 h-4 text-brand-400 flex-shrink-0" />
           <input
             ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search notebook titles, typed text blocks, or Feynman nodes..."
+            placeholder="Search notes, KaTeX formulas, tags, flashcards, decks, or books..."
             className="flex-1 bg-transparent text-sm text-white placeholder-oled-muted focus:outline-none"
           />
           {query && (
@@ -227,79 +208,154 @@ export const GlobalSearchPalette: React.FC<GlobalSearchPaletteProps> = ({
           </button>
         </div>
 
-        {/* Instant Results List */}
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {results.map((item, idx) => {
-            const isSelected = idx === selectedIndex;
+        {/* Category Filter Tabs */}
+        <div className="flex items-center gap-1.5 px-4 py-2 border-b border-oled-border bg-oled-bg/40 overflow-x-auto">
+          {(
+            [
+              { id: 'all', label: 'All', count: totalCount },
+              { id: 'notes', label: 'Notes', count: grouped.notes.length },
+              { id: 'flashcards', label: 'Flashcards', count: grouped.flashcards.length },
+              { id: 'books', label: 'Books', count: grouped.books.length },
+            ] as Array<{ id: 'all' | VaultSearchCategory; label: string; count: number }>
+          ).map((tab) => {
+            const active = activeFilter === tab.id;
             return (
               <button
-                key={item.id}
+                key={tab.id}
                 type="button"
-                onClick={() => activateMatch(item)}
-                onMouseEnter={() => setSelectedIndex(idx)}
-                className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl text-left transition ${
-                  isSelected
-                    ? 'bg-brand-500/15 border border-brand-500/35 text-white'
-                    : 'border border-transparent hover:bg-oled-hover text-zinc-300'
+                onClick={() => setActiveFilter(tab.id)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 transition flex-shrink-0 ${
+                  active
+                    ? 'bg-brand-500/20 border border-brand-500/40 text-brand-300'
+                    : 'border border-transparent text-oled-muted hover:text-white hover:bg-oled-hover'
                 }`}
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div
-                    className={`w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 ${
-                      item.kind === 'feynman-node'
-                        ? 'bg-accent-500/15 text-accent-300'
-                        : item.kind === 'text-block'
-                        ? 'bg-zinc-800 text-zinc-300'
-                        : 'bg-brand-500/15 text-brand-300'
-                    }`}
-                  >
-                    {item.kind === 'feynman-node' ? (
-                      <Sparkles className="w-3.5 h-3.5" />
-                    ) : item.kind === 'text-block' ? (
-                      <AlignLeft className="w-3.5 h-3.5" />
-                    ) : (
-                      <FileText className="w-3.5 h-3.5" />
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-white truncate">{item.title}</p>
-                    <p className="text-[11px] text-oled-muted truncate">{item.subtitle}</p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 flex-shrink-0">
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                      item.badge === 'Clear'
-                        ? 'bg-emerald-500/15 text-emerald-300'
-                        : item.badge === 'Fuzzy'
-                        ? 'bg-amber-500/15 text-amber-300'
-                        : item.badge === 'Gap'
-                        ? 'bg-red-500/15 text-red-300'
-                        : item.badge === 'Text Block'
-                        ? 'bg-zinc-800 text-zinc-300'
-                        : 'bg-brand-500/15 text-brand-300'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                  {isSelected && <CornerDownLeft className="w-3.5 h-3.5 text-brand-400" />}
-                </div>
+                <span>{tab.label}</span>
+                <span className="text-[10px] font-mono opacity-75">{tab.count}</span>
               </button>
             );
           })}
+        </div>
 
-          {results.length === 0 && (
+        {/* Grouped Results List */}
+        <div className="flex-1 overflow-y-auto p-2.5 space-y-3">
+          {isLoading && !index ? (
             <div className="py-10 text-center text-xs text-oled-muted">
-              No notebooks, text blocks, or Feynman nodes match "{query}".
+              Indexing local vault...
+            </div>
+          ) : (
+            visibleGroups.map((group) => (
+              <div key={group.key} className="space-y-1">
+                <div className="px-2.5 py-1 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-oled-muted">
+                  <span className="flex items-center gap-1.5">
+                    {group.key === 'notes' ? (
+                      <FileText className="w-3 h-3 text-brand-400" />
+                    ) : group.key === 'flashcards' ? (
+                      <Layers className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <BookOpen className="w-3 h-3 text-accent-400" />
+                    )}
+                    <span>{group.label}</span>
+                  </span>
+                  <span className="font-mono">{group.items.length}</span>
+                </div>
+
+                {group.items.map((item) => {
+                  runningFlatIndex += 1;
+                  const itemFlatIdx = runningFlatIndex;
+                  const isSelected = itemFlatIdx === selectedIndex;
+
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => activateMatch(item)}
+                      onMouseEnter={() => setSelectedIndex(itemFlatIdx)}
+                      className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl text-left transition ${
+                        isSelected
+                          ? 'bg-brand-500/15 border border-brand-500/35 text-white'
+                          : 'border border-transparent hover:bg-oled-hover text-zinc-300'
+                      }`}
+                    >
+                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                        <div
+                          className={`w-7 h-7 mt-0.5 rounded-lg flex items-center justify-center flex-shrink-0 ${
+                            item.category === 'notes'
+                              ? item.badge === 'KaTeX'
+                                ? 'bg-amber-500/15 text-amber-300'
+                                : 'bg-brand-500/15 text-brand-300'
+                              : item.category === 'flashcards'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-accent-500/15 text-accent-300'
+                          }`}
+                        >
+                          {item.category === 'notes' ? (
+                            item.badge === 'KaTeX' ? (
+                              <Sigma className="w-3.5 h-3.5" />
+                            ) : (
+                              <FileText className="w-3.5 h-3.5" />
+                            )
+                          ) : item.category === 'flashcards' ? (
+                            <Layers className="w-3.5 h-3.5" />
+                          ) : (
+                            <BookOpen className="w-3.5 h-3.5" />
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-white truncate">
+                            <HighlightedText text={item.title} query={deferredQuery} />
+                          </p>
+                          {item.snippet && (
+                            <p className="text-[11px] text-zinc-300/90 line-clamp-2 mt-0.5 leading-snug">
+                              <HighlightedText text={item.snippet} query={deferredQuery} />
+                            </p>
+                          )}
+                          <p className="text-[10px] text-oled-muted truncate mt-0.5">
+                            <HighlightedText text={item.subtitle} query={deferredQuery} />
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-shrink-0">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold max-w-[110px] truncate ${
+                            item.category === 'notes'
+                              ? 'bg-brand-500/15 text-brand-300'
+                              : item.category === 'flashcards'
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-accent-500/15 text-accent-300'
+                          }`}
+                        >
+                          {item.badge}
+                        </span>
+                        {isSelected && (
+                          <CornerDownLeft className="w-3.5 h-3.5 text-brand-400" />
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ))
+          )}
+
+          {!isLoading && flatVisible.length === 0 && (
+            <div className="py-12 text-center space-y-1">
+              <p className="text-xs font-semibold text-zinc-300">
+                No notes, flashcards, or books match "{query}".
+              </p>
+              <p className="text-[11px] text-oled-muted">
+                Try searching a title, KaTeX symbol, tag, deck name, or book highlight.
+              </p>
             </div>
           )}
         </div>
 
         {/* Footer Hints */}
         <div className="px-4 py-2 border-t border-oled-border bg-oled-bg/60 flex items-center justify-between text-[10px] text-oled-muted">
-          <span>Notebooks • Typed Text Blocks • Feynman Nodes</span>
-          <span className="font-mono">↑↓ Navigate • Enter Jump</span>
+          <span>Notes • Flashcards • Books &amp; Docs</span>
+          <span className="font-mono">↑↓ Navigate • Enter Open • Ctrl+K</span>
         </div>
       </div>
     </div>

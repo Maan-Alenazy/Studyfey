@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import type { MascotCelebrationReason, WorkspaceTab } from './types';
+import type {
+  FlashcardImportSummary,
+  FlashcardSourceRef,
+  ImportDestinationChoice,
+  MascotCelebrationReason,
+  QuickCardDraft,
+  WorkspaceTab,
+} from './types';
 import {
   exportEmergencyAndResetDatabase,
   runStartupMigration,
@@ -7,8 +14,17 @@ import {
 import { NavigationRail } from './components/NavigationRail';
 import { PomodoroTimer } from './components/PomodoroTimer';
 import { GlobalSearchPalette } from './components/GlobalSearchPalette';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { CommandGuideModal } from './components/CommandGuideModal';
 import { StudyMascot, type MascotReaction } from './components/StudyMascot';
 import { WorkspaceRecorderControl } from './components/WorkspaceRecorderControl';
+import {
+  FlashcardImportSummaryModal,
+  ImportDestinationModal,
+} from './components/ImportDestinationModal';
+import { QuickFlashcardModal } from './components/QuickFlashcardModal';
+import { db } from './db';
+import type { Note } from './types';
 import { FilesWorkspace } from './workspaces/FilesWorkspace';
 import { MindWorkspace } from './workspaces/MindWorkspace';
 import { BooksWorkspace } from './workspaces/BooksWorkspace';
@@ -26,16 +42,29 @@ import {
   AlertTriangle,
   RotateCcw,
   Trash2,
+  Upload,
   X,
+  Loader2,
 } from 'lucide-react';
-import { importExternalStudyFile } from './utils/fileExport';
+import {
+  getFileExtension,
+  IMPORT_FILE_ACCEPT,
+  importFileWithDestination,
+  isFlashcardOnlyExtension,
+  validateImportFile,
+} from './utils/fileExport';
 import {
   cleanupIncomingNativeFile,
   consumePendingNativeImports,
   fetchIncomingNativeFile,
   isAndroidNativeBridgeAvailable,
+  openNativeFilePicker,
   type IncomingNativeFileMeta,
 } from './utils/nativeBridge';
+import {
+  maybeRunScheduledAutoBackup,
+  VAULT_RESTORED_EVENT,
+} from './utils/vaultBackup';
 
 export const App: React.FC = () => {
   // Hash-based routing for 100% reliable local, Vercel, and Capacitor file:// WebView operation
@@ -50,16 +79,25 @@ export const App: React.FC = () => {
   // Cross-workspace navigation payload states
   const [targetNoteId, setTargetNoteId] = useState<string | undefined>(undefined);
   const [targetBookId, setTargetBookId] = useState<string | undefined>(undefined);
+  const [targetBookPage, setTargetBookPage] = useState<number | undefined>(undefined);
   const [targetDeckId, setTargetDeckId] = useState<string | undefined>(undefined);
+  const [autoStartStudyToken, setAutoStartStudyToken] = useState<number>(0);
   const [targetFeynmanSessionId, setTargetFeynmanSessionId] = useState<string | undefined>(undefined);
+
+  // Bidirectional Notes <-> Flashcards quick-create & source jump-back state
+  const [quickCardDraft, setQuickCardDraft] = useState<QuickCardDraft | null>(null);
+  const [pendingJumpSourceRef, setPendingJumpSourceRef] = useState<FlashcardSourceRef | null>(null);
 
   // Active notebook ID & attachment refresh tick for workspace screen recorder
   const [activeNoteId, setActiveNoteId] = useState<string | undefined>(undefined);
   const [attachmentRefreshTick, setAttachmentRefreshTick] = useState(0);
   const workspaceContainerRef = useRef<HTMLElement | null>(null);
 
-  // Global in-memory search palette (Ctrl+K & header search bar)
+  // Global in-memory search palette (Ctrl+K), Command Palette (Ctrl+P), and Commands Guide
   const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+  const [isCommandGuideOpen, setIsCommandGuideOpen] = useState(false);
+  const [activeNoteObj, setActiveNoteObj] = useState<Note | null>(null);
 
   // Celebratory mascot reaction state
   const [mascotReaction, setMascotReaction] = useState<MascotReaction | null>(null);
@@ -91,23 +129,207 @@ export const App: React.FC = () => {
   // Persistent storage protection status
   const [isStorageProtected, setIsStorageProtected] = useState<boolean | null>(null);
 
-  // Incoming file import banner ("Open with StudyFey" / "Share to StudyFey")
+  // Incoming file import & flashcard feedback banner
   const [incomingToast, setIncomingToast] = useState<{
     text: string;
     type: 'success' | 'error';
+    actionLabel?: string;
+    onAction?: () => void;
   } | null>(null);
   const incomingToastTimerRef = useRef<number | null>(null);
   const processedIncomingIdsRef = useRef<Set<string>>(new Set());
 
-  const showIncomingToast = useCallback((text: string, type: 'success' | 'error') => {
-    if (incomingToastTimerRef.current) {
-      window.clearTimeout(incomingToastTimerRef.current);
+  // Unified Import Destination Modal state
+  const [pendingImport, setPendingImport] = useState<{
+    file: File;
+    folderId?: string | null;
+    defaultDestination: 'notes' | 'books' | 'flashcards';
+  } | null>(null);
+  const [isImportingFile, setIsImportingFile] = useState(false);
+  const [isAutoImportingFlashcards, setIsAutoImportingFlashcards] = useState<string | null>(null);
+  const [flashcardImportSummary, setFlashcardImportSummary] =
+    useState<FlashcardImportSummary | null>(null);
+  const globalImportInputRef = useRef<HTMLInputElement | null>(null);
+
+  const showIncomingToast = useCallback(
+    (
+      text: string,
+      type: 'success' | 'error',
+      action?: { label: string; onClick: () => void }
+    ) => {
+      if (incomingToastTimerRef.current) {
+        window.clearTimeout(incomingToastTimerRef.current);
+      }
+      setIncomingToast({
+        text,
+        type,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      });
+      incomingToastTimerRef.current = window.setTimeout(() => {
+        setIncomingToast(null);
+      }, 5000);
+    },
+    []
+  );
+
+  const handleRequestImportFile = useCallback(
+    async (
+      file: File,
+      context?: { folderId?: string | null; defaultDestination?: 'notes' | 'books' | 'flashcards' }
+    ) => {
+      const check = validateImportFile(file, { allowBackup: true });
+      if (!check.valid) {
+        showIncomingToast(
+          check.error ||
+            'Unsupported file type. Supported formats: APKG, COLPKG, TSV, CSV, PDF, EPUB, TXT, MD, JSON.',
+          'error'
+        );
+        return;
+      }
+
+      const ext = getFileExtension(file.name);
+      // .fey backups restore directly without asking a destination
+      if (ext === 'fey') {
+        try {
+          const result = await importFileWithDestination(
+            file,
+            { destination: 'notes', alsoKeepInBooks: false },
+            { folderId: context?.folderId ?? null, allowBackup: true }
+          );
+          setAttachmentRefreshTick((t) => t + 1);
+          if (result.note) {
+            setTargetNoteId(result.note.id);
+            setActiveNoteId(result.note.id);
+            setCurrentTab('files');
+            window.location.hash = '#/files';
+          }
+          showIncomingToast(result.message, 'success');
+        } catch (err) {
+          showIncomingToast(`Import failed: ${(err as Error).message}`, 'error');
+        }
+        return;
+      }
+
+      // Flashcard-only formats (.apkg, .colpkg, .tsv): auto-unpack straight into Flashcards
+      if (isFlashcardOnlyExtension(ext)) {
+        setIsAutoImportingFlashcards(file.name);
+        try {
+          const result = await importFileWithDestination(
+            file,
+            { destination: 'flashcards', alsoKeepInBooks: false },
+            { folderId: context?.folderId ?? null, allowBackup: true }
+          );
+          setAttachmentRefreshTick((t) => t + 1);
+          if (result.flashcards) {
+            const summary = result.flashcards;
+            setFlashcardImportSummary(summary);
+            showIncomingToast(result.message, 'success', {
+              label: 'Study Deck Now',
+              onClick: () => {
+                setTargetDeckId(summary.deckId);
+                setAutoStartStudyToken(Date.now());
+                setCurrentTab('cards');
+                window.location.hash = '#/cards';
+                setFlashcardImportSummary(null);
+              },
+            });
+          } else {
+            showIncomingToast(result.message, 'success');
+          }
+        } catch (err) {
+          showIncomingToast(`Flashcard import failed: ${(err as Error).message}`, 'error');
+        } finally {
+          setIsAutoImportingFlashcards(null);
+        }
+        return;
+      }
+
+      setPendingImport({
+        file,
+        folderId: context?.folderId ?? null,
+        defaultDestination: context?.defaultDestination ?? 'notes',
+      });
+    },
+    [showIncomingToast]
+  );
+
+  const handleConfirmImportDestination = async (choice: ImportDestinationChoice) => {
+    if (!pendingImport || isImportingFile) return;
+    setIsImportingFile(true);
+    try {
+      const result = await importFileWithDestination(pendingImport.file, choice, {
+        folderId: pendingImport.folderId ?? null,
+        allowBackup: true,
+      });
+      setAttachmentRefreshTick((t) => t + 1);
+
+      if (choice.destination === 'flashcards' && result.flashcards) {
+        const summary = result.flashcards;
+        setPendingImport(null);
+        setFlashcardImportSummary(summary);
+        showIncomingToast(result.message, 'success', {
+          label: 'Study Deck Now',
+          onClick: () => {
+            setTargetDeckId(summary.deckId);
+            setAutoStartStudyToken(Date.now());
+            setCurrentTab('cards');
+            window.location.hash = '#/cards';
+            setFlashcardImportSummary(null);
+          },
+        });
+        return;
+      }
+
+      if (choice.destination === 'books' && result.book) {
+        setTargetBookId(result.book.id);
+        setCurrentTab('books');
+        window.location.hash = '#/books';
+      } else if (result.note) {
+        setTargetNoteId(result.note.id);
+        setActiveNoteId(result.note.id);
+        setCurrentTab('files');
+        window.location.hash = '#/files';
+      } else if (result.book) {
+        setTargetBookId(result.book.id);
+        setCurrentTab('books');
+        window.location.hash = '#/books';
+      }
+
+      showIncomingToast(result.message, 'success');
+      setPendingImport(null);
+    } catch (err) {
+      showIncomingToast(`Import failed: ${(err as Error).message}`, 'error');
+    } finally {
+      setIsImportingFile(false);
     }
-    setIncomingToast({ text, type });
-    incomingToastTimerRef.current = window.setTimeout(() => {
-      setIncomingToast(null);
-    }, 5000);
-  }, []);
+  };
+
+  const triggerGlobalImport = async () => {
+    const defaultDest: 'notes' | 'books' | 'flashcards' =
+      currentTab === 'cards' ? 'flashcards' : currentTab === 'books' ? 'books' : 'notes';
+    if (isAndroidNativeBridgeAvailable()) {
+      try {
+        const picked = await openNativeFilePicker(IMPORT_FILE_ACCEPT);
+        if (picked) {
+          await handleRequestImportFile(picked, { defaultDestination: defaultDest });
+        }
+      } catch (err) {
+        showIncomingToast(`Import failed: ${(err as Error).message}`, 'error');
+      }
+      return;
+    }
+    globalImportInputRef.current?.click();
+  };
+
+  const handleGlobalImportFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const defaultDest: 'notes' | 'books' | 'flashcards' =
+      currentTab === 'cards' ? 'flashcards' : currentTab === 'books' ? 'books' : 'notes';
+    void handleRequestImportFile(file, { defaultDestination: defaultDest });
+  };
 
   const triggerMascotCelebration = useCallback(
     (reason: MascotCelebrationReason, title: string, message: string) => {
@@ -190,11 +412,16 @@ export const App: React.FC = () => {
     };
     window.addEventListener('hashchange', handleHashChange);
 
-    // 3. Global Ctrl+K / Cmd+K instant search shortcut
+    // 3. Global Ctrl+K (Vault Search) and Ctrl+P (Obsidian Command Palette) shortcuts
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setIsCommandPaletteOpen(false);
         setIsSearchOpen((prev) => !prev);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setIsSearchOpen(false);
+        setIsCommandPaletteOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', handleGlobalKeyDown);
@@ -215,6 +442,61 @@ export const App: React.FC = () => {
     };
   }, [runBootSequence]);
 
+  // Keep activeNoteObj synced for Ctrl+P heading outline navigation
+  useEffect(() => {
+    if (!activeNoteId || bootState !== 'ready') {
+      setActiveNoteObj(null);
+      return;
+    }
+    let cancelled = false;
+    db.notes
+      .get(activeNoteId)
+      .then((n) => {
+        if (!cancelled) setActiveNoteObj(n ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNoteId, bootState, isCommandPaletteOpen]);
+
+  // Automatic Rolling Local Backups (On App Close / Every 24 Hours) + Vault Restore Refresh
+  useEffect(() => {
+    if (bootState !== 'ready') return;
+
+    // 1. Check on startup if >= 24h elapsed since last rolling backup
+    void maybeRunScheduledAutoBackup('startup');
+
+    // 2. Periodic hourly check for 24-hour rolling backup window
+    const intervalId = window.setInterval(() => {
+      void maybeRunScheduledAutoBackup('interval');
+    }, 60 * 60 * 1000);
+
+    // 3. Trigger rolling backup cleanly when app moves to background or closes
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        void maybeRunScheduledAutoBackup('visibility');
+      }
+    };
+    const handlePageHide = () => {
+      void maybeRunScheduledAutoBackup('visibility');
+    };
+    const handleVaultRestored = () => {
+      setAttachmentRefreshTick((t) => t + 1);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener(VAULT_RESTORED_EVENT, handleVaultRestored);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener(VAULT_RESTORED_EVENT, handleVaultRestored);
+    };
+  }, [bootState]);
+
   // Process incoming files opened via Android "Open with StudyFey" or "Share to StudyFey"
   useEffect(() => {
     const processIncomingMeta = async (meta: IncomingNativeFileMeta) => {
@@ -222,19 +504,7 @@ export const App: React.FC = () => {
       processedIncomingIdsRef.current.add(meta.id);
       try {
         const file = await fetchIncomingNativeFile(meta);
-        const result = await importExternalStudyFile(file, { allowBackup: true });
-        setAttachmentRefreshTick((t) => t + 1);
-        if (result.book) {
-          setTargetBookId(result.book.id);
-          setCurrentTab('books');
-          window.location.hash = '#/books';
-        } else if (result.note) {
-          setTargetNoteId(result.note.id);
-          setActiveNoteId(result.note.id);
-          setCurrentTab('files');
-          window.location.hash = '#/files';
-        }
-        showIncomingToast(result.message, 'success');
+        await handleRequestImportFile(file, { defaultDestination: 'notes' });
       } catch (err) {
         showIncomingToast(
           `Could not import "${meta.name}": ${(err as Error).message}`,
@@ -274,7 +544,7 @@ export const App: React.FC = () => {
     return () => {
       window.removeEventListener('studyfey-incoming-file', handleIncomingEvent);
     };
-  }, [showIncomingToast]);
+  }, [handleRequestImportFile, showIncomingToast]);
 
   // Sync theme to document element
   useEffect(() => {
@@ -293,9 +563,23 @@ export const App: React.FC = () => {
   };
 
   // Cross-workspace jumps
-  const handleNavigateToNote = (noteId: string) => {
+  const handleNavigateToNote = (noteId: string, pageNumber?: number) => {
     setTargetNoteId(noteId);
     setActiveNoteId(noteId);
+    if (pageNumber && pageNumber >= 1) {
+      setPendingJumpSourceRef({
+        noteId,
+        noteTitle: '',
+        pageNumber,
+      });
+    }
+    handleSelectTab('files');
+  };
+
+  const handleJumpToNoteSource = (sourceRef: FlashcardSourceRef) => {
+    setTargetNoteId(sourceRef.noteId);
+    setActiveNoteId(sourceRef.noteId);
+    setPendingJumpSourceRef({ ...sourceRef });
     handleSelectTab('files');
   };
 
@@ -316,8 +600,9 @@ export const App: React.FC = () => {
     handleSelectTab('cards');
   };
 
-  const handleNavigateToBook = (bookId: string) => {
+  const handleNavigateToBook = (bookId: string, pageNumber?: number) => {
     setTargetBookId(bookId);
+    setTargetBookPage(pageNumber);
     handleSelectTab('books');
   };
 
@@ -444,7 +729,7 @@ export const App: React.FC = () => {
                 : currentTab === 'books'
                 ? 'Digital Textbook Reader'
                 : currentTab === 'cards'
-                ? 'SM-2 Spaced Repetition'
+                ? 'FSRS Spaced Repetition'
                 : currentTab === 'tasks'
                 ? 'Study Kanban Board'
                 : currentTab === 'settings'
@@ -453,24 +738,44 @@ export const App: React.FC = () => {
             </span>
           </div>
 
-          {/* Instant In-Memory Search Bar Trigger (Ctrl+K) */}
+          {/* Instant Global Vault Search Bar Trigger (Ctrl+K / Cmd+K) */}
           <button
             type="button"
             onClick={() => setIsSearchOpen(true)}
             className="hidden sm:flex items-center justify-between gap-3 w-56 md:w-72 px-3 py-1 rounded-xl bg-oled-card border border-oled-border hover:border-brand-500/50 text-xs text-oled-muted hover:text-zinc-200 transition"
-            title="Search notebooks, typed text blocks & Feynman nodes (Ctrl+K)"
+            title="Global Vault Search: Notes, Flashcards & Books (Ctrl+K / Cmd+K)"
           >
             <span className="flex items-center gap-2 truncate">
               <Search className="w-3.5 h-3.5 text-brand-400 flex-shrink-0" />
-              <span className="truncate">Search notes &amp; Feynman...</span>
+              <span className="truncate">Search notes, cards, books...</span>
             </span>
             <kbd className="px-1.5 py-0.5 rounded bg-oled-bg border border-oled-border text-[10px] font-mono text-zinc-400">
               Ctrl+K
             </kbd>
           </button>
 
-          {/* Right Header Utilities: Mobile Search, Workspace Recorder, Focus Timer, Mascot */}
+          {/* Right Header Utilities: Global Import, Mobile Search, Workspace Recorder, Focus Timer, Mascot */}
           <div className="flex items-center gap-2">
+            {/* Hidden global file import input */}
+            <input
+              ref={globalImportInputRef}
+              type="file"
+              accept={IMPORT_FILE_ACCEPT}
+              onChange={handleGlobalImportFileChange}
+              className="sr-only"
+            />
+
+            {/* Main Import Button (Smart 3-Way Router + Direct Anki .apkg/.tsv Import) */}
+            <button
+              type="button"
+              onClick={() => void triggerGlobalImport()}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-brand-500/15 border border-brand-500/30 hover:bg-brand-500/25 text-brand-300 text-xs font-semibold transition"
+              title="Import Anki (.apkg/.colpkg), TSV, CSV, PDF, EPUB, TXT, MD, or JSON into Notes, Books, or Flashcards"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Import</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setIsSearchOpen(true)}
@@ -533,6 +838,15 @@ export const App: React.FC = () => {
           ref={workspaceContainerRef}
           className="flex-1 h-[calc(100vh-3rem)] overflow-hidden relative"
         >
+          {isAutoImportingFlashcards && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-4 py-2 rounded-xl border bg-oled-panel/95 border-brand-500/40 text-brand-200 shadow-2xl text-xs font-semibold max-w-[90vw]">
+              <Loader2 className="w-4 h-4 text-brand-400 animate-spin flex-shrink-0" />
+              <span className="truncate">
+                Unpacking "{isAutoImportingFlashcards}" offline into FSRS Flashcards...
+              </span>
+            </div>
+          )}
+
           {incomingToast && (
             <div
               className={`absolute top-3 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2 rounded-xl border shadow-2xl text-xs font-medium max-w-[90vw] ${
@@ -547,6 +861,18 @@ export const App: React.FC = () => {
                 <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
               )}
               <span className="truncate">{incomingToast.text}</span>
+              {incomingToast.actionLabel && incomingToast.onAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    incomingToast.onAction?.();
+                    setIncomingToast(null);
+                  }}
+                  className="px-2 py-0.5 rounded-lg bg-brand-500/25 hover:bg-brand-500/40 text-brand-200 font-semibold flex-shrink-0 transition"
+                >
+                  {incomingToast.actionLabel}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setIncomingToast(null)}
@@ -564,6 +890,11 @@ export const App: React.FC = () => {
               onNavigateToCards={handleNavigateToCards}
               onNavigateToBook={handleNavigateToBook}
               onActiveNoteChange={setActiveNoteId}
+              onRequestImportFile={handleRequestImportFile}
+              onCreateFlashcard={setQuickCardDraft}
+              onOpenCommandGuide={() => setIsCommandGuideOpen(true)}
+              jumpSourceRef={pendingJumpSourceRef}
+              onJumpHandled={() => setPendingJumpSourceRef(null)}
               attachmentRefreshTick={attachmentRefreshTick}
             />
           )}
@@ -578,17 +909,24 @@ export const App: React.FC = () => {
           {currentTab === 'books' && (
             <BooksWorkspace
               initialBookId={targetBookId}
+              initialBookPage={targetBookPage}
+              refreshTick={attachmentRefreshTick}
               onNavigateToCards={handleNavigateToCards}
               onNavigateToNotes={handleNavigateToNote}
               onNavigateToFeynmanSession={handleNavigateToFeynmanSession}
+              onRequestImportFile={handleRequestImportFile}
             />
           )}
 
           {currentTab === 'cards' && (
             <CardsWorkspace
               initialDeckId={targetDeckId}
+              autoStartStudyToken={autoStartStudyToken}
+              refreshTick={attachmentRefreshTick}
               onNavigateToNote={handleNavigateToNote}
+              onJumpToNoteSource={handleJumpToNoteSource}
               onNavigateToFeynmanSession={handleNavigateToFeynmanSession}
+              onRequestImportFile={handleRequestImportFile}
               onDueQueueComplete={(deckTitle, count) =>
                 triggerMascotCelebration(
                   'sm2_due_done',
@@ -633,17 +971,83 @@ export const App: React.FC = () => {
               onStorageProtectedChange={setIsStorageProtected}
               onNavigateToNote={handleNavigateToNote}
               onNavigateToBook={handleNavigateToBook}
+              onRequestImportFile={handleRequestImportFile}
+              onOpenCommandGuide={() => setIsCommandGuideOpen(true)}
             />
           )}
         </main>
       </div>
 
-      {/* Global In-Memory Search Palette (Ctrl+K) */}
+      {/* Instant Global Vault Search Modal (Ctrl+K / Cmd+K) */}
       <GlobalSearchPalette
         isOpen={isSearchOpen}
         onClose={() => setIsSearchOpen(false)}
         onJumpToNote={handleNavigateToNote}
-        onJumpToFeynmanSession={handleNavigateToFeynmanSession}
+        onJumpToDeck={handleNavigateToCards}
+        onJumpToBook={handleNavigateToBook}
+      />
+
+      {/* Obsidian-Style Command Palette Modal (Ctrl+P / Cmd+P) */}
+      <CommandPaletteModal
+        isOpen={isCommandPaletteOpen}
+        activeTab={currentTab}
+        activeNote={activeNoteObj}
+        onClose={() => setIsCommandPaletteOpen(false)}
+        onSwitchTab={handleSelectTab}
+        onOpenGlobalSearch={() => setIsSearchOpen(true)}
+        onOpenCommandGuide={() => setIsCommandGuideOpen(true)}
+      />
+
+      {/* Searchable Commands & Shortcuts Reference Modal */}
+      <CommandGuideModal
+        isOpen={isCommandGuideOpen}
+        onClose={() => setIsCommandGuideOpen(false)}
+      />
+
+      {/* Unified 3-Way Smart Import Destination Chooser Modal ("Notes" vs "Books" vs "Flashcards") */}
+      <ImportDestinationModal
+        file={pendingImport?.file ?? null}
+        defaultDestination={pendingImport?.defaultDestination ?? 'notes'}
+        isImporting={isImportingFile}
+        onCancel={() => {
+          if (!isImportingFile) setPendingImport(null);
+        }}
+        onConfirm={(choice) => void handleConfirmImportDestination(choice)}
+      />
+
+      {/* Flashcard Import Summary Modal (with "Study Deck Now" CTA) */}
+      <FlashcardImportSummaryModal
+        summary={flashcardImportSummary}
+        onClose={() => setFlashcardImportSummary(null)}
+        onStudyNow={(deckId) => {
+          setTargetDeckId(deckId);
+          setAutoStartStudyToken(Date.now());
+          handleSelectTab('cards');
+          setFlashcardImportSummary(null);
+        }}
+        onViewDeck={(deckId) => {
+          setTargetDeckId(deckId);
+          handleSelectTab('cards');
+          setFlashcardImportSummary(null);
+        }}
+      />
+
+      {/* Quick-Create Flashcard Modal (from Notes selection / Lasso / Clip Region) */}
+      <QuickFlashcardModal
+        draft={quickCardDraft}
+        onClose={() => setQuickCardDraft(null)}
+        onSaved={(card, deckTitle) => {
+          setAttachmentRefreshTick((t) => t + 1);
+          setQuickCardDraft(null);
+          showIncomingToast(
+            `Flashcard added to "${deckTitle}" with source jump-back link.`,
+            'success',
+            {
+              label: 'Open Cards',
+              onClick: () => handleNavigateToCards(card.deckId),
+            }
+          );
+        }}
       />
     </div>
   );

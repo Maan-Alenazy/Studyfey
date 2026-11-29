@@ -11,21 +11,28 @@ import {
   CircleDot,
   Sparkles,
   Check,
+  LayoutTemplate,
+  Trash2,
 } from 'lucide-react';
 import type {
   NoteCanvasMode,
   NotePageBackground,
   NotePageSize,
   NotePaperType,
+  NoteTemplate,
 } from '../types';
 import {
   loadNoteDefaults,
   PAGE_DIMENSIONS,
   saveNoteDefaults,
 } from '../utils/noteDefaults';
+import { getPaperThemeDefinition, normalizePaperTheme, PAPER_THEME_LIST } from '../utils/paperThemes';
+import { deleteTemplate, listTemplates } from '../db/mediaAndTemplatesDb';
 
 export interface NewNoteConfig {
   title: string;
+  content?: string;
+  templateId?: string;
   canvasMode: NoteCanvasMode;
   paperType: NotePaperType;
   pageSize: NotePageSize;
@@ -56,6 +63,9 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
   const [openInMode, setOpenInMode] = useState<'stylus' | 'split'>(defaultOpenIn);
   const [saveAsDefault, setSaveAsDefault] = useState<boolean>(false);
 
+  const [templates, setTemplates] = useState<NoteTemplate[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+
   useEffect(() => {
     if (!isOpen) return;
     const defaults = loadNoteDefaults();
@@ -67,9 +77,45 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
     setPageCount(defaults.initialPageCount || 1);
     setOpenInMode(defaultOpenIn);
     setSaveAsDefault(false);
+    setSelectedTemplateId(null);
+
+    listTemplates()
+      .then((list) => setTemplates(list))
+      .catch((err) => console.warn('Failed to load note templates:', err));
   }, [isOpen, defaultOpenIn]);
 
   if (!isOpen) return null;
+
+  const selectedTemplate = selectedTemplateId
+    ? templates.find((t) => t.id === selectedTemplateId) || null
+    : null;
+
+  const handlePickTemplate = (tpl: NoteTemplate | null) => {
+    if (!tpl) {
+      setSelectedTemplateId(null);
+      return;
+    }
+    setSelectedTemplateId(tpl.id);
+    setCanvasMode(tpl.canvasMode);
+    setPaperType(tpl.paperType);
+    setPageSize(tpl.pageSize);
+    setPageBackground(tpl.pageBackground);
+    setPageCount(Math.max(1, tpl.pageCount || 1));
+    setOpenInMode(tpl.defaultOpenIn || 'split');
+  };
+
+  const handleDeleteCustomTemplate = async (
+    tplId: string,
+    e: React.MouseEvent
+  ) => {
+    e.stopPropagation();
+    if (!window.confirm('Delete this saved custom template?')) return;
+    await deleteTemplate(tplId);
+    setTemplates((prev) => prev.filter((t) => t.id !== tplId));
+    if (selectedTemplateId === tplId) {
+      setSelectedTemplateId(null);
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -82,8 +128,15 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
         initialPageCount: pageCount,
       });
     }
+    const resolvedTitle = title.trim() || selectedTemplate?.name || 'Untitled Note';
+    const resolvedContent = selectedTemplate
+      ? selectedTemplate.content.replace(/\{\{TITLE\}\}/g, resolvedTitle)
+      : undefined;
+
     onCreate({
-      title: title.trim() || 'Untitled Note',
+      title: resolvedTitle,
+      content: resolvedContent,
+      templateId: selectedTemplate?.id,
       canvasMode,
       paperType,
       pageSize,
@@ -105,15 +158,7 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
     { id: 'blank', label: 'Blank', icon: Square },
   ];
 
-  const toneOptions: Array<{
-    id: NotePageBackground;
-    label: string;
-    swatchClass: string;
-  }> = [
-    { id: 'dark', label: 'OLED Dark', swatchClass: 'bg-[#111116] border-zinc-600' },
-    { id: 'paper', label: 'White Paper', swatchClass: 'bg-white border-zinc-300' },
-    { id: 'cream', label: 'Warm Cream', swatchClass: 'bg-[#fbf5e6] border-amber-300' },
-  ];
+  const activePaperThemeId = normalizePaperTheme(pageBackground);
 
   return (
     <div
@@ -123,7 +168,7 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden text-oled-text flex flex-col max-h-[92vh]"
+        className="w-full max-w-2xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden text-oled-text flex flex-col max-h-[92vh]"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-oled-border">
@@ -134,7 +179,7 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
             <div>
               <h2 className="text-base font-bold text-white">Create New Note</h2>
               <p className="text-[11px] text-oled-muted">
-                Choose between structured pages (Notability / StarNote) or an Infinite Canvas
+                Start from a reusable template or customize paged / infinite canvas sheets
               </p>
             </div>
           </div>
@@ -150,6 +195,95 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
 
         {/* Body */}
         <div className="p-5 overflow-y-auto space-y-5">
+          {/* Template Picker */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted flex items-center gap-1.5">
+                <LayoutTemplate className="w-3.5 h-3.5 text-brand-400" />
+                <span>Template Picker</span>
+              </label>
+              {selectedTemplate && (
+                <button
+                  type="button"
+                  onClick={() => handlePickTemplate(null)}
+                  className="text-[11px] text-brand-300 hover:text-brand-200 underline"
+                >
+                  Reset to Blank
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {templates.map((tpl) => {
+                const active = selectedTemplateId === tpl.id;
+                const themeSpec = getPaperThemeDefinition(tpl.pageBackground);
+                return (
+                  <div
+                    key={tpl.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => handlePickTemplate(active ? null : tpl)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handlePickTemplate(active ? null : tpl);
+                      }
+                    }}
+                    className={`group relative p-3 rounded-xl border text-left cursor-pointer transition ${
+                      active
+                        ? 'bg-brand-500/15 border-brand-400 shadow-sm'
+                        : 'bg-oled-card border-oled-border hover:border-zinc-500'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="w-5 h-5 rounded-md border flex-shrink-0"
+                          style={{
+                            backgroundColor: themeSpec.fill,
+                            borderColor: themeSpec.border,
+                          }}
+                        />
+                        <span className="text-xs font-bold text-white truncate">{tpl.name}</span>
+                      </div>
+                      <div className="flex items-center gap-1 flex-shrink-0">
+                        {!tpl.isBuiltIn && (
+                          <button
+                            type="button"
+                            onClick={(e) => void handleDeleteCustomTemplate(tpl.id, e)}
+                            className="p-1 rounded text-zinc-500 hover:text-red-400 transition"
+                            title="Delete custom template"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                        {active && (
+                          <span className="w-4 h-4 rounded-full bg-brand-500 text-white flex items-center justify-center">
+                            <Check className="w-2.5 h-2.5" />
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-oled-muted mt-1 line-clamp-2 leading-snug">
+                      {tpl.description}
+                    </p>
+                    <div className="flex items-center gap-1.5 mt-2 text-[10px] font-mono text-zinc-400">
+                      <span className="px-1.5 py-0.5 rounded bg-oled-bg border border-oled-border capitalize">
+                        {tpl.paperType}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-oled-bg border border-oled-border">
+                        {themeSpec.label}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-oled-bg border border-oled-border">
+                        {tpl.isBuiltIn ? 'Built-in' : 'Custom'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Note Title */}
           <div>
             <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-1.5">
@@ -159,7 +293,11 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
               type="text"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. Organic Chemistry — Lecture 4"
+              placeholder={
+                selectedTemplate
+                  ? `e.g. ${selectedTemplate.name} — Week 3`
+                  : 'e.g. Organic Chemistry — Lecture 4'
+              }
               autoFocus
               className="w-full bg-oled-card border border-oled-border rounded-xl px-3.5 py-2.5 text-sm text-white placeholder-oled-muted focus:outline-none focus:border-brand-500 transition"
             />
@@ -267,6 +405,42 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
             </div>
           </div>
 
+          {/* Paper Theme (Dark / Light / Sepia — applies to both Paged & Infinite Notes) */}
+          <div>
+            <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-2">
+              Paper Theme
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              {PAPER_THEME_LIST.map((theme) => {
+                const active = activePaperThemeId === theme.id;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    onClick={() => setPageBackground(theme.storedValue)}
+                    className={`flex items-center gap-2.5 py-2.5 px-3 rounded-xl border text-xs font-semibold transition ${
+                      active
+                        ? 'bg-brand-500/15 border-brand-400 text-brand-300'
+                        : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
+                    }`}
+                  >
+                    <span
+                      className="w-6 h-6 rounded-lg border flex-shrink-0 shadow-inner"
+                      style={{
+                        backgroundColor: theme.fill,
+                        borderColor: theme.border,
+                      }}
+                    />
+                    <div className="text-left min-w-0">
+                      <div className="truncate">{theme.label}</div>
+                      <div className="text-[10px] font-mono opacity-65">{theme.fill}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Page Options (only shown when Paged mode is selected) */}
           {canvasMode === 'paged' && (
             <div className="p-3.5 rounded-2xl bg-oled-card/70 border border-oled-border space-y-4">
@@ -300,58 +474,29 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* Page Paper Tone */}
-                <div>
-                  <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-1.5">
-                    Page Tone
-                  </label>
-                  <div className="flex items-center gap-2">
-                    {toneOptions.map((tone) => {
-                      const active = pageBackground === tone.id;
-                      return (
-                        <button
-                          key={tone.id}
-                          type="button"
-                          onClick={() => setPageBackground(tone.id)}
-                          className={`flex-1 flex flex-col items-center gap-1 py-2 px-1.5 rounded-xl border text-[11px] font-medium transition ${
-                            active
-                              ? 'bg-brand-500/15 border-brand-400 text-brand-300'
-                              : 'bg-oled-bg border-oled-border text-oled-muted hover:text-white'
-                          }`}
-                        >
-                          <span className={`w-5 h-5 rounded-full border ${tone.swatchClass}`} />
-                          <span className="truncate">{tone.label.split(' ')[0]}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Initial Pages */}
-                <div>
-                  <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-1.5">
-                    Starting Pages
-                  </label>
-                  <div className="grid grid-cols-3 gap-2">
-                    {[1, 2, 4].map((count) => {
-                      const active = pageCount === count;
-                      return (
-                        <button
-                          key={count}
-                          type="button"
-                          onClick={() => setPageCount(count)}
-                          className={`py-2.5 rounded-xl border text-xs font-semibold transition ${
-                            active
-                              ? 'bg-brand-500/20 border-brand-400 text-brand-300'
-                              : 'bg-oled-bg border-oled-border text-oled-muted hover:text-white'
-                          }`}
-                        >
-                          {count} {count === 1 ? 'Page' : 'Pages'}
-                        </button>
-                      );
-                    })}
-                  </div>
+              {/* Initial Pages */}
+              <div>
+                <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-1.5">
+                  Starting Pages
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[1, 2, 4].map((count) => {
+                    const active = pageCount === count;
+                    return (
+                      <button
+                        key={count}
+                        type="button"
+                        onClick={() => setPageCount(count)}
+                        className={`py-2.5 rounded-xl border text-xs font-semibold transition ${
+                          active
+                            ? 'bg-brand-500/20 border-brand-400 text-brand-300'
+                            : 'bg-oled-bg border-oled-border text-oled-muted hover:text-white'
+                        }`}
+                      >
+                        {count} {count === 1 ? 'Page' : 'Pages'}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>

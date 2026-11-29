@@ -1,0 +1,520 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Note, QuickCardDraft } from '../types';
+import { SlashCommandDef } from '../utils/commandRegistry';
+import { filterSlashCommands } from '../components/SlashCommandMenu';
+import {
+  buildWikiAutocompleteItems,
+  WikiAutocompleteItem,
+} from '../components/WikiLinkAutocomplete';
+import { EmbedPromptMode } from '../components/EmbedPromptModal';
+import { ensureBlockIdAtLine } from '../utils/transclusion';
+import { NotePaletteDispatchDetail } from '../components/CommandPaletteModal';
+
+export interface SlashTriggerState {
+  startIndex: number;
+  query: string;
+}
+
+export interface WikiTriggerState {
+  startIndex: number;
+  isEmbed: boolean;
+  query: string;
+}
+
+interface UseNoteCommandsOptions {
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+  selectedNote: Note | null;
+  noteTitle: string;
+  noteContent: string;
+  notes: Note[];
+  setNoteContent: React.Dispatch<React.SetStateAction<string>>;
+  onUpdateOtherNote: (noteId: string, updatedContent: string) => Promise<void> | void;
+  onCreateFlashcard?: (draft: QuickCardDraft) => void;
+  onOpenCommandGuide?: () => void;
+  onPaletteModeChange?: (mode: 'split' | 'edit' | 'preview' | 'stylus') => void;
+  onPaletteNewNote?: () => void;
+  onPaletteToggleSidebar?: () => void;
+  onPaletteExport?: (format: 'md' | 'pdf') => void;
+}
+
+export function useNoteCommands({
+  textareaRef,
+  selectedNote,
+  noteTitle,
+  noteContent,
+  notes,
+  setNoteContent,
+  onUpdateOtherNote,
+  onCreateFlashcard,
+  onOpenCommandGuide,
+  onPaletteModeChange,
+  onPaletteNewNote,
+  onPaletteToggleSidebar,
+  onPaletteExport,
+}: UseNoteCommandsOptions) {
+  const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
+
+  const [wikiTrigger, setWikiTrigger] = useState<WikiTriggerState | null>(null);
+  const [wikiIndex, setWikiIndex] = useState(0);
+
+  const [embedModalMode, setEmbedModalMode] = useState<EmbedPromptMode | null>(null);
+  const [pendingInsertRange, setPendingInsertRange] = useState<{
+    start: number;
+    end: number;
+  } | null>(null);
+
+  // Close menus when switching notes
+  useEffect(() => {
+    setSlashTrigger(null);
+    setWikiTrigger(null);
+    setEmbedModalMode(null);
+  }, [selectedNote?.id]);
+
+  const detectTriggers = useCallback((value: string, caret: number) => {
+    const before = value.slice(0, caret);
+
+    // 1. Check for [[ or ![[ trigger (no closing ]] or newline)
+    const wikiMatch = before.match(/(!?)\[\[([^\[\]\n]*)$/);
+    if (wikiMatch && typeof wikiMatch.index === 'number') {
+      setWikiTrigger({
+        startIndex: wikiMatch.index,
+        isEmbed: wikiMatch[1] === '!',
+        query: wikiMatch[2],
+      });
+      setWikiIndex(0);
+      setSlashTrigger(null);
+      return;
+    }
+    setWikiTrigger(null);
+
+    // 2. Check for `/` slash command at start of line or after whitespace
+    const slashMatch = before.match(/(?:^|\s)(\/[^\s/]*)$/);
+    if (slashMatch && typeof slashMatch.index === 'number') {
+      const token = slashMatch[1];
+      const slashPos = caret - token.length;
+      setSlashTrigger({
+        startIndex: slashPos,
+        query: token.slice(1),
+      });
+      setSlashIndex(0);
+      return;
+    }
+    setSlashTrigger(null);
+  }, []);
+
+  const replaceRangeInContent = useCallback(
+    (start: number, end: number, insertion: string, cursorOffsetFromEnd = 0) => {
+      setNoteContent((prev) => {
+        const safeStart = Math.max(0, Math.min(start, prev.length));
+        const safeEnd = Math.max(safeStart, Math.min(end, prev.length));
+        return prev.slice(0, safeStart) + insertion + prev.slice(safeEnd);
+      });
+      const nextCaret = Math.max(0, start + insertion.length - cursorOffsetFromEnd);
+      window.setTimeout(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        ta.setSelectionRange(nextCaret, nextCaret);
+      }, 20);
+    },
+    [setNoteContent, textareaRef]
+  );
+
+  const insertAtCursorOrEnd = useCallback(
+    (insertion: string, cursorOffsetFromEnd = 0) => {
+      const ta = textareaRef.current;
+      if (ta) {
+        const start = ta.selectionStart ?? noteContent.length;
+        const end = ta.selectionEnd ?? start;
+        replaceRangeInContent(start, end, insertion, cursorOffsetFromEnd);
+      } else {
+        const prefix = noteContent.endsWith('\n') || !noteContent ? '' : '\n';
+        setNoteContent((prev) => `${prev}${prefix}${insertion}`);
+      }
+    },
+    [noteContent, replaceRangeInContent, setNoteContent, textareaRef]
+  );
+
+  const handleSelectSlashCommand = useCallback(
+    (cmd: SlashCommandDef) => {
+      const ta = textareaRef.current;
+      const caret = ta?.selectionStart ?? noteContent.length;
+      const start = slashTrigger ? slashTrigger.startIndex : caret;
+      setSlashTrigger(null);
+
+      if (cmd.actionType === 'insert' && cmd.template !== undefined) {
+        replaceRangeInContent(start, caret, cmd.template, cmd.cursorOffsetFromEnd ?? 0);
+        return;
+      }
+
+      if (cmd.actionType === 'transclude-picker') {
+        replaceRangeInContent(start, caret, '![[');
+        setWikiTrigger({ startIndex: start, isEmbed: true, query: '' });
+        setWikiIndex(0);
+        return;
+      }
+
+      if (
+        cmd.actionType === 'modal-web' ||
+        cmd.actionType === 'modal-video' ||
+        cmd.actionType === 'modal-image'
+      ) {
+        // Remove the typed /command right away and record insertion point
+        replaceRangeInContent(start, caret, '');
+        setPendingInsertRange({ start, end: start });
+        setEmbedModalMode(
+          cmd.actionType === 'modal-web'
+            ? 'web'
+            : cmd.actionType === 'modal-video'
+              ? 'video'
+              : 'image'
+        );
+        return;
+      }
+
+      if (cmd.actionType === 'flashcard') {
+        replaceRangeInContent(start, caret, '');
+        if (selectedNote && onCreateFlashcard) {
+          const lineStart = noteContent.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+          const lineEndIdx = noteContent.indexOf('\n', caret);
+          const lineEnd = lineEndIdx === -1 ? noteContent.length : lineEndIdx;
+          const currentLine = (
+            noteContent.slice(lineStart, start) + noteContent.slice(caret, lineEnd)
+          ).trim();
+          onCreateFlashcard({
+            text: currentLine || noteTitle || selectedNote.title,
+            sourceRef: {
+              noteId: selectedNote.id,
+              noteTitle: noteTitle || selectedNote.title,
+              kind: 'markdown',
+              excerpt: (currentLine || selectedNote.title).slice(0, 120),
+            },
+          });
+        }
+        return;
+      }
+
+      if (cmd.actionType === 'help') {
+        replaceRangeInContent(start, caret, '');
+        onOpenCommandGuide?.();
+      }
+    },
+    [
+      noteContent,
+      noteTitle,
+      onCreateFlashcard,
+      onOpenCommandGuide,
+      replaceRangeInContent,
+      selectedNote,
+      slashTrigger,
+      textareaRef,
+    ]
+  );
+
+  const handleSelectWikiItem = useCallback(
+    async (item: WikiAutocompleteItem) => {
+      if (!wikiTrigger) return;
+      const ta = textareaRef.current;
+      const caret = ta?.selectionStart ?? noteContent.length;
+      let insertValue = item.insertValue;
+
+      // Auto-generate ^block-id on source note if user picked a block without an ID
+      if (
+        item.kind === 'block' &&
+        item.targetNoteId &&
+        typeof item.targetLineIndex === 'number'
+      ) {
+        const target = notes.find((n) => n.id === item.targetNoteId);
+        if (target) {
+          const ensured = ensureBlockIdAtLine(target.content || '', item.targetLineIndex);
+          if (ensured.changed) {
+            await onUpdateOtherNote(target.id, ensured.updatedContent);
+          }
+          insertValue = `${target.title}#^${ensured.blockId}`;
+        }
+      }
+
+      const prefix = wikiTrigger.isEmbed ? '![[' : '[[';
+      const fullInsert = `${prefix}${insertValue}]]`;
+      const start = wikiTrigger.startIndex;
+      setWikiTrigger(null);
+      replaceRangeInContent(start, caret, fullInsert);
+    },
+    [wikiTrigger, textareaRef, noteContent.length, notes, onUpdateOtherNote, replaceRangeInContent]
+  );
+
+  const handleInsertEmbedDirective = useCallback(
+    (directive: string) => {
+      const range = pendingInsertRange;
+      setPendingInsertRange(null);
+      if (range) {
+        const needsLeadingNewline =
+          range.start > 0 && noteContent[range.start - 1] !== '\n';
+        const snippet = `${needsLeadingNewline ? '\n' : ''}${directive}\n`;
+        replaceRangeInContent(range.start, range.end, snippet);
+      } else {
+        insertAtCursorOrEnd(`\n${directive}\n`);
+      }
+    },
+    [pendingInsertRange, noteContent, replaceRangeInContent, insertAtCursorOrEnd]
+  );
+
+  const handlePinTimestampToNote = useCallback(
+    (formattedTime: string) => {
+      const chip = `[${formattedTime}] `;
+      insertAtCursorOrEnd(chip);
+    },
+    [insertAtCursorOrEnd]
+  );
+
+  const handleEditorChange = useCallback(
+    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+      let nextVal = e.target.value;
+      let caret = e.target.selectionStart ?? nextVal.length;
+
+      // Instant Markdown auto-shortcuts on Space at line start:
+      // `[] ` -> `- [ ] `
+      // `" ` -> `> `
+      // `>> ` -> collapsible `:::toggle ` block
+      const lineStart = nextVal.lastIndexOf('\n', Math.max(0, caret - 1)) + 1;
+      const lineBeforeCaret = nextVal.slice(lineStart, caret);
+
+      if (lineBeforeCaret === '[] ') {
+        const replacement = '- [ ] ';
+        nextVal = nextVal.slice(0, lineStart) + replacement + nextVal.slice(caret);
+        caret = lineStart + replacement.length;
+        setNoteContent(nextVal);
+        window.setTimeout(() => {
+          textareaRef.current?.setSelectionRange(caret, caret);
+        }, 0);
+        setSlashTrigger(null);
+        setWikiTrigger(null);
+        return;
+      }
+
+      if (lineBeforeCaret === '" ') {
+        const replacement = '> ';
+        nextVal = nextVal.slice(0, lineStart) + replacement + nextVal.slice(caret);
+        caret = lineStart + replacement.length;
+        setNoteContent(nextVal);
+        window.setTimeout(() => {
+          textareaRef.current?.setSelectionRange(caret, caret);
+        }, 0);
+        setSlashTrigger(null);
+        setWikiTrigger(null);
+        return;
+      }
+
+      if (lineBeforeCaret === '>> ') {
+        const replacement = ':::toggle Title\nHidden answer or details...\n:::\n';
+        nextVal = nextVal.slice(0, lineStart) + replacement + nextVal.slice(caret);
+        const selStart = lineStart + ':::toggle '.length;
+        const selEnd = selStart + 'Title'.length;
+        setNoteContent(nextVal);
+        window.setTimeout(() => {
+          textareaRef.current?.setSelectionRange(selStart, selEnd);
+        }, 0);
+        setSlashTrigger(null);
+        setWikiTrigger(null);
+        return;
+      }
+
+      setNoteContent(nextVal);
+      detectTriggers(nextVal, caret);
+    },
+    [detectTriggers, setNoteContent, textareaRef]
+  );
+
+  const handleEditorKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      // 1. Slash command keyboard navigation
+      if (slashTrigger) {
+        const items = filterSlashCommands(slashTrigger.query);
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setSlashTrigger(null);
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setSlashIndex((i) => (items.length ? (i + 1) % items.length : 0));
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setSlashIndex((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
+          return;
+        }
+        if (e.key === 'Enter' && items[slashIndex]) {
+          e.preventDefault();
+          handleSelectSlashCommand(items[slashIndex]);
+          return;
+        }
+      }
+
+      // 2. WikiLink / Transclusion autocomplete keyboard navigation
+      if (wikiTrigger) {
+        const items = buildWikiAutocompleteItems(notes, wikiTrigger.query, selectedNote?.id);
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setWikiTrigger(null);
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setWikiIndex((i) => (items.length ? (i + 1) % items.length : 0));
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setWikiIndex((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
+          return;
+        }
+        if (e.key === 'Enter' && items[wikiIndex]) {
+          e.preventDefault();
+          void handleSelectWikiItem(items[wikiIndex]);
+          return;
+        }
+      }
+
+      // 3. Auto-expand `$$` + Enter into KaTeX block
+      if (e.key === 'Enter' && !e.shiftKey) {
+        const ta = e.currentTarget;
+        const caret = ta.selectionStart ?? 0;
+        const lineStart = ta.value.lastIndexOf('\n', Math.max(0, caret - 1)) + 1;
+        const currentLine = ta.value.slice(lineStart, caret).trim();
+        if (currentLine === '$$') {
+          e.preventDefault();
+          replaceRangeInContent(lineStart, caret, '$$\n\n$$', 3);
+          return;
+        }
+      }
+    },
+    [
+      slashTrigger,
+      slashIndex,
+      handleSelectSlashCommand,
+      wikiTrigger,
+      notes,
+      selectedNote?.id,
+      wikiIndex,
+      handleSelectWikiItem,
+      replaceRangeInContent,
+    ]
+  );
+
+  // Listen for Obsidian Command Palette (Ctrl+P) actions targeting the Notes workspace
+  useEffect(() => {
+    const onPalette = (ev: Event) => {
+      const detail = (ev as CustomEvent<NotePaletteDispatchDetail>).detail;
+      if (!detail) return;
+
+      switch (detail.action) {
+        case 'embed-web':
+          setPendingInsertRange(null);
+          setEmbedModalMode('web');
+          break;
+        case 'embed-video':
+          setPendingInsertRange(null);
+          setEmbedModalMode('video');
+          break;
+        case 'embed-image':
+          setPendingInsertRange(null);
+          setEmbedModalMode('image');
+          break;
+        case 'embed-note': {
+          onPaletteModeChange?.('split');
+          const ta = textareaRef.current;
+          const start = ta?.selectionStart ?? noteContent.length;
+          replaceRangeInContent(start, start, '![[');
+          setWikiTrigger({ startIndex: start, isEmbed: true, query: '' });
+          setWikiIndex(0);
+          break;
+        }
+        case 'insert-toc':
+          insertAtCursorOrEnd('\n::toc\n');
+          break;
+        case 'insert-toggle':
+          insertAtCursorOrEnd(
+            '\n:::toggle Question or Toggle Title\nWrite hidden details or answer here...\n:::\n',
+            41
+          );
+          break;
+        case 'insert-callout':
+          insertAtCursorOrEnd(
+            '\n:::callout info Key Insight\nWrite your takeaway here...\n:::\n',
+            33
+          );
+          break;
+        case 'insert-math':
+          insertAtCursorOrEnd('\n$$\nE = mc^2\n$$\n', 5);
+          break;
+        case 'mode-split':
+          onPaletteModeChange?.('split');
+          break;
+        case 'mode-edit':
+          onPaletteModeChange?.('edit');
+          break;
+        case 'mode-preview':
+          onPaletteModeChange?.('preview');
+          break;
+        case 'mode-stylus':
+          onPaletteModeChange?.('stylus');
+          break;
+        case 'new-note':
+          onPaletteNewNote?.();
+          break;
+        case 'toggle-sidebar':
+          onPaletteToggleSidebar?.();
+          break;
+        case 'export-md':
+          onPaletteExport?.('md');
+          break;
+        case 'export-pdf':
+          onPaletteExport?.('pdf');
+          break;
+        case 'jump-heading':
+          if (selectedNote && detail.headingSlug) {
+            const el = document.getElementById(
+              `heading-${selectedNote.id}-${detail.headingSlug}`
+            );
+            el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+          break;
+      }
+    };
+
+    window.addEventListener('studyfey-note-palette-action', onPalette);
+    return () => window.removeEventListener('studyfey-note-palette-action', onPalette);
+  }, [
+    insertAtCursorOrEnd,
+    noteContent.length,
+    onPaletteExport,
+    onPaletteModeChange,
+    onPaletteNewNote,
+    onPaletteToggleSidebar,
+    replaceRangeInContent,
+    selectedNote,
+    textareaRef,
+  ]);
+
+  return {
+    slashTrigger,
+    slashIndex,
+    setSlashIndex,
+    closeSlashMenu: () => setSlashTrigger(null),
+    handleSelectSlashCommand,
+    wikiTrigger,
+    wikiIndex,
+    setWikiIndex,
+    closeWikiMenu: () => setWikiTrigger(null),
+    handleSelectWikiItem,
+    embedModalMode,
+    closeEmbedModal: () => setEmbedModalMode(null),
+    handleInsertEmbedDirective,
+    handlePinTimestampToNote,
+    handleEditorChange,
+    handleEditorKeyDown,
+  };
+}

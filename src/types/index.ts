@@ -29,7 +29,8 @@ export interface NoteAttachment {
 export type NotePaperType = 'grid' | 'lined' | 'dotted' | 'blank';
 export type NoteCanvasMode = 'infinite' | 'paged';
 export type NotePageSize = 'a4' | 'letter' | 'wide';
-export type NotePageBackground = 'dark' | 'paper' | 'cream';
+export type NotePageBackground = 'dark' | 'light' | 'sepia' | 'paper' | 'cream';
+export type NoteSourceFileType = 'pdf' | 'epub' | 'txt' | 'md' | 'json' | 'csv';
 
 export interface Note {
   id: string;
@@ -43,10 +44,85 @@ export interface Note {
   pageBackground?: NotePageBackground;
   tags: string[];
   linkedBookId?: string;
+  sourceBlobId?: string;
+  sourceFileType?: NoteSourceFileType;
+  sourceFileName?: string;
+  sourcePageCount?: number;
+  templateId?: string;
   hideTapeRegions?: HideTapeRegion[];
   attachments?: NoteAttachment[];
   createdAt: number;
   updatedAt: number;
+}
+
+export interface NoteTemplate {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+  paperType: NotePaperType;
+  pageBackground: NotePageBackground;
+  canvasMode: NoteCanvasMode;
+  pageSize: NotePageSize;
+  pageCount: number;
+  defaultOpenIn: 'stylus' | 'split';
+  isBuiltIn: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FileBlobRecord {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  blob: Blob;
+  createdAt: number;
+}
+
+export interface PageAnnotationRecord {
+  noteId: string;
+  pageNumber: number;
+  strokes: Stroke[];
+  typedNotes: string;
+  updatedAt: number;
+}
+
+export interface ImportDestinationChoice {
+  destination: 'notes' | 'books' | 'flashcards';
+  alsoKeepInBooks?: boolean;
+}
+
+export interface FlashcardMediaRecord {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  blob: Blob;
+  createdAt: number;
+}
+
+export interface SerializedFsrsCard {
+  due: number;
+  stability: number;
+  difficulty: number;
+  elapsed_days: number;
+  scheduled_days: number;
+  learning_steps: number;
+  reps: number;
+  lapses: number;
+  state: number; // 0 = New, 1 = Learning, 2 = Review, 3 = Relearning
+  last_review?: number;
+}
+
+export interface FlashcardImportSummary {
+  deckId: string;
+  deckTitle: string;
+  deckCount: number;
+  cardCount: number;
+  mediaCount: number;
+  sourceFileName: string;
+  usedAi?: boolean;
 }
 
 export type StrokeTool =
@@ -108,7 +184,8 @@ export interface Book {
   title: string;
   author?: string;
   type: 'pdf' | 'epub' | 'txt' | 'md';
-  contentOrData: string; // Base64 for PDF/EPUB or raw string for TXT/MD
+  contentOrData: string; // Legacy Base64 for PDF/EPUB or raw string for TXT/MD; empty when backed by blobId
+  blobId?: string; // Reference to FileBlobRecord in IndexedDB for large PDF/EPUB binaries
   fileSize: number;
   progress: number;
   currentPage: number;
@@ -126,6 +203,31 @@ export interface Deck {
   createdAt: number;
 }
 
+export interface FlashcardBoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FlashcardSourceRef {
+  noteId: string;
+  noteTitle: string;
+  pageNumber?: number;
+  scrollPercent?: number;
+  boundingBox?: FlashcardBoundingBox;
+  kind?: 'markdown' | 'stylus' | 'pdf' | 'epub';
+  excerpt?: string;
+}
+
+export interface QuickCardDraft {
+  text?: string;
+  imageDataUrl?: string;
+  sourceRef: FlashcardSourceRef;
+}
+
+export type BookNavMode = 'horizontal' | 'vertical' | 'floating';
+
 export interface Flashcard {
   id: string;
   deckId: string;
@@ -134,6 +236,12 @@ export interface Flashcard {
   feynmanNodeId?: string;
   front: string;
   back: string;
+  frontImageId?: string;
+  backImageId?: string;
+  frontImageDataUrl?: string; // Legacy fallback only; new images store Blobs referenced via frontImageId
+  backImageDataUrl?: string; // Legacy fallback only; new images store Blobs referenced via backImageId
+  sourceRef?: FlashcardSourceRef;
+  fsrs?: SerializedFsrsCard;
   interval: number;
   repetition: number;
   efactor: number;

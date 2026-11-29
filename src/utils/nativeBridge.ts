@@ -24,6 +24,10 @@ interface StudyFeyAndroidBridgeApi {
   appendExportChunk(token: string, base64Chunk: string): boolean;
   finishExport(token: string): boolean;
   cancelExport(token: string): void;
+  writeAutoBackupFile?(fileName: string, contentUtf8: string, maxKeep: number): string;
+  listAutoBackupFiles?(): string;
+  readAutoBackupFile?(fileName: string): string;
+  fetchUrlNative?(urlString: string, asBase64: boolean): string;
 }
 
 declare global {
@@ -248,4 +252,103 @@ export async function openNativeFilePicker(acceptCsv: string): Promise<File | nu
     cleanupIncomingNativeFile(pickedMeta.id);
   }
 }
+
+interface NativeHttpFetchResult {
+  ok: boolean;
+  status: number;
+  contentType?: string;
+  finalUrl?: string;
+  isBase64?: boolean;
+  body?: string;
+  error?: string;
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Fetches remote UTF-8 text (e.g. webpage HTML) via Android native bridge to avoid WebView CORS
+ * restrictions, falling back to browser fetch().
+ */
+export async function nativeFetchUrlText(url: string): Promise<{
+  text: string;
+  contentType: string;
+  finalUrl: string;
+}> {
+  if (
+    isAndroidNativeBridgeAvailable() &&
+    window.StudyFeyAndroid &&
+    typeof window.StudyFeyAndroid.fetchUrlNative === 'function'
+  ) {
+    const rawJson = window.StudyFeyAndroid.fetchUrlNative(url, false);
+    const parsed = JSON.parse(rawJson) as NativeHttpFetchResult;
+    if (!parsed.ok) {
+      throw new Error(parsed.error || `Request failed (HTTP ${parsed.status || 0}).`);
+    }
+    return {
+      text: parsed.body || '',
+      contentType: parsed.contentType || 'text/html',
+      finalUrl: parsed.finalUrl || url,
+    };
+  }
+
+  const response = await fetch(url, { mode: 'cors', credentials: 'omit' });
+  if (!response.ok) {
+    throw new Error(`Could not fetch page (HTTP ${response.status}).`);
+  }
+  const text = await response.text();
+  return {
+    text,
+    contentType: response.headers.get('content-type') || 'text/html',
+    finalUrl: response.url || url,
+  };
+}
+
+/**
+ * Fetches a remote binary resource (e.g. inline article image or direct .mp4/.webm video)
+ * via Android native bridge to avoid CORS, falling back to browser fetch().
+ */
+export async function nativeFetchUrlBlob(url: string): Promise<{
+  blob: Blob;
+  contentType: string;
+  finalUrl: string;
+}> {
+  if (
+    isAndroidNativeBridgeAvailable() &&
+    window.StudyFeyAndroid &&
+    typeof window.StudyFeyAndroid.fetchUrlNative === 'function'
+  ) {
+    const rawJson = window.StudyFeyAndroid.fetchUrlNative(url, true);
+    const parsed = JSON.parse(rawJson) as NativeHttpFetchResult;
+    if (!parsed.ok || !parsed.body) {
+      throw new Error(parsed.error || `Binary request failed (HTTP ${parsed.status || 0}).`);
+    }
+    const contentType = parsed.contentType || 'application/octet-stream';
+    const bytes = base64ToUint8Array(parsed.body);
+    return {
+      blob: new Blob([bytes.buffer as ArrayBuffer], { type: contentType.split(';')[0].trim() }),
+      contentType,
+      finalUrl: parsed.finalUrl || url,
+    };
+  }
+
+  const response = await fetch(url, { mode: 'cors', credentials: 'omit' });
+  if (!response.ok) {
+    throw new Error(`Could not download media (HTTP ${response.status}).`);
+  }
+  const blob = await response.blob();
+  return {
+    blob,
+    contentType: response.headers.get('content-type') || blob.type || 'application/octet-stream',
+    finalUrl: response.url || url,
+  };
+}
+
 

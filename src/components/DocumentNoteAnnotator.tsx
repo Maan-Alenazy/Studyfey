@@ -1,0 +1,984 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  GlobalWorkerOptions,
+  getDocument,
+  type PDFDocumentProxy,
+} from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import {
+  ChevronLeft,
+  ChevronRight,
+  PenTool,
+  Feather,
+  Pencil,
+  Highlighter,
+  Eraser,
+  Undo2,
+  Redo2,
+  Trash2,
+  ZoomIn,
+  ZoomOut,
+  Hand,
+  FileText,
+  Eye,
+  Edit3,
+  RefreshCw,
+  AlertCircle,
+  PanelRightClose,
+  PanelRightOpen,
+  Sun,
+  Coffee,
+  Moon,
+  BookOpen,
+  Crop,
+  Layers,
+  X,
+  ArrowLeftRight,
+  ArrowUpDown,
+  PanelTop,
+} from 'lucide-react';
+import type {
+  BookNavMode,
+  FlashcardSourceRef,
+  QuickCardDraft,
+} from '../types';
+import {
+  getFileBlob,
+  getPageAnnotation,
+  savePageAnnotation,
+} from '../db/mediaAndTemplatesDb';
+import { parseEpubFromBlob, type ParsedEpub } from '../utils/epubParser';
+import { MarkdownWithMath } from '../utils/katex';
+import {
+  BOOK_NAV_SETTINGS_EVENT,
+  loadBookNavSettings,
+  saveBookNavSettings,
+} from '../utils/bookNavSettings';
+import {
+  AnnotatableDocPage,
+  type AnnotatorTool,
+  type EpubPaperMode,
+  type EraserKind,
+  type PageInkActionSignal,
+} from './AnnotatableDocPage';
+
+GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+interface DocumentNoteAnnotatorProps {
+  noteId: string;
+  title: string;
+  sourceBlobId: string;
+  sourceFileType: 'pdf' | 'epub';
+  onPageCountResolved?: (count: number) => void;
+  onCreateFlashcard?: (draft: QuickCardDraft) => void;
+  jumpHighlightRef?: FlashcardSourceRef | null;
+}
+
+const PEN_COLORS = ['#ef4444', '#2563eb', '#10b981', '#f59e0b', '#a855f7', '#111827', '#ffffff'];
+const HIGHLIGHTER_COLORS = ['#fde047', '#86efac', '#7dd3fc', '#f9a8d4', '#fdba74'];
+
+export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
+  noteId,
+  title,
+  sourceBlobId,
+  sourceFileType,
+  onPageCountResolved,
+  onCreateFlashcard,
+  jumpHighlightRef,
+}) => {
+  // Document state
+  const [loadingDoc, setLoadingDoc] = useState(true);
+  const [docError, setDocError] = useState<string | null>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [pageInput, setPageInput] = useState('1');
+  const [zoom, setZoom] = useState(1);
+
+  // Navigation mode for Notes (default: 'vertical' Scroll Down)
+  const [navMode, setNavMode] = useState<BookNavMode>(
+    () => loadBookNavSettings().notesNavMode
+  );
+
+  useEffect(() => {
+    const syncNav = () => setNavMode(loadBookNavSettings().notesNavMode);
+    window.addEventListener(BOOK_NAV_SETTINGS_EVENT, syncNav);
+    return () => window.removeEventListener(BOOK_NAV_SETTINGS_EVENT, syncNav);
+  }, []);
+
+  const handleSetNavMode = (mode: BookNavMode) => {
+    setNavMode(mode);
+    saveBookNavSettings({ notesNavMode: mode });
+  };
+
+  // PDF & EPUB parsed state
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const pdfTaskRef = useRef<ReturnType<typeof getDocument> | null>(null);
+  const [parsedEpub, setParsedEpub] = useState<ParsedEpub | null>(null);
+  const [epubPaper, setEpubPaper] = useState<EpubPaperMode>('light');
+
+  // Scroll container & page element registry
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const pageElMapRef = useRef<Map<number, HTMLDivElement>>(new Map());
+  const programmaticScrollRef = useRef<number>(0);
+
+  // Per-page ink stats + toolbar action dispatch signal
+  const [activePageStats, setActivePageStats] = useState<{
+    strokeCount: number;
+    canUndo: boolean;
+    canRedo: boolean;
+  }>({ strokeCount: 0, canUndo: false, canRedo: false });
+  const [inkActionSignal, setInkActionSignal] = useState<PageInkActionSignal | null>(null);
+
+  // Per-page typed Markdown/KaTeX notes
+  const [typedNotes, setTypedNotes] = useState('');
+  const [loadingPageOverlay, setLoadingPageOverlay] = useState(false);
+  const pageSaveTimerRef = useRef<number | null>(null);
+
+  // Tool state
+  const [activeTool, setActiveTool] = useState<AnnotatorTool>('ballpoint');
+  const [eraserKind, setEraserKind] = useState<EraserKind>('stroke');
+  const [penColor, setPenColor] = useState('#ef4444');
+  const [highlighterColor, setHighlighterColor] = useState('#fde047');
+  const [strokeSize, setStrokeSize] = useState(3.5);
+  const [stylusOnly, setStylusOnly] = useState(false);
+
+  // Typed annotations side pane state
+  const [isNotesPaneOpen, setIsNotesPaneOpen] = useState(true);
+  const [notesPaneTab, setNotesPaneTab] = useState<'edit' | 'preview'>('edit');
+
+  // Floating text-selection capture for Make Flashcard
+  const [selectedDocText, setSelectedDocText] = useState<{
+    text: string;
+    pageNumber: number;
+  } | null>(null);
+
+  // Temporary animated jump-back highlight
+  const [activeJumpHighlight, setActiveJumpHighlight] =
+    useState<FlashcardSourceRef | null>(null);
+  const jumpTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setPageInput(String(currentPage));
+  }, [currentPage]);
+
+  // 1. Load source PDF or EPUB Blob natively from IndexedDB
+  useEffect(() => {
+    let cancelled = false;
+    let loadedPdf: PDFDocumentProxy | null = null;
+
+    const loadSource = async () => {
+      setLoadingDoc(true);
+      setDocError(null);
+      setCurrentPage(1);
+      setPdfDoc(null);
+      setParsedEpub(null);
+
+      try {
+        const record = await getFileBlob(sourceBlobId);
+        if (!record?.blob) {
+          throw new Error('Original document binary was not found in local IndexedDB storage.');
+        }
+
+        if (sourceFileType === 'pdf') {
+          const bytes = new Uint8Array(await record.blob.arrayBuffer());
+          const task = getDocument({ data: bytes });
+          const doc = await task.promise;
+          if (cancelled) {
+            await doc.cleanup();
+            await task.destroy();
+            return;
+          }
+          loadedPdf = doc;
+          pdfTaskRef.current = task;
+          setPdfDoc(doc);
+          setTotalPages(doc.numPages);
+          onPageCountResolved?.(doc.numPages);
+        } else {
+          const epub = await parseEpubFromBlob(record.blob, sourceBlobId);
+          if (cancelled) return;
+          setParsedEpub(epub);
+          const count = Math.max(1, epub.chapters.length);
+          setTotalPages(count);
+          onPageCountResolved?.(count);
+        }
+
+        if (!cancelled) {
+          setLoadingDoc(false);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setDocError((err as Error).message || 'Failed to load source document.');
+          setLoadingDoc(false);
+        }
+      }
+    };
+
+    void loadSource();
+
+    return () => {
+      cancelled = true;
+      if (loadedPdf) {
+        loadedPdf.cleanup().catch(() => {});
+      }
+      if (pdfTaskRef.current) {
+        pdfTaskRef.current.destroy().catch(() => {});
+        pdfTaskRef.current = null;
+      }
+    };
+  }, [sourceBlobId, sourceFileType, onPageCountResolved]);
+
+  // 2. Load typed notes for currentPage
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingPageOverlay(true);
+    getPageAnnotation(noteId, currentPage)
+      .then((rec) => {
+        if (cancelled) return;
+        setTypedNotes(rec?.typedNotes || '');
+        setLoadingPageOverlay(false);
+      })
+      .catch((err) => {
+        console.warn('Failed to load page notes:', err);
+        if (!cancelled) {
+          setTypedNotes('');
+          setLoadingPageOverlay(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [noteId, currentPage]);
+
+  // Debounced auto-save for per-page typed notes (preserves latest saved ink strokes)
+  const handleTypedNotesChange = (val: string) => {
+    setTypedNotes(val);
+    if (pageSaveTimerRef.current) window.clearTimeout(pageSaveTimerRef.current);
+    const targetPage = currentPage;
+    pageSaveTimerRef.current = window.setTimeout(async () => {
+      try {
+        const existing = await getPageAnnotation(noteId, targetPage);
+        await savePageAnnotation({
+          noteId,
+          pageNumber: targetPage,
+          strokes: existing?.strokes || [],
+          typedNotes: val,
+          updatedAt: Date.now(),
+        });
+      } catch (err) {
+        console.warn('Failed to save page typed notes:', err);
+      }
+    }, 300);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (pageSaveTimerRef.current) window.clearTimeout(pageSaveTimerRef.current);
+      if (jumpTimerRef.current) window.clearTimeout(jumpTimerRef.current);
+    };
+  }, []);
+
+  const registerPageEl = useCallback((pageNum: number, el: HTMLDivElement | null) => {
+    if (el) pageElMapRef.current.set(pageNum, el);
+    else pageElMapRef.current.delete(pageNum);
+  }, []);
+
+  const scrollToPageEl = useCallback(
+    (targetPage: number, smooth = true) => {
+      if (navMode === 'floating') return;
+      const el = pageElMapRef.current.get(targetPage);
+      if (!el) return;
+      programmaticScrollRef.current = Date.now();
+      el.scrollIntoView({
+        behavior: smooth ? 'smooth' : 'auto',
+        block: navMode === 'vertical' ? 'start' : 'nearest',
+        inline: navMode === 'horizontal' ? 'center' : 'nearest',
+      });
+    },
+    [navMode]
+  );
+
+  const goToPage = useCallback(
+    (target: number, smooth = true) => {
+      const clamped = Math.min(Math.max(1, target), Math.max(1, totalPages));
+      setCurrentPage(clamped);
+      if (navMode !== 'floating') {
+        window.requestAnimationFrame(() => scrollToPageEl(clamped, smooth));
+      }
+    },
+    [totalPages, navMode, scrollToPageEl]
+  );
+
+  // Re-align scroll when navMode switches
+  useEffect(() => {
+    if (loadingDoc || navMode === 'floating') return;
+    const t = window.setTimeout(() => scrollToPageEl(currentPage, false), 60);
+    return () => window.clearTimeout(t);
+  }, [navMode, loadingDoc]);
+
+  // 3. Handle Jump-Back from Flashcard Source Reference
+  useEffect(() => {
+    if (!jumpHighlightRef || jumpHighlightRef.noteId !== noteId || loadingDoc) return;
+    const targetPage = Math.min(
+      Math.max(1, jumpHighlightRef.pageNumber || 1),
+      Math.max(1, totalPages)
+    );
+    setCurrentPage(targetPage);
+    if (navMode !== 'floating') {
+      window.setTimeout(() => scrollToPageEl(targetPage, true), 90);
+    }
+
+    setActiveJumpHighlight(jumpHighlightRef);
+    if (jumpTimerRef.current) window.clearTimeout(jumpTimerRef.current);
+    jumpTimerRef.current = window.setTimeout(() => {
+      setActiveJumpHighlight(null);
+    }, 3000);
+  }, [jumpHighlightRef, noteId, loadingDoc, totalPages, navMode, scrollToPageEl]);
+
+  // Track active page while scrolling in vertical or horizontal modes
+  const handleViewportScroll = () => {
+    if (navMode === 'floating') return;
+    if (Date.now() - programmaticScrollRef.current < 450) return;
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    const sRect = scroller.getBoundingClientRect();
+    const midX = sRect.left + sRect.width / 2;
+    const midY = sRect.top + sRect.height * 0.35;
+
+    let bestPage = currentPage;
+    let bestDist = Infinity;
+    pageElMapRef.current.forEach((el, pNum) => {
+      const r = el.getBoundingClientRect();
+      const d =
+        navMode === 'horizontal'
+          ? Math.abs(r.left + r.width / 2 - midX)
+          : Math.abs(r.top + Math.min(r.height / 2, 260) - midY);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPage = pNum;
+      }
+    });
+    if (bestPage !== currentPage) {
+      setCurrentPage(bestPage);
+    }
+  };
+
+  const handleInkStatsChange = useCallback(
+    (
+      pageNumber: number,
+      stats: { strokeCount: number; canUndo: boolean; canRedo: boolean }
+    ) => {
+      if (pageNumber === currentPage) {
+        setActivePageStats(stats);
+      }
+    },
+    [currentPage]
+  );
+
+  const dispatchInkAction = (type: 'undo' | 'redo' | 'clear') => {
+    if (
+      type === 'clear' &&
+      !window.confirm(
+        `Clear all stylus ink on ${sourceFileType === 'epub' ? 'Chapter' : 'Page'} ${currentPage}?`
+      )
+    ) {
+      return;
+    }
+    setInkActionSignal({ type, pageNumber: currentPage, nonce: Date.now() });
+  };
+
+  const handleNotesPaneSelection = () => {
+    const sel = window.getSelection()?.toString().replace(/\s+/g, ' ').trim();
+    if (sel && sel.length >= 2) {
+      setSelectedDocText({ text: sel, pageNumber: currentPage });
+    }
+  };
+
+  const handleMakeCardFromSelectedText = () => {
+    if (!selectedDocText || !onCreateFlashcard) return;
+    onCreateFlashcard({
+      text: selectedDocText.text,
+      sourceRef: {
+        noteId,
+        noteTitle: title,
+        pageNumber: selectedDocText.pageNumber,
+        kind: sourceFileType,
+        excerpt: selectedDocText.text.slice(0, 120),
+      },
+    });
+    setSelectedDocText(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const palette = activeTool === 'highlighter' ? HIGHLIGHTER_COLORS : PEN_COLORS;
+  const activeColor = activeTool === 'highlighter' ? highlighterColor : penColor;
+  const pageNumbers = Array.from({ length: totalPages }, (_, idx) => idx + 1);
+
+  return (
+    <div className="flex flex-col h-full w-full bg-oled-bg overflow-hidden relative">
+      {/* Top Annotation & Pagination Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-oled-panel border-b border-oled-border text-xs z-20">
+        {/* Left: Pagination + Nav Mode + Zoom */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="hidden xl:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-brand-500/15 border border-brand-500/30 text-brand-300 text-[10px] font-mono font-bold uppercase">
+            {sourceFileType === 'epub' ? (
+              <BookOpen className="w-3 h-3" />
+            ) : (
+              <FileText className="w-3 h-3" />
+            )}
+            {sourceFileType}
+          </span>
+
+          {/* Page jump control */}
+          <div className="flex items-center gap-1 bg-oled-card border border-oled-border rounded-xl px-1.5 py-1">
+            <button
+              type="button"
+              disabled={currentPage <= 1}
+              onClick={() => goToPage(currentPage - 1)}
+              className="p-1 rounded-lg text-zinc-300 hover:text-white hover:bg-oled-hover disabled:opacity-30 transition"
+              title="Previous page"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const parsed = parseInt(pageInput, 10);
+                if (Number.isFinite(parsed)) goToPage(parsed);
+              }}
+              className="flex items-center gap-1"
+            >
+              <input
+                type="text"
+                inputMode="numeric"
+                value={pageInput}
+                onChange={(e) => setPageInput(e.target.value)}
+                className="w-10 text-center bg-oled-bg border border-oled-border rounded px-1 py-0.5 text-[11px] font-mono text-white focus:outline-none focus:border-brand-500"
+              />
+              <span className="text-[11px] font-mono text-oled-muted">/ {totalPages}</span>
+            </form>
+            <button
+              type="button"
+              disabled={currentPage >= totalPages}
+              onClick={() => goToPage(currentPage + 1)}
+              className="p-1 rounded-lg text-zinc-300 hover:text-white hover:bg-oled-hover disabled:opacity-30 transition"
+              title="Next page"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* 3-Way Navigation Mode Switcher (Default: Scroll Down) */}
+          <div
+            className="flex items-center gap-0.5 bg-oled-card border border-oled-border rounded-xl p-1"
+            title="Page Navigation Mode (also configurable in Settings)"
+          >
+            {(
+              [
+                { id: 'vertical', label: 'Scroll', icon: ArrowUpDown, title: 'Scroll Down (Default)' },
+                { id: 'horizontal', label: 'Side', icon: ArrowLeftRight, title: 'Side Scrolling' },
+                { id: 'floating', label: 'Bar', icon: PanelTop, title: 'Floating Top Bar' },
+              ] as const
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const active = navMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleSetNavMode(opt.id)}
+                  className={`flex items-center gap-1 px-1.5 py-1 rounded-lg text-[10px] font-semibold transition ${
+                    active
+                      ? 'bg-emerald-500 text-white shadow-sm'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title={opt.title}
+                >
+                  <Icon className="w-3 h-3" />
+                  <span className="hidden 2xl:inline">{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {sourceFileType === 'epub' && parsedEpub && parsedEpub.toc.length > 0 && (
+            <select
+              value={currentPage}
+              onChange={(e) => goToPage(parseInt(e.target.value, 10))}
+              className="hidden lg:block max-w-[150px] bg-oled-card border border-oled-border rounded-xl px-2 py-1 text-[11px] text-zinc-200 focus:outline-none focus:border-brand-500"
+              title="Jump to EPUB chapter"
+            >
+              {parsedEpub.toc.map((item) => (
+                <option key={item.id} value={item.chapterIndex + 1}>
+                  {item.chapterIndex + 1}. {item.label}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {/* Zoom */}
+          <div className="flex items-center gap-0.5 bg-oled-card border border-oled-border rounded-xl px-1 py-1">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.15).toFixed(2))))}
+              className="p-1 rounded-lg text-oled-muted hover:text-white"
+              title="Zoom out"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <span className="px-1 text-[10px] font-mono text-zinc-300">
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
+              className="p-1 rounded-lg text-oled-muted hover:text-white"
+              title="Zoom in"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Center: Stylus Ink & Clip-to-Card Tools */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-0.5 bg-oled-card border border-oled-border rounded-xl p-1">
+            {(
+              [
+                { id: 'ballpoint', label: 'Pen', icon: PenTool },
+                { id: 'fountain', label: 'Fountain', icon: Feather },
+                { id: 'pencil', label: 'Pencil', icon: Pencil },
+                { id: 'highlighter', label: 'Highlighter', icon: Highlighter },
+                { id: 'eraser', label: 'Eraser', icon: Eraser },
+                { id: 'clipcard', label: 'Clip Region to Flashcard', icon: Crop },
+                { id: 'scroll', label: 'Scroll / Select Text', icon: Hand },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = activeTool === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTool(item.id)}
+                  className={`p-1.5 rounded-lg transition ${
+                    active
+                      ? item.id === 'clipcard'
+                        ? 'bg-accent-500 text-white shadow-sm'
+                        : 'bg-brand-500 text-white shadow-sm'
+                      : 'text-oled-muted hover:text-white hover:bg-oled-hover'
+                  }`}
+                  title={item.label}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                </button>
+              );
+            })}
+          </div>
+
+          {activeTool === 'eraser' && (
+            <div className="flex items-center gap-0.5 bg-oled-card border border-oled-border rounded-xl p-1 text-[10px]">
+              <button
+                type="button"
+                onClick={() => setEraserKind('stroke')}
+                className={`px-2 py-0.5 rounded-md font-semibold ${
+                  eraserKind === 'stroke'
+                    ? 'bg-brand-500 text-white'
+                    : 'text-oled-muted hover:text-white'
+                }`}
+              >
+                Stroke
+              </button>
+              <button
+                type="button"
+                onClick={() => setEraserKind('partial')}
+                className={`px-2 py-0.5 rounded-md font-semibold ${
+                  eraserKind === 'partial'
+                    ? 'bg-brand-500 text-white'
+                    : 'text-oled-muted hover:text-white'
+                }`}
+              >
+                Partial
+              </button>
+            </div>
+          )}
+
+          {activeTool !== 'eraser' && activeTool !== 'scroll' && activeTool !== 'clipcard' && (
+            <div className="flex items-center gap-1 bg-oled-card border border-oled-border rounded-xl px-2 py-1">
+              {palette.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() =>
+                    activeTool === 'highlighter' ? setHighlighterColor(c) : setPenColor(c)
+                  }
+                  className={`w-4 h-4 rounded-full border transition ${
+                    activeColor === c
+                      ? 'scale-110 ring-2 ring-brand-400 border-white'
+                      : 'border-zinc-600'
+                  }`}
+                  style={{ backgroundColor: c }}
+                  title={`Color ${c}`}
+                />
+              ))}
+              <input
+                type="range"
+                min={1.5}
+                max={10}
+                step={0.5}
+                value={strokeSize}
+                onChange={(e) => setStrokeSize(parseFloat(e.target.value))}
+                className="w-14 accent-brand-500 ml-1"
+                title={`Stroke size: ${strokeSize}px`}
+              />
+            </div>
+          )}
+
+          {/* Undo / Redo / Clear Active Page Ink */}
+          <div className="flex items-center gap-0.5 bg-oled-card border border-oled-border rounded-xl p-1">
+            <button
+              type="button"
+              disabled={!activePageStats.canUndo}
+              onClick={() => dispatchInkAction('undo')}
+              className="p-1 rounded-lg text-zinc-300 hover:text-white disabled:opacity-30"
+              title="Undo stroke on active page"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!activePageStats.canRedo}
+              onClick={() => dispatchInkAction('redo')}
+              className="p-1 rounded-lg text-zinc-300 hover:text-white disabled:opacity-30"
+              title="Redo stroke on active page"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={activePageStats.strokeCount === 0}
+              onClick={() => dispatchInkAction('clear')}
+              className="p-1 rounded-lg text-zinc-400 hover:text-red-400 disabled:opacity-30"
+              title="Clear stylus ink on active page"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Right: Palm Rejection, EPUB paper theme, Typed Annotations Toggle */}
+        <div className="flex items-center gap-1.5">
+          {sourceFileType === 'epub' && (
+            <div className="hidden sm:flex items-center gap-0.5 bg-oled-card border border-oled-border rounded-xl p-1">
+              {(
+                [
+                  { id: 'light', icon: Sun, title: 'Light paper' },
+                  { id: 'sepia', icon: Coffee, title: 'Sepia paper' },
+                  { id: 'dark', icon: Moon, title: 'Dark paper' },
+                ] as const
+              ).map((t) => {
+                const Icon = t.icon;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setEpubPaper(t.id)}
+                    className={`p-1 rounded-lg ${
+                      epubPaper === t.id
+                        ? 'bg-brand-500 text-white'
+                        : 'text-oled-muted hover:text-white'
+                    }`}
+                    title={t.title}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setStylusOnly((s) => !s)}
+            className={`px-2 py-1 rounded-xl border text-[11px] font-medium transition ${
+              stylusOnly
+                ? 'bg-accent-500/20 border-accent-500/40 text-accent-300'
+                : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
+            }`}
+            title="When enabled, finger touch scrolls pages while stylus draws ink"
+          >
+            {stylusOnly ? 'Stylus Only' : 'Touch + Pen'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsNotesPaneOpen((prev) => !prev)}
+            className={`flex items-center gap-1 px-2.5 py-1 rounded-xl border text-[11px] font-semibold transition ${
+              isNotesPaneOpen
+                ? 'bg-brand-500/20 border-brand-500/40 text-brand-300'
+                : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
+            }`}
+            title="Toggle per-page typed Markdown/KaTeX annotations"
+          >
+            {isNotesPaneOpen ? (
+              <PanelRightClose className="w-3.5 h-3.5" />
+            ) : (
+              <PanelRightOpen className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden md:inline">Page Notes</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Main Split Area: Document + Transparent Ink Overlay | Per-Page Typed Annotations */}
+      <div className="flex-1 flex overflow-hidden relative">
+        {/* Document + Ink Canvas Scroll Viewport */}
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleViewportScroll}
+          className={`flex-1 bg-[#0c0d10] p-4 sm:p-6 relative ${
+            navMode === 'horizontal'
+              ? 'overflow-x-auto overflow-y-auto flex flex-row items-start gap-6 snap-x snap-mandatory scroll-smooth'
+              : 'overflow-auto flex flex-col items-center gap-6'
+          }`}
+        >
+          {/* Floating Black Pill Top Bar (Mode 3: Floating Top Bar) */}
+          {!loadingDoc && !docError && navMode === 'floating' && (
+            <div className="sticky top-1 z-30 flex justify-center w-full pointer-events-none">
+              <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/90 backdrop-blur-md border border-zinc-700/80 text-xs text-white shadow-2xl select-none">
+                <button
+                  type="button"
+                  disabled={currentPage <= 1}
+                  onClick={() => goToPage(currentPage - 1)}
+                  className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Back</span>
+                </button>
+                <span className="px-2.5 border-x border-zinc-700/80 font-mono text-[11px] text-zinc-200">
+                  {sourceFileType === 'epub' ? 'Ch' : 'Page'} {currentPage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={currentPage >= totalPages}
+                  onClick={() => goToPage(currentPage + 1)}
+                  className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+                >
+                  <span>Forward</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {loadingDoc ? (
+            <div className="m-auto flex flex-col items-center gap-3 text-xs text-oled-muted">
+              <RefreshCw className="w-6 h-6 animate-spin text-brand-400" />
+              <span>Loading {sourceFileType.toUpperCase()} document from local IndexedDB...</span>
+            </div>
+          ) : docError ? (
+            <div className="m-auto max-w-md p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs text-red-300 flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold">Unable to open {title}</div>
+                <p className="mt-1 opacity-90">{docError}</p>
+              </div>
+            </div>
+          ) : navMode === 'floating' ? (
+            <AnnotatableDocPage
+              key={`doc-single-${noteId}-${currentPage}`}
+              noteId={noteId}
+              noteTitle={title}
+              pageNumber={currentPage}
+              totalPages={totalPages}
+              sourceFileType={sourceFileType}
+              pdfDoc={pdfDoc}
+              epubChapter={
+                sourceFileType === 'epub' && parsedEpub
+                  ? parsedEpub.chapters[
+                      Math.min(Math.max(0, currentPage - 1), parsedEpub.chapters.length - 1)
+                    ] || null
+                  : null
+              }
+              epubPaper={epubPaper}
+              zoom={zoom}
+              activeTool={activeTool}
+              eraserKind={eraserKind}
+              penColor={penColor}
+              highlighterColor={highlighterColor}
+              strokeSize={strokeSize}
+              stylusOnly={stylusOnly}
+              eager
+              isActivePage
+              inkActionSignal={inkActionSignal}
+              highlightBox={
+                activeJumpHighlight &&
+                activeJumpHighlight.pageNumber === currentPage &&
+                activeJumpHighlight.boundingBox
+                  ? activeJumpHighlight.boundingBox
+                  : null
+              }
+              pulseWholePage={Boolean(
+                activeJumpHighlight &&
+                  activeJumpHighlight.pageNumber === currentPage &&
+                  !activeJumpHighlight.boundingBox
+              )}
+              onActivatePage={setCurrentPage}
+              onInkStatsChange={handleInkStatsChange}
+              onCreateFlashcard={onCreateFlashcard}
+              onTextSelectionCapture={(text, pNum) =>
+                setSelectedDocText({ text, pageNumber: pNum })
+              }
+            />
+          ) : (
+            pageNumbers.map((pNum) => (
+              <AnnotatableDocPage
+                key={`doc-multi-${noteId}-${pNum}`}
+                noteId={noteId}
+                noteTitle={title}
+                pageNumber={pNum}
+                totalPages={totalPages}
+                sourceFileType={sourceFileType}
+                pdfDoc={pdfDoc}
+                epubChapter={
+                  sourceFileType === 'epub' && parsedEpub
+                    ? parsedEpub.chapters[pNum - 1] || null
+                    : null
+                }
+                epubPaper={epubPaper}
+                zoom={zoom}
+                activeTool={activeTool}
+                eraserKind={eraserKind}
+                penColor={penColor}
+                highlighterColor={highlighterColor}
+                strokeSize={strokeSize}
+                stylusOnly={stylusOnly}
+                eager={Math.abs(pNum - currentPage) <= 1}
+                isActivePage={pNum === currentPage}
+                inkActionSignal={inkActionSignal}
+                highlightBox={
+                  activeJumpHighlight &&
+                  activeJumpHighlight.pageNumber === pNum &&
+                  activeJumpHighlight.boundingBox
+                    ? activeJumpHighlight.boundingBox
+                    : null
+                }
+                pulseWholePage={Boolean(
+                  activeJumpHighlight &&
+                    activeJumpHighlight.pageNumber === pNum &&
+                    !activeJumpHighlight.boundingBox
+                )}
+                onActivatePage={setCurrentPage}
+                onRegisterEl={registerPageEl}
+                onInkStatsChange={handleInkStatsChange}
+                onCreateFlashcard={onCreateFlashcard}
+                onTextSelectionCapture={(text, pageNum) =>
+                  setSelectedDocText({ text, pageNumber: pageNum })
+                }
+              />
+            ))
+          )}
+        </div>
+
+        {/* Floating "Make Flashcard" Action Pill for Selected Text */}
+        {selectedDocText && onCreateFlashcard && (
+          <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3 py-2 rounded-2xl bg-black/90 backdrop-blur-md border border-brand-500/50 shadow-2xl text-xs">
+            <span className="max-w-[180px] truncate text-zinc-300 italic">
+              "{selectedDocText.text}"
+            </span>
+            <button
+              type="button"
+              onClick={handleMakeCardFromSelectedText}
+              className="flex items-center gap-1.5 px-3 py-1 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold transition"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Make Flashcard</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedDocText(null)}
+              className="p-1 text-zinc-400 hover:text-white"
+              title="Dismiss"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Synchronized Per-Page Typed Annotations Side Pane ({ noteId, pageNumber }) */}
+        {isNotesPaneOpen && (
+          <aside className="w-72 md:w-80 lg:w-96 bg-oled-panel border-l border-oled-border flex flex-col h-full flex-shrink-0">
+            <div className="px-3.5 py-2.5 border-b border-oled-border flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white truncate">
+                  {sourceFileType === 'epub' ? 'Chapter' : 'Page'} {currentPage} Annotations
+                </div>
+                <div className="text-[10px] text-oled-muted">
+                  Saved separately · Source {sourceFileType.toUpperCase()} stays untouched
+                </div>
+              </div>
+              <div className="flex items-center gap-0.5 bg-oled-card border border-oled-border rounded-lg p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setNotesPaneTab('edit')}
+                  className={`p-1 rounded ${
+                    notesPaneTab === 'edit'
+                      ? 'bg-brand-500 text-white'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title="Edit Markdown & KaTeX"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNotesPaneTab('preview')}
+                  className={`p-1 rounded ${
+                    notesPaneTab === 'preview'
+                      ? 'bg-brand-500 text-white'
+                      : 'text-oled-muted hover:text-white'
+                  }`}
+                  title="Preview KaTeX"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="flex-1 overflow-y-auto p-3.5"
+              onMouseUp={handleNotesPaneSelection}
+              onTouchEnd={handleNotesPaneSelection}
+            >
+              {loadingPageOverlay ? (
+                <div className="text-xs text-oled-muted py-6 text-center">
+                  Loading page notes...
+                </div>
+              ) : notesPaneTab === 'edit' ? (
+                <textarea
+                  value={typedNotes}
+                  onChange={(e) => handleTypedNotesChange(e.target.value)}
+                  onMouseUp={handleNotesPaneSelection}
+                  placeholder={`Type Markdown or KaTeX equations ($E=mc^2$) for ${
+                    sourceFileType === 'epub' ? 'Chapter' : 'Page'
+                  } ${currentPage}...`}
+                  className="w-full h-full min-h-[260px] bg-oled-card/50 border border-oled-border rounded-xl p-3 text-xs text-zinc-200 font-mono leading-relaxed resize-none focus:outline-none focus:border-brand-500"
+                  spellCheck="false"
+                />
+              ) : typedNotes.trim() ? (
+                <div className="text-xs leading-relaxed">
+                  <MarkdownWithMath content={typedNotes} />
+                </div>
+              ) : (
+                <div className="text-xs text-oled-muted italic py-6 text-center">
+                  No typed annotations on this page yet. Switch to Edit to add Markdown or KaTeX
+                  math.
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+};

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Palette, Plus, Check } from 'lucide-react';
 
-export type ColorTargetGroup = 'ink' | 'highlighter';
+export type ColorTargetGroup = 'ink' | 'highlighter' | 'laser';
 
 interface ColorWheelPickerProps {
   group: ColorTargetGroup;
@@ -251,7 +251,13 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
                 ? 'scale-125 ring-2 ring-brand-400 ring-offset-2 ring-offset-zinc-900'
                 : 'hover:scale-110 opacity-85'
             }`}
-            title={`${group === 'highlighter' ? 'Highlighter' : 'Ink'} Favorite #${idx + 1} (${hex})`}
+            title={`${
+              group === 'highlighter'
+                ? 'Highlighter'
+                : group === 'laser'
+                ? 'Laser'
+                : 'Ink'
+            } Favorite #${idx + 1} (${hex})`}
             aria-label={`Color slot ${idx + 1}: ${hex}`}
           />
         );
@@ -270,7 +276,13 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
           background:
             'conic-gradient(from 0deg, #ef4444, #f59e0b, #eab308, #22c55e, #06b6d4, #3b82f6, #a855f7, #ec4899, #ef4444)',
         }}
-        title={`Open ${group === 'highlighter' ? 'Highlighter' : 'Pen & Pencil'} Color Wheel`}
+        title={`Open ${
+          group === 'highlighter'
+            ? 'Highlighter'
+            : group === 'laser'
+            ? 'Laser Pointer'
+            : 'Pen & Pencil'
+        } Color Wheel`}
         aria-label="Open HSL/RGB Color Wheel"
       >
         <span
@@ -286,7 +298,11 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
             <div className="flex items-center gap-1.5">
               <Palette className="w-3.5 h-3.5 text-brand-400" />
               <span className="text-xs font-bold text-white">
-                {group === 'highlighter' ? 'Highlighter Color' : 'Pens & Pencil Color'}
+                {group === 'highlighter'
+                  ? 'Highlighter Color'
+                  : group === 'laser'
+                  ? 'Laser Pointer Color'
+                  : 'Pens & Pencil Color'}
               </span>
             </div>
             <div className="flex items-center gap-1.5">

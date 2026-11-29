@@ -20,6 +20,11 @@ import {
   ExternalLink,
   PenTool,
   Archive,
+  BookOpen,
+  ArrowLeftRight,
+  ArrowUpDown,
+  PanelTop,
+  Layers,
 } from 'lucide-react';
 import { db } from '../db';
 import { deleteAllSampleData, seedDatabaseIfEmpty } from '../db/seed';
@@ -53,7 +58,23 @@ import {
   isAndroidNativeBridgeAvailable,
   openNativeFilePicker,
 } from '../utils/nativeBridge';
-import type { NotePageBackground, NotePageSize, NotePaperType } from '../types';
+import {
+  loadAutoInvertInk,
+  normalizePaperTheme,
+  PAPER_THEME_LIST,
+  saveAutoInvertInk,
+} from '../utils/paperThemes';
+import { loadCenterLockZoom, saveCenterLockZoom } from '../utils/canvasZoom';
+import {
+  BOOK_NAV_SETTINGS_EVENT,
+  loadBookNavSettings,
+  saveBookNavSettings,
+  type BookNavSettings,
+} from '../utils/bookNavSettings';
+import type { BookNavMode, NotePageSize, NotePaperType } from '../types';
+import { StylusSettingsSection } from '../components/StylusSettingsSection';
+import { VaultBackupSection } from '../components/VaultBackupSection';
+import { FsrsSettingsControls } from '../components/CardsSettingsModal';
 
 interface SettingsWorkspaceProps {
   isDark: boolean;
@@ -62,9 +83,15 @@ interface SettingsWorkspaceProps {
   onStorageProtectedChange?: (protectedState: boolean) => void;
   onNavigateToNote?: (noteId: string) => void;
   onNavigateToBook?: (bookId: string) => void;
+  onRequestImportFile?: (
+    file: File,
+    context?: { defaultDestination?: 'notes' | 'books' | 'flashcards' }
+  ) => void;
+  onOpenCommandGuide?: () => void;
 }
 
 const LS_STYLUS_ONLY = 'studyfey_stylus_only';
+const STYLUS_ONLY_MODE_EVENT = 'studyfey-stylus-only-changed';
 
 export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   isDark,
@@ -73,6 +100,8 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   onStorageProtectedChange,
   onNavigateToNote,
   onNavigateToBook,
+  onRequestImportFile,
+  onOpenCommandGuide,
 }) => {
   const [statusMessage, setStatusMessage] = useState<{
     text: string;
@@ -103,6 +132,30 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     if (typeof localStorage === 'undefined') return true;
     return localStorage.getItem(LS_STYLUS_ONLY) !== 'false';
   });
+  const [centerLockZoom, setCenterLockZoom] = useState<boolean>(() => loadCenterLockZoom());
+  const [autoInvertInk, setAutoInvertInk] = useState<boolean>(() => loadAutoInvertInk());
+  const [bookNavSettings, setBookNavSettings] = useState<BookNavSettings>(() =>
+    loadBookNavSettings()
+  );
+
+  useEffect(() => {
+    const onNavChanged = () => setBookNavSettings(loadBookNavSettings());
+    const onStylusOnlyChanged = () => {
+      if (typeof localStorage === 'undefined') return;
+      setStylusOnly(localStorage.getItem(LS_STYLUS_ONLY) !== 'false');
+    };
+    window.addEventListener(BOOK_NAV_SETTINGS_EVENT, onNavChanged);
+    window.addEventListener(STYLUS_ONLY_MODE_EVENT, onStylusOnlyChanged);
+    return () => {
+      window.removeEventListener(BOOK_NAV_SETTINGS_EVENT, onNavChanged);
+      window.removeEventListener(STYLUS_ONLY_MODE_EVENT, onStylusOnlyChanged);
+    };
+  }, []);
+
+  const updateBookNav = (patch: Partial<BookNavSettings>) => {
+    const next = saveBookNavSettings(patch);
+    setBookNavSettings(next);
+  };
 
   useEffect(() => {
     setStorageProtected(initialStorageProtected);
@@ -112,6 +165,8 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     loadStats();
     setFeynmanPrefs(loadFeynmanAiPreferences());
     setNoteDefaults(loadNoteDefaults());
+    setCenterLockZoom(loadCenterLockZoom());
+    setAutoInvertInk(loadAutoInvertInk());
   }, []);
 
   const loadStats = async () => {
@@ -176,10 +231,11 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(LS_STYLUS_ONLY, String(next));
     }
+    window.dispatchEvent(new CustomEvent(STYLUS_ONLY_MODE_EVENT, { detail: next }));
     setStatusMessage({
       text: next
         ? 'Stylus Only palm rejection enabled by default.'
-        : 'Stylus Only disabled — finger & mouse drawing allowed.',
+        : 'Stylus Only disabled — finger & mouse drawing allowed (auto-enables when stylus is detected).',
       type: 'success',
     });
   };
@@ -189,16 +245,45 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     setNoteDefaults(next);
   };
 
+  const handleToggleCenterLockZoom = () => {
+    const next = !centerLockZoom;
+    setCenterLockZoom(next);
+    saveCenterLockZoom(next);
+    setStatusMessage({
+      text: next
+        ? 'Center-Lock Zoom enabled — pages stay horizontally centered while zooming.'
+        : 'Center-Lock Zoom disabled — free horizontal pan & zoom restored.',
+      type: 'success',
+    });
+  };
+
+  const handleToggleAutoInvertInk = () => {
+    const next = !autoInvertInk;
+    setAutoInvertInk(next);
+    saveAutoInvertInk(next);
+    setStatusMessage({
+      text: next
+        ? 'Auto-invert default black/white ink enabled for readability.'
+        : 'Auto-invert default black/white ink disabled.',
+      type: 'success',
+    });
+  };
+
   const docImportInputRef = useRef<HTMLInputElement | null>(null);
   const vaultRestoreInputRef = useRef<HTMLInputElement | null>(null);
 
   const processImportedDocument = async (file: File) => {
-    const check = validateImportFile(file);
+    const check = validateImportFile(file, { allowBackup: true });
     if (!check.valid) {
       setStatusMessage({
-        text: check.error || 'Unsupported file type. Only PDF, EPUB, TXT, and MD files are supported.',
+        text: check.error || 'Unsupported file type. Only PDF, EPUB, TXT, MD, JSON, and CSV files are supported.',
         type: 'error',
       });
+      return;
+    }
+
+    if (onRequestImportFile) {
+      onRequestImportFile(file, { defaultDestination: 'notes' });
       return;
     }
 
@@ -545,6 +630,34 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
           </div>
         )}
 
+        {/* Commands & Shortcuts Interactive Reference Guide */}
+        {onOpenCommandGuide && (
+          <section className="bg-oled-panel border border-brand-500/30 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-brand-500/15 border border-brand-500/30 flex items-center justify-center text-brand-400 flex-shrink-0">
+                <BookOpen className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-white">
+                  Commands &amp; Shortcuts Guide
+                </h2>
+                <p className="text-xs text-oled-muted mt-0.5 max-w-xl">
+                  Searchable reference for live embeds (<code className="font-mono text-brand-300">/video</code>, <code className="font-mono text-brand-300">/web</code>, <code className="font-mono text-brand-300">![[Note#Heading]]</code>), Notion slash commands, Markdown auto-shortcuts, and <code className="font-mono text-brand-300">Ctrl+P</code> hotkeys.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenCommandGuide}
+              data-testid="open_commands_guide_button"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold transition shadow-sm"
+            >
+              <BookOpen className="w-4 h-4" />
+              <span>Commands &amp; Shortcuts Guide</span>
+            </button>
+          </section>
+        )}
+
         {/* Section 1: Theme & Appearance (Dark Mode / Light Mode) */}
         <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
           <div className="flex items-center justify-between gap-3">
@@ -813,16 +926,16 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
           )}
         </section>
 
-        {/* Section 3: Stylus & New Note Defaults */}
+        {/* Section 3: Notes / Stylus & New Note Defaults */}
         <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-bold text-white flex items-center gap-2">
                 <PenTool className="w-4 h-4 text-brand-400" />
-                <span>Stylus &amp; New Note Defaults</span>
+                <span>Notes / Stylus Defaults</span>
               </h2>
               <p className="text-xs text-oled-muted mt-0.5">
-                Pre-select your favorite canvas style, paper ruling, page format, and palm rejection mode.
+                Configure default paper theme, canvas style, zoom ergonomics, and palm rejection.
               </p>
             </div>
 
@@ -879,7 +992,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-1.5">
                 Paper Template
@@ -916,27 +1029,270 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                 ))}
               </select>
             </div>
+          </div>
 
-            <div>
-              <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block mb-1.5">
-                Page Tone
-              </label>
-              <select
-                value={noteDefaults.pageBackground}
-                onChange={(e) =>
-                  updateDefaults({
-                    pageBackground: e.target.value as NotePageBackground,
-                  })
-                }
-                className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+          {/* Default Paper Theme (Dark #14161A, Light #FFFFFF, Sepia #F4ECD8) */}
+          <div className="space-y-2">
+            <label className="text-[11px] font-bold uppercase tracking-wider text-oled-muted block">
+              Default Paper Theme (Independent of App Theme)
+            </label>
+            <div className="grid grid-cols-3 gap-2.5">
+              {PAPER_THEME_LIST.map((theme) => {
+                const isActive = normalizePaperTheme(noteDefaults.pageBackground) === theme.id;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    onClick={() => updateDefaults({ pageBackground: theme.storedValue })}
+                    className={`flex items-center gap-2.5 p-3 rounded-xl border text-left transition ${
+                      isActive
+                        ? 'bg-brand-500/15 border-brand-400 text-white'
+                        : 'bg-oled-card border-oled-border text-oled-muted hover:border-zinc-500'
+                    }`}
+                  >
+                    <span
+                      className="w-7 h-7 rounded-lg border flex-shrink-0 shadow-inner flex items-center justify-center"
+                      style={{
+                        backgroundColor: theme.fill,
+                        borderColor: theme.border,
+                      }}
+                    >
+                      <span
+                        className="text-[10px] font-bold"
+                        style={{ color: theme.isLightSurface ? '#18181b' : '#fafafa' }}
+                      >
+                        Aa
+                      </span>
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white truncate">{theme.label}</div>
+                      <div className="text-[10px] font-mono text-oled-muted">{theme.fill}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Stylus Ergonomics & Readability Switches */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+            {/* Center-Lock Zoom Toggle */}
+            <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-oled-card border border-oled-border">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white">
+                  Keep Note Centered While Zooming
+                </div>
+                <p className="text-[11px] text-oled-muted mt-0.5 leading-snug">
+                  Locks page horizontal center during pinch-to-zoom and zoom buttons while allowing vertical scrolling.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={centerLockZoom}
+                aria-label="Keep Note Centered While Zooming"
+                onClick={handleToggleCenterLockZoom}
+                className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors ${
+                  centerLockZoom ? 'bg-brand-500' : 'bg-zinc-600'
+                }`}
               >
-                <option value="dark">OLED Dark</option>
-                <option value="paper">White Paper</option>
-                <option value="cream">Warm Cream</option>
-              </select>
+                <span
+                  className="inline-block h-4 w-4 rounded-full bg-white shadow transition-transform"
+                  style={{
+                    transform: centerLockZoom ? 'translateX(22px)' : 'translateX(4px)',
+                  }}
+                />
+              </button>
+            </div>
+
+            {/* Auto-invert default black/white ink toggle */}
+            <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-oled-card border border-oled-border">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white">
+                  Auto-invert default black/white ink for readability
+                </div>
+                <p className="text-[11px] text-oled-muted mt-0.5 leading-snug">
+                  Non-destructively adapts black/white ink when switching Dark, Light, or Sepia paper while keeping custom colors unchanged.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoInvertInk}
+                aria-label="Auto-invert default black/white ink for readability"
+                onClick={handleToggleAutoInvertInk}
+                className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors ${
+                  autoInvertInk ? 'bg-brand-500' : 'bg-zinc-600'
+                }`}
+              >
+                <span
+                  className="inline-block h-4 w-4 rounded-full bg-white shadow transition-transform"
+                  style={{
+                    transform: autoInvertInk ? 'translateX(22px)' : 'translateX(4px)',
+                  }}
+                />
+              </button>
             </div>
           </div>
         </section>
+
+        {/* Section 3A: Stylus & Handwriting (Low-Latency Pressure, Stabilization, Beautification + Live Test Pad) */}
+        <StylusSettingsSection />
+
+        {/* Section 3B: Book & Document Navigation Modes (Books vs. Notes) */}
+        <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
+          <div>
+            <h2 className="text-sm font-bold text-white flex items-center gap-2">
+              <BookOpen className="w-4 h-4 text-brand-400" />
+              <span>Book &amp; Document Page Navigation</span>
+            </h2>
+            <p className="text-xs text-oled-muted mt-0.5 leading-relaxed">
+              Choose how imported PDF and EPUB pages move in the Books reader versus Notes annotations.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Books Section Navigation Mode (Default: Side Scrolling) */}
+            <div className="p-3.5 rounded-xl bg-oled-card border border-oled-border space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-white">Books Library Mode</span>
+                <span className="text-[10px] font-mono text-brand-400 bg-brand-500/10 border border-brand-500/25 px-2 py-0.5 rounded-full">
+                  Default: Side Scrolling
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    {
+                      id: 'horizontal',
+                      label: 'Side Scrolling',
+                      desc: 'Swipe left & right',
+                      icon: ArrowLeftRight,
+                    },
+                    {
+                      id: 'vertical',
+                      label: 'Scroll Down',
+                      desc: 'Continuous stack',
+                      icon: ArrowUpDown,
+                    },
+                    {
+                      id: 'floating',
+                      label: 'Floating Bar',
+                      desc: 'Top back / next pill',
+                      icon: PanelTop,
+                    },
+                  ] as Array<{
+                    id: BookNavMode;
+                    label: string;
+                    desc: string;
+                    icon: React.ComponentType<{ className?: string }>;
+                  }>
+                ).map((opt) => {
+                  const Icon = opt.icon;
+                  const active = bookNavSettings.booksNavMode === opt.id;
+                  return (
+                    <button
+                      key={`books-nav-${opt.id}`}
+                      type="button"
+                      onClick={() => updateBookNav({ booksNavMode: opt.id })}
+                      className={`p-2.5 rounded-xl border text-left transition flex flex-col gap-1 ${
+                        active
+                          ? 'bg-brand-500/15 border-brand-400 text-white'
+                          : 'bg-oled-panel border-oled-border text-oled-muted hover:border-zinc-500 hover:text-zinc-200'
+                      }`}
+                    >
+                      <Icon
+                        className={`w-4 h-4 ${active ? 'text-brand-400' : 'text-oled-muted'}`}
+                      />
+                      <span className="text-[11px] font-bold leading-tight">{opt.label}</span>
+                      <span className="text-[10px] opacity-75 leading-tight">{opt.desc}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Notes Section Navigation Mode (Default: Scroll Down) */}
+            <div className="p-3.5 rounded-xl bg-oled-card border border-oled-border space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-white">Notes (PDF / EPUB) Mode</span>
+                <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded-full">
+                  Default: Scroll Down
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    {
+                      id: 'vertical',
+                      label: 'Scroll Down',
+                      desc: 'Continuous stack',
+                      icon: ArrowUpDown,
+                    },
+                    {
+                      id: 'horizontal',
+                      label: 'Side Scrolling',
+                      desc: 'Swipe left & right',
+                      icon: ArrowLeftRight,
+                    },
+                    {
+                      id: 'floating',
+                      label: 'Floating Bar',
+                      desc: 'Top back / next pill',
+                      icon: PanelTop,
+                    },
+                  ] as Array<{
+                    id: BookNavMode;
+                    label: string;
+                    desc: string;
+                    icon: React.ComponentType<{ className?: string }>;
+                  }>
+                ).map((opt) => {
+                  const Icon = opt.icon;
+                  const active = bookNavSettings.notesNavMode === opt.id;
+                  return (
+                    <button
+                      key={`notes-nav-${opt.id}`}
+                      type="button"
+                      onClick={() => updateBookNav({ notesNavMode: opt.id })}
+                      className={`p-2.5 rounded-xl border text-left transition flex flex-col gap-1 ${
+                        active
+                          ? 'bg-emerald-500/15 border-emerald-400 text-white'
+                          : 'bg-oled-panel border-oled-border text-oled-muted hover:border-zinc-500 hover:text-zinc-200'
+                      }`}
+                    >
+                      <Icon
+                        className={`w-4 h-4 ${active ? 'text-emerald-400' : 'text-oled-muted'}`}
+                      />
+                      <span className="text-[11px] font-bold leading-tight">{opt.label}</span>
+                      <span className="text-[10px] opacity-75 leading-tight">{opt.desc}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Section 3B-2: Flashcards & FSRS Spaced Repetition */}
+        <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
+          <div>
+            <h2 className="text-sm font-bold text-white flex items-center gap-2">
+              <Layers className="w-4 h-4 text-accent-400" />
+              <span>Flashcards &amp; FSRS Spaced Repetition</span>
+            </h2>
+            <p className="text-xs text-oled-muted mt-0.5 leading-relaxed">
+              Tune FSRS target retention (80%–97%) and daily new card pacing across all decks.
+            </p>
+          </div>
+          <FsrsSettingsControls compact />
+        </section>
+
+        {/* Section 3C: Automatic Rolling Local Backups & Safe Restore (Backup & Data Safety) */}
+        <VaultBackupSection
+          onStatusMessage={(msg) => setStatusMessage(msg)}
+          onVaultRestored={() => void loadStats()}
+        />
 
         {/* Section 4: Multi-Format File Import & Vault Portability */}
         <section className="bg-oled-panel border border-oled-border rounded-2xl p-5 space-y-4">
@@ -946,7 +1302,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               <span>File Import, Export &amp; Vault Backup</span>
             </h2>
             <p className="text-xs text-oled-muted mt-0.5 leading-relaxed">
-              Import <code className="text-brand-400">.pdf</code>, <code className="text-brand-400">.epub</code>, <code className="text-brand-400">.md</code>, or <code className="text-brand-400">.txt</code> files directly into StudyFey, or export your entire offline vault as <code className="text-brand-400">.zip</code> or <code className="text-brand-400">.fey</code>.
+              Import <code className="text-brand-400">.apkg</code>, <code className="text-brand-400">.colpkg</code>, <code className="text-brand-400">.tsv</code>, <code className="text-brand-400">.csv</code>, <code className="text-brand-400">.pdf</code>, <code className="text-brand-400">.epub</code>, <code className="text-brand-400">.md</code>, <code className="text-brand-400">.txt</code>, or <code className="text-brand-400">.json</code> files directly into StudyFey, or export your entire offline vault as <code className="text-brand-400">.zip</code> or <code className="text-brand-400">.fey</code>.
             </p>
           </div>
 
@@ -972,7 +1328,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-accent-500 hover:bg-accent-600 text-white font-semibold text-xs cursor-pointer transition shadow-sm"
             >
               <FileUp className="w-4 h-4" />
-              <span>Import PDF / EPUB / MD / TXT</span>
+              <span>Import Anki / PDF / Docs</span>
             </button>
 
             <button

@@ -22,12 +22,16 @@ import {
   ExternalLink,
   RefreshCw,
   Download,
+  ArrowLeftRight,
+  ArrowUpDown,
+  PanelTop,
 } from 'lucide-react';
 import { db } from '../db';
 import { hasUserClearedSamples } from '../db/seed';
 import type { Book, BookHighlight, Deck, FeynmanSession, Flashcard, Note } from '../types';
 import { MarkdownWithMath } from '../utils/katex';
-import { parseEpubFromDataUrl, type ParsedEpub } from '../utils/epubParser';
+import { parseEpubFromBlob, parseEpubFromDataUrl, type ParsedEpub } from '../utils/epubParser';
+import { getFileBlob } from '../db/mediaAndTemplatesDb';
 import {
   PdfReaderView,
   type PdfTocEntry,
@@ -44,12 +48,24 @@ import {
   isAndroidNativeBridgeAvailable,
   openNativeFilePicker,
 } from '../utils/nativeBridge';
+import {
+  BOOK_NAV_SETTINGS_EVENT,
+  loadBookNavSettings,
+  saveBookNavSettings,
+} from '../utils/bookNavSettings';
+import type { BookNavMode } from '../types';
 
 interface BooksWorkspaceProps {
   initialBookId?: string;
+  initialBookPage?: number;
+  refreshTick?: number;
   onNavigateToCards?: (deckId: string) => void;
   onNavigateToNotes?: (noteId: string) => void;
   onNavigateToFeynmanSession?: (sessionId: string) => void;
+  onRequestImportFile?: (
+    file: File,
+    context?: { defaultDestination?: 'notes' | 'books' | 'flashcards' }
+  ) => void;
 }
 
 const DEFAULT_BOOK_CONTENT = `# Quantum Mechanics & Modern Physics: A Primer for Stylus Thinkers
@@ -118,8 +134,11 @@ function deriveShortConceptTitle(bookTitle: string, passage: string): string {
 
 export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
   initialBookId,
+  initialBookPage,
+  refreshTick,
   onNavigateToCards,
   onNavigateToFeynmanSession,
+  onRequestImportFile,
 }) => {
   const [books, setBooks] = useState<Book[]>([]);
   const [selectedBook, setSelectedBook] = useState<Book | null>(null);
@@ -149,6 +168,25 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     const saved = parseInt(localStorage.getItem(LS_READER_FONT_SIZE) || '16', 10);
     return Number.isFinite(saved) && saved >= 12 && saved <= 28 ? saved : 16;
   });
+
+  // Navigation mode for Books (default: 'horizontal' Side Scrolling)
+  const [booksNavMode, setBooksNavMode] = useState<BookNavMode>(
+    () => loadBookNavSettings().booksNavMode
+  );
+  const epubHorizontalStripRef = useRef<HTMLDivElement | null>(null);
+  const epubChapterRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const epubProgrammaticScrollRef = useRef<number>(0);
+
+  useEffect(() => {
+    const syncNav = () => setBooksNavMode(loadBookNavSettings().booksNavMode);
+    window.addEventListener(BOOK_NAV_SETTINGS_EVENT, syncNav);
+    return () => window.removeEventListener(BOOK_NAV_SETTINGS_EVENT, syncNav);
+  }, []);
+
+  const handleSetBooksNavMode = (mode: BookNavMode) => {
+    setBooksNavMode(mode);
+    saveBookNavSettings({ booksNavMode: mode });
+  };
 
   // Active text selection floating action bar
   const [selectedPassage, setSelectedPassage] = useState<string>('');
@@ -202,7 +240,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
-  }, [initialBookId]);
+  }, [initialBookId, initialBookPage, refreshTick]);
 
   const loadBooks = async () => {
     try {
@@ -246,7 +284,28 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
         if (initialBookId) {
           const target = allBooks.find((b) => b.id === initialBookId);
           if (target) {
-            setSelectedBook(target);
+            if (initialBookPage && initialBookPage >= 1) {
+              const clampedPage = Math.min(
+                Math.max(1, target.totalPages || initialBookPage),
+                Math.max(1, initialBookPage)
+              );
+              const targetRatio =
+                target.type === 'md' || target.type === 'txt'
+                  ? Math.min(0.95, Math.max(0, (clampedPage - 1) / Math.max(1, target.totalPages || 1)))
+                  : target.lastScrollRatio;
+              const jumpedBook: Book = {
+                ...target,
+                currentPage: clampedPage,
+                lastScrollRatio: targetRatio,
+              };
+              setSelectedBook(jumpedBook);
+              void db.books.update(target.id, {
+                currentPage: clampedPage,
+                ...(targetRatio !== undefined ? { lastScrollRatio: targetRatio } : {}),
+              });
+            } else {
+              setSelectedBook(target);
+            }
           } else if (!selectedBook) {
             setSelectedBook(allBooks[0]);
           }
@@ -293,7 +352,18 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     setEpubLoading(true);
     setEpubError(null);
 
-    parseEpubFromDataUrl(selectedBook.contentOrData, selectedBook.id)
+    const loadEpub = async (): Promise<ParsedEpub> => {
+      if (selectedBook.blobId) {
+        const stored = await getFileBlob(selectedBook.blobId);
+        if (!stored?.blob) {
+          throw new Error('Stored EPUB binary could not be found in IndexedDB.');
+        }
+        return parseEpubFromBlob(stored.blob, selectedBook.blobId);
+      }
+      return parseEpubFromDataUrl(selectedBook.contentOrData, selectedBook.id);
+    };
+
+    loadEpub()
       .then((parsed) => {
         if (cancelled) return;
         setParsedEpub(parsed);
@@ -312,7 +382,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedBook?.id, selectedBook?.type]);
+  }, [selectedBook?.id, selectedBook?.type, selectedBook?.blobId]);
 
   // Restore scroll position for .txt, .md, and .epub when book/chapter finishes loading
   useEffect(() => {
@@ -335,14 +405,19 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     }
   }, [selectedBook?.id, selectedBook?.currentPage, epubLoading]);
 
-  // Multi-format import (.pdf, .epub, .txt, .md) with strict pre-read validation
+  // Multi-format import (.pdf, .epub, .txt, .md, .json, .csv) routed through Destination Chooser when available
   const processUploadedBookFile = (file: File) => {
     const check = validateImportFile(file);
     if (!check.valid) {
       showToast(
         'error',
-        check.error || 'Unsupported file type. Only PDF, EPUB, TXT, and MD files are supported.'
+        check.error || 'Unsupported file type. Only PDF, EPUB, TXT, MD, JSON, and CSV files are supported.'
       );
+      return;
+    }
+
+    if (onRequestImportFile) {
+      onRequestImportFile(file, { defaultDestination: 'books' });
       return;
     }
 
@@ -660,6 +735,17 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
         progress: pct,
         lastScrollRatio: scrollRatio ?? 0,
       });
+      if (booksNavMode !== 'floating') {
+        const chEl = epubChapterRefs.current.get(clampedPage - 1);
+        if (chEl) {
+          epubProgrammaticScrollRef.current = Date.now();
+          chEl.scrollIntoView({
+            behavior: 'smooth',
+            block: booksNavMode === 'vertical' ? 'start' : 'nearest',
+            inline: booksNavMode === 'horizontal' ? 'center' : 'nearest',
+          });
+        }
+      }
     } else if (selectedBook.type === 'pdf') {
       const pct = Math.round((clampedPage / total) * 100);
       await updateBookProgressState(selectedBook.id, {
@@ -857,7 +943,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
         {/* Supported formats hint */}
         <div className="px-4 py-2 border-b border-oled-border text-[10px] text-oled-muted flex items-center justify-between">
           <span>Offline Library ({books.length})</span>
-          <span className="font-mono text-zinc-400">.PDF • .EPUB • .MD • .TXT</span>
+          <span className="font-mono text-zinc-400">.PDF • .EPUB • .MD • .TXT • .JSON • .CSV</span>
         </div>
 
         {/* Books List */}
@@ -1022,6 +1108,41 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                   <span className="hidden lg:inline">Dark</span>
                 </button>
               </div>
+
+              {/* 3-Way Page Navigation Mode Switcher (PDF / EPUB) */}
+              {(selectedBook.type === 'pdf' || selectedBook.type === 'epub') && (
+                <div
+                  className="flex items-center gap-0.5 bg-oled-card p-1 rounded-xl border border-oled-border"
+                  title="Page Navigation Mode (also configurable in Settings)"
+                >
+                  {(
+                    [
+                      { id: 'horizontal', label: 'Side', icon: ArrowLeftRight, title: 'Side Scrolling (Default)' },
+                      { id: 'vertical', label: 'Scroll', icon: ArrowUpDown, title: 'Scroll Down' },
+                      { id: 'floating', label: 'Bar', icon: PanelTop, title: 'Floating Top Bar' },
+                    ] as const
+                  ).map((opt) => {
+                    const Icon = opt.icon;
+                    const active = booksNavMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleSetBooksNavMode(opt.id)}
+                        className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition ${
+                          active
+                            ? 'bg-brand-500 text-white shadow-sm'
+                            : 'text-oled-muted hover:text-white'
+                        }`}
+                        title={opt.title}
+                      >
+                        <Icon className="w-3 h-3" />
+                        <span className="hidden xl:inline">{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {/* Font scaling control */}
               <div className="hidden sm:flex items-center gap-1.5 bg-oled-card px-2.5 py-1 rounded-xl border border-oled-border text-xs text-oled-muted">
@@ -1223,16 +1344,25 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
               className={`ebook-reader-surface ${surfaceThemeClass} flex-1 overflow-y-auto p-6 md:p-10 transition-colors duration-200 selection:bg-brand-500/40 select-text`}
               style={{ fontSize: `${fontSize}px` }}
             >
-              <div className="max-w-3xl mx-auto">
+              <div
+                className={
+                  (selectedBook.type === 'pdf' || selectedBook.type === 'epub') &&
+                  booksNavMode === 'horizontal'
+                    ? 'w-full max-w-5xl mx-auto'
+                    : 'max-w-3xl mx-auto'
+                }
+              >
                 {/* 1. PDF Reader */}
                 {selectedBook.type === 'pdf' && (
                   <PdfReaderView
                     bookId={selectedBook.id}
                     title={selectedBook.title}
                     contentOrData={selectedBook.contentOrData}
+                    blobId={selectedBook.blobId}
                     currentPage={selectedBook.currentPage || 1}
                     readerTheme={readerTheme}
                     fontSize={fontSize}
+                    navMode={booksNavMode}
                     onPageChange={(page, total) => {
                       const pct = Math.round((page / Math.max(1, total)) * 100);
                       updateBookProgressState(selectedBook.id, {
@@ -1246,9 +1376,9 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                   />
                 )}
 
-                {/* 2. EPUB Reader */}
+                {/* 2. EPUB Reader (Supports Side Scrolling, Scroll Down, & Floating Top Bar) */}
                 {selectedBook.type === 'epub' && (
-                  <div className="space-y-6">
+                  <div className="space-y-4 relative">
                     {epubLoading ? (
                       <div className="py-24 flex flex-col items-center gap-3 text-xs opacity-70">
                         <RefreshCw className="w-6 h-6 animate-spin text-brand-400" />
@@ -1258,62 +1388,185 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                       <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-xs text-red-400">
                         {epubError}
                       </div>
-                    ) : activeEpubChapter ? (
-                      <>
-                        {/* Chapter Header */}
-                        <div className="pb-4 border-b border-current/15 flex items-center justify-between gap-3">
-                          <div>
-                            <span className="text-[11px] uppercase tracking-wider font-mono opacity-60 block">
-                              Chapter {activeEpubChapterIdx + 1} of{' '}
-                              {parsedEpub?.chapters.length || 1}
-                            </span>
-                            <h1 className="text-xl font-bold mt-0.5">
-                              {activeEpubChapter.title}
-                            </h1>
+                    ) : parsedEpub && parsedEpub.chapters.length > 0 ? (
+                      booksNavMode === 'floating' ? (
+                        <>
+                          {/* Mode 3: Floating Black Top Pill Bar */}
+                          <div className="sticky top-2 z-30 flex justify-center pointer-events-none">
+                            <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/90 backdrop-blur-md border border-zinc-700/80 text-xs text-white shadow-2xl select-none">
+                              <button
+                                type="button"
+                                disabled={activeEpubChapterIdx <= 0}
+                                onClick={() =>
+                                  handleJumpToPageOrChapter(activeEpubChapterIdx, 0)
+                                }
+                                className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+                              >
+                                <ChevronLeft className="w-3.5 h-3.5" />
+                                <span>Back</span>
+                              </button>
+                              <span className="px-2.5 border-x border-zinc-700/80 font-mono text-[11px] text-zinc-200">
+                                Ch {activeEpubChapterIdx + 1} / {parsedEpub.chapters.length}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={activeEpubChapterIdx >= parsedEpub.chapters.length - 1}
+                                onClick={() =>
+                                  handleJumpToPageOrChapter(activeEpubChapterIdx + 2, 0)
+                                }
+                                className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+                              >
+                                <span>Forward</span>
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {activeEpubChapter && (
+                            <>
+                              <div className="pb-4 border-b border-current/15 flex items-center justify-between gap-3">
+                                <div>
+                                  <span className="text-[11px] uppercase tracking-wider font-mono opacity-60 block">
+                                    Chapter {activeEpubChapterIdx + 1} of{' '}
+                                    {parsedEpub.chapters.length}
+                                  </span>
+                                  <h1 className="text-xl font-bold mt-0.5">
+                                    {activeEpubChapter.title}
+                                  </h1>
+                                </div>
+                              </div>
+                              <article
+                                onClick={handleEpubContainerClick}
+                                className="epub-prose leading-relaxed font-serif"
+                                dangerouslySetInnerHTML={{ __html: activeEpubChapter.html }}
+                              />
+                            </>
+                          )}
+                        </>
+                      ) : booksNavMode === 'horizontal' ? (
+                        <div className="space-y-3">
+                          {/* Subtle Side-Scrolling Indicator & Arrow Nudge */}
+                          {parsedEpub.chapters.length > 1 && (
+                            <div className="flex justify-center">
+                              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/60 border border-zinc-700/60 text-[11px] text-zinc-200 select-none">
+                                <button
+                                  type="button"
+                                  disabled={activeEpubChapterIdx <= 0}
+                                  onClick={() =>
+                                    handleJumpToPageOrChapter(activeEpubChapterIdx, 0)
+                                  }
+                                  className="p-0.5 rounded hover:bg-white/15 disabled:opacity-30"
+                                >
+                                  <ChevronLeft className="w-3.5 h-3.5" />
+                                </button>
+                                <span className="font-mono">
+                                  Side Scroll · Ch {activeEpubChapterIdx + 1} /{' '}
+                                  {parsedEpub.chapters.length}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={activeEpubChapterIdx >= parsedEpub.chapters.length - 1}
+                                  onClick={() =>
+                                    handleJumpToPageOrChapter(activeEpubChapterIdx + 2, 0)
+                                  }
+                                  className="p-0.5 rounded hover:bg-white/15 disabled:opacity-30"
+                                >
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          <div
+                            ref={epubHorizontalStripRef}
+                            onScroll={() => {
+                              if (Date.now() - epubProgrammaticScrollRef.current < 450) return;
+                              const strip = epubHorizontalStripRef.current;
+                              if (!strip || !selectedBook) return;
+                              const stripRect = strip.getBoundingClientRect();
+                              const cx = stripRect.left + stripRect.width / 2;
+                              let bestIdx = activeEpubChapterIdx;
+                              let bestDist = Infinity;
+                              epubChapterRefs.current.forEach((el, idx) => {
+                                const r = el.getBoundingClientRect();
+                                const d = Math.abs(r.left + r.width / 2 - cx);
+                                if (d < bestDist) {
+                                  bestDist = d;
+                                  bestIdx = idx;
+                                }
+                              });
+                              if (bestIdx + 1 !== (selectedBook.currentPage || 1)) {
+                                const total = parsedEpub.chapters.length;
+                                updateBookProgressState(selectedBook.id, {
+                                  currentPage: bestIdx + 1,
+                                  totalPages: total,
+                                  progress: Math.round(((bestIdx + 1) / total) * 100),
+                                });
+                              }
+                            }}
+                            className="flex flex-row overflow-x-auto snap-x snap-mandatory gap-6 pb-6 scroll-smooth"
+                          >
+                            {parsedEpub.chapters.map((ch, idx) => (
+                              <div
+                                key={`epub-h-${ch.id}-${idx}`}
+                                ref={(el) => {
+                                  if (el) epubChapterRefs.current.set(idx, el);
+                                  else epubChapterRefs.current.delete(idx);
+                                }}
+                                className="w-full max-w-3xl flex-shrink-0 snap-center px-2 sm:px-6"
+                              >
+                                <div className="pb-4 mb-5 border-b border-current/15">
+                                  <span className="text-[11px] uppercase tracking-wider font-mono opacity-60 block">
+                                    Chapter {idx + 1} of {parsedEpub.chapters.length}
+                                  </span>
+                                  <h1 className="text-xl font-bold mt-0.5">{ch.title}</h1>
+                                </div>
+                                <article
+                                  onClick={handleEpubContainerClick}
+                                  className="epub-prose leading-relaxed font-serif"
+                                  dangerouslySetInnerHTML={{ __html: ch.html }}
+                                />
+                              </div>
+                            ))}
                           </div>
                         </div>
-
-                        {/* Chapter XHTML Body */}
-                        <article
-                          onClick={handleEpubContainerClick}
-                          className="epub-prose leading-relaxed font-serif"
-                          dangerouslySetInnerHTML={{ __html: activeEpubChapter.html }}
-                        />
-
-                        {/* Chapter Prev / Next Footer */}
-                        <div className="pt-8 mt-8 border-t border-current/15 flex items-center justify-between gap-4">
-                          <button
-                            type="button"
-                            disabled={activeEpubChapterIdx <= 0}
-                            onClick={() =>
-                              handleJumpToPageOrChapter(activeEpubChapterIdx, 0)
-                            }
-                            className="px-4 py-2 rounded-xl border border-current/20 hover:bg-current/5 disabled:opacity-30 text-xs font-semibold flex items-center gap-1.5 transition"
-                          >
-                            <ChevronLeft className="w-4 h-4" />
-                            <span>Previous Chapter</span>
-                          </button>
-
-                          <span className="text-xs font-mono opacity-70">
-                            {activeEpubChapterIdx + 1} / {parsedEpub?.chapters.length || 1}
-                          </span>
-
-                          <button
-                            type="button"
-                            disabled={
-                              !parsedEpub ||
-                              activeEpubChapterIdx >= parsedEpub.chapters.length - 1
-                            }
-                            onClick={() =>
-                              handleJumpToPageOrChapter(activeEpubChapterIdx + 2, 0)
-                            }
-                            className="px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white disabled:opacity-30 text-xs font-semibold flex items-center gap-1.5 transition"
-                          >
-                            <span>Next Chapter</span>
-                            <ChevronRight className="w-4 h-4" />
-                          </button>
+                      ) : (
+                        /* Mode 2: Continuous Scroll Down */
+                        <div className="space-y-12 pb-12">
+                          {parsedEpub.chapters.map((ch, idx) => (
+                            <section
+                              key={`epub-v-${ch.id}-${idx}`}
+                              ref={(el) => {
+                                if (el) epubChapterRefs.current.set(idx, el as HTMLDivElement);
+                                else epubChapterRefs.current.delete(idx);
+                              }}
+                              onMouseEnter={() => {
+                                if (selectedBook && selectedBook.currentPage !== idx + 1) {
+                                  const total = parsedEpub.chapters.length;
+                                  updateBookProgressState(selectedBook.id, {
+                                    currentPage: idx + 1,
+                                    totalPages: total,
+                                    progress: Math.round(((idx + 1) / total) * 100),
+                                  });
+                                }
+                              }}
+                              className="pb-8 border-b border-current/15 last:border-b-0"
+                            >
+                              <div className="pb-4 mb-5 border-b border-current/10">
+                                <span className="text-[11px] uppercase tracking-wider font-mono opacity-60 block">
+                                  Chapter {idx + 1} of {parsedEpub.chapters.length}
+                                </span>
+                                <h1 className="text-xl font-bold mt-0.5">{ch.title}</h1>
+                              </div>
+                              <article
+                                onClick={handleEpubContainerClick}
+                                className="epub-prose leading-relaxed font-serif"
+                                dangerouslySetInnerHTML={{ __html: ch.html }}
+                              />
+                            </section>
+                          ))}
                         </div>
-                      </>
+                      )
                     ) : (
                       <p className="text-xs opacity-60">No readable chapters found in EPUB.</p>
                     )}

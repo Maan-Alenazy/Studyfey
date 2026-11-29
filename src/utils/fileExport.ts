@@ -1,8 +1,20 @@
 import JSZip from 'jszip';
 import { db } from '../db';
-import type { Book, Note, NotePageBackground, NotePageSize, NotePaperType, Stroke } from '../types';
+import { getFileBlob, saveFileBlob } from '../db/mediaAndTemplatesDb';
+import type {
+  Book,
+  FlashcardImportSummary,
+  ImportDestinationChoice,
+  Note,
+  NotePageBackground,
+  NotePageSize,
+  NotePaperType,
+  NoteSourceFileType,
+  Stroke,
+} from '../types';
 import { restoreNotebookFromFey, serializeVaultToFeyBundle } from './feyBackup';
-import { parseEpubFromDataUrl } from './epubParser';
+import { parseEpubFromBlob, parseEpubFromDataUrl } from './epubParser';
+import { importFileIntoFlashcards } from './flashcardFileImporter';
 import { renderSingleStroke } from './inkRenderer';
 import { getStrokeBoundingBox } from './canvasGeometry';
 import {
@@ -13,9 +25,19 @@ import {
 } from './noteDefaults';
 import { saveBlobToDevice } from './nativeBridge';
 
-export const ALLOWED_IMPORT_EXTENSIONS = ['pdf', 'epub', 'txt', 'md'] as const;
+export const FLASHCARD_ONLY_EXTENSIONS = ['apkg', 'colpkg', 'tsv'] as const;
+export const MULTI_PURPOSE_IMPORT_EXTENSIONS = ['pdf', 'epub', 'txt', 'md', 'json', 'csv'] as const;
+export const ALLOWED_IMPORT_EXTENSIONS = [
+  ...MULTI_PURPOSE_IMPORT_EXTENSIONS,
+  ...FLASHCARD_ONLY_EXTENSIONS,
+] as const;
+
 export const IMPORT_FILE_ACCEPT =
-  '.pdf,.epub,.txt,.md,application/pdf,application/epub+zip,text/plain,text/markdown';
+  '.pdf,.epub,.txt,.md,.json,.csv,.tsv,.apkg,.colpkg,application/pdf,application/epub+zip,text/plain,text/markdown,application/json,text/csv,text/tab-separated-values,application/octet-stream';
+
+export function isFlashcardOnlyExtension(ext: string): boolean {
+  return (FLASHCARD_ONLY_EXTENSIONS as readonly string[]).includes(ext.toLowerCase());
+}
 
 export function getFileExtension(filename: string): string {
   const clean = (filename || '').trim();
@@ -30,14 +52,14 @@ export function validateImportFile(
 ): { valid: boolean; ext: string; error?: string } {
   const ext = getFileExtension(file.name);
   const allowed: string[] = options.allowBackup
-    ? [...ALLOWED_IMPORT_EXTENSIONS, 'fey', 'json']
+    ? [...ALLOWED_IMPORT_EXTENSIONS, 'fey']
     : [...ALLOWED_IMPORT_EXTENSIONS];
 
   if (!ext || !allowed.includes(ext)) {
     const label = ext ? `.${ext}` : 'unknown format';
     const expected = options.allowBackup
-      ? 'PDF, EPUB, TXT, MD, or .fey backup'
-      : 'PDF, EPUB, TXT, or MD';
+      ? 'PDF, EPUB, TXT, MD, JSON, CSV, TSV, Anki (.apkg/.colpkg), or .fey backup'
+      : 'PDF, EPUB, TXT, MD, JSON, CSV, TSV, or Anki (.apkg/.colpkg)';
     return {
       valid: false,
       ext,
@@ -671,11 +693,17 @@ ${imageManifestItems.join('\n')}
  * Exports any book stored in the local Books IndexedDB library back to its original file format
  * (.pdf, .epub, .md, or .txt).
  */
-export function exportBookFile(book: Book) {
+export async function exportBookFile(book: Book) {
   const baseName = sanitizeFilename(book.title, 'book');
   if (book.type === 'pdf' || book.type === 'epub') {
     const mime =
       book.type === 'pdf' ? 'application/pdf' : 'application/epub+zip';
+    if (book.blobId) {
+      const stored = await getFileBlob(book.blobId);
+      if (stored?.blob) {
+        return triggerBlobDownload(stored.blob, `${baseName}.${book.type}`);
+      }
+    }
     const bytes = dataUrlToUint8Array(book.contentOrData);
     const blob = new Blob([bytes as BlobPart], { type: mime });
     return triggerBlobDownload(blob, `${baseName}.${book.type}`);
@@ -744,9 +772,10 @@ export function exportBookHighlights(book: Book, format: 'md' | 'txt' = 'md') {
 }
 
 export interface ImportedFileResult {
-  kind: 'note' | 'book_and_note' | 'fey_backup';
+  kind: 'note' | 'book' | 'book_and_note' | 'fey_backup' | 'flashcards';
   note?: Note;
   book?: Book;
+  flashcards?: FlashcardImportSummary;
   message: string;
 }
 
@@ -759,22 +788,81 @@ function readFileAsText(file: File): Promise<string> {
   });
 }
 
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve((reader.result as string) || '');
-    reader.onerror = () => reject(new Error('Failed to read binary file.'));
-    reader.readAsDataURL(file);
-  });
+function parseCsvLine(line: string): string[] {
+  const cells: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function formatCsvForEditor(csvText: string, title: string): string {
+  const lines = csvText
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((l) => l.trim().length > 0);
+  if (lines.length === 0) return `# ${title}\n\n`;
+
+  const rows = lines.slice(0, 200).map(parseCsvLine);
+  const colCount = Math.max(1, ...rows.map((r) => r.length));
+  const normalizeRow = (r: string[]) =>
+    Array.from({ length: colCount }, (_, idx) => (r[idx] || '').replace(/\|/g, '\\|'));
+
+  const header = normalizeRow(rows[0]);
+  const separator = Array.from({ length: colCount }, () => '---');
+  const body = rows.slice(1).map(normalizeRow);
+
+  const mdLines = [
+    `# ${title}`,
+    '',
+    `| ${header.join(' | ')} |`,
+    `| ${separator.join(' | ')} |`,
+    ...body.map((r) => `| ${r.join(' | ')} |`),
+  ];
+
+  if (lines.length > 200) {
+    mdLines.push('', `> _Showing first 200 of ${lines.length} CSV rows._`);
+  }
+
+  return mdLines.join('\n');
+}
+
+function formatJsonForEditor(jsonText: string, title: string): string {
+  let pretty = jsonText;
+  try {
+    pretty = JSON.stringify(JSON.parse(jsonText), null, 2);
+  } catch {
+    // Keep raw text if malformed JSON
+  }
+  return `# ${title}\n\n\`\`\`json\n${pretty}\n\`\`\`\n`;
 }
 
 /**
- * Unified importer for StudyFey:
- * Validates extension strictly BEFORE reading/parsing so .mp4 or unsupported binary files
- * never lock or freeze the app.
+ * Destination-aware multi-format file importer:
+ * - Validates file extension strictly BEFORE reading/parsing (.mp4/media rejected immediately).
+ * - Stores large PDF & EPUB binaries natively as `Blob` records in IndexedDB (never base64 in localStorage).
+ * - Supports opening in Notes (direct Markdown/KaTeX edit or paginated PDF/EPUB stylus annotator),
+ *   adding to Books (Reader Library), or reusing a single shared Blob ID for both.
  */
-export async function importExternalStudyFile(
+export async function importFileWithDestination(
   file: File,
+  choice: ImportDestinationChoice,
   options: { folderId?: string | null; allowBackup?: boolean } = {}
 ): Promise<ImportedFileResult> {
   const check = validateImportFile(file, { allowBackup: options.allowBackup });
@@ -787,7 +875,7 @@ export async function importExternalStudyFile(
   const defaults = loadNoteDefaults();
   const now = Date.now();
 
-  if (ext === 'fey' || ext === 'json') {
+  if (ext === 'fey') {
     const text = await readFileAsText(file);
     const raw = JSON.parse(text);
     const restoredNote = await restoreNotebookFromFey(raw);
@@ -798,41 +886,116 @@ export async function importExternalStudyFile(
     };
   }
 
-  if (ext === 'md' || ext === 'txt') {
+  // Flashcard-only formats (.apkg, .colpkg, .tsv) or explicit "Flashcards" destination
+  if (choice.destination === 'flashcards' || isFlashcardOnlyExtension(ext)) {
+    const summary = await importFileIntoFlashcards(file);
+    return {
+      kind: 'flashcards',
+      flashcards: summary,
+      message: `Imported ${summary.cardCount} flashcard${summary.cardCount === 1 ? '' : 's'} into "${summary.deckTitle}"${
+        summary.mediaCount > 0 ? ` (${summary.mediaCount} diagrams extracted)` : ''
+      }.`,
+    };
+  }
+
+  // Check if a .json file is actually a StudyFey backup bundle
+  if (ext === 'json' && options.allowBackup) {
+    const text = await readFileAsText(file);
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && parsed.format === 'studyfey.fey') {
+        const restoredNote = await restoreNotebookFromFey(parsed);
+        return {
+          kind: 'fey_backup',
+          note: restoredNote,
+          message: `Restored "${restoredNote.title}" from StudyFey backup.`,
+        };
+      }
+    } catch {
+      // Treat as regular JSON document
+    }
+  }
+
+  // Text-based formats (.txt, .md, .json, .csv)
+  if (ext === 'md' || ext === 'txt' || ext === 'json' || ext === 'csv') {
     const rawText = await readFileAsText(file);
+
+    if (choice.destination === 'books') {
+      const bookType: Book['type'] = ext === 'txt' ? 'txt' : 'md';
+      const formattedBookContent =
+        ext === 'csv'
+          ? formatCsvForEditor(rawText, baseTitle)
+          : ext === 'json'
+          ? formatJsonForEditor(rawText, baseTitle)
+          : rawText;
+
+      const newBook: Book = {
+        id: `book-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        title: baseTitle,
+        type: bookType,
+        contentOrData: formattedBookContent,
+        fileSize: file.size,
+        progress: 0,
+        currentPage: 1,
+        totalPages: Math.max(1, Math.ceil(formattedBookContent.length / 1800)),
+        lastScrollRatio: 0,
+        highlights: [],
+        bookmarks: [],
+        createdAt: now,
+      };
+      await db.books.add(newBook);
+      return {
+        kind: 'book',
+        book: newBook,
+        message: `Added "${file.name}" to Books Reader Library.`,
+      };
+    }
+
+    const noteContent =
+      ext === 'csv'
+        ? formatCsvForEditor(rawText, baseTitle)
+        : ext === 'json'
+        ? formatJsonForEditor(rawText, baseTitle)
+        : rawText;
+
     const newNote: Note = {
       id: `note-${now}-${Math.random().toString(36).slice(2, 6)}`,
       folderId: options.folderId ?? null,
       title: baseTitle,
-      content: rawText,
+      content: noteContent,
       paperType: defaults.paperType,
       canvasMode: defaults.canvasMode,
       pageCount: defaults.initialPageCount,
       pageSize: defaults.pageSize,
       pageBackground: defaults.pageBackground,
       tags: ['Imported', ext.toUpperCase()],
+      sourceFileType: ext as NoteSourceFileType,
+      sourceFileName: file.name,
       createdAt: now,
       updatedAt: now,
     };
     await db.notes.add(newNote);
+
     return {
       kind: 'note',
       note: newNote,
-      message: `Imported "${file.name}" as a study note.`,
+      message: `Opened "${file.name}" in Notes for editing & stylus annotation.`,
     };
   }
 
+  // Binary document formats (.pdf, .epub) stored as native Blob in IndexedDB
   if (ext === 'pdf' || ext === 'epub') {
-    const dataUrl = await readFileAsDataUrl(file);
-    const bookId = `book-${now}-${Math.random().toString(36).slice(2, 6)}`;
+    const mime = ext === 'pdf' ? 'application/pdf' : 'application/epub+zip';
+    const blobRecord = await saveFileBlob(file, file.name, file.type || mime);
+
     let resolvedTitle = baseTitle;
     let resolvedAuthor: string | undefined;
     let totalPages = 1;
-    let noteSummaryLines: string[] = [];
+    const noteSummaryLines: string[] = [];
 
     if (ext === 'epub') {
       try {
-        const parsed = await parseEpubFromDataUrl(dataUrl, bookId);
+        const parsed = await parseEpubFromBlob(file, blobRecord.id);
         if (parsed.title && parsed.title !== 'Untitled EPUB') {
           resolvedTitle = parsed.title;
         }
@@ -846,66 +1009,118 @@ export async function importExternalStudyFile(
           noteSummaryLines.push('');
         }
       } catch (err) {
-        console.warn('EPUB parse warning during import:', err);
+        console.warn('EPUB metadata parse warning during import:', err);
       }
     }
 
-    const newBook: Book = {
-      id: bookId,
-      title: resolvedTitle,
-      author: resolvedAuthor,
-      type: ext,
-      contentOrData: dataUrl,
-      fileSize: file.size,
-      progress: 0,
-      currentPage: 1,
-      totalPages,
-      lastScrollRatio: 0,
-      highlights: [],
-      bookmarks: [],
-      createdAt: now,
-    };
-    await db.books.add(newBook);
+    if (choice.destination === 'books') {
+      const bookId = `book-${now}-${Math.random().toString(36).slice(2, 6)}`;
+      const newBook: Book = {
+        id: bookId,
+        title: resolvedTitle,
+        author: resolvedAuthor,
+        type: ext,
+        contentOrData: '',
+        blobId: blobRecord.id,
+        fileSize: file.size,
+        progress: 0,
+        currentPage: 1,
+        totalPages,
+        lastScrollRatio: 0,
+        highlights: [],
+        bookmarks: [],
+        createdAt: now,
+      };
+      await db.books.add(newBook);
+      return {
+        kind: 'book',
+        book: newBook,
+        message: `Added "${resolvedTitle}" (.${ext}) to Books Reader Library.`,
+      };
+    }
+
+    // Destination: Notes (with optional shared-Blob copy in Books)
+    let linkedBook: Book | undefined;
+    if (choice.alsoKeepInBooks) {
+      const bookId = `book-${now}-${Math.random().toString(36).slice(2, 6)}`;
+      linkedBook = {
+        id: bookId,
+        title: resolvedTitle,
+        author: resolvedAuthor,
+        type: ext,
+        contentOrData: '',
+        blobId: blobRecord.id, // Reuses exact same Blob record — zero duplicate storage
+        fileSize: file.size,
+        progress: 0,
+        currentPage: 1,
+        totalPages,
+        lastScrollRatio: 0,
+        highlights: [],
+        bookmarks: [],
+        createdAt: now,
+      };
+      await db.books.add(linkedBook);
+    }
 
     const companionContent = [
       `# ${resolvedTitle}`,
       '',
-      `*Imported ${ext.toUpperCase()} document (${(file.size / 1024).toFixed(
-        1
-      )} KB) — saved to your offline Books Library & linked to this notebook.*`,
+      `*Source ${ext.toUpperCase()} (${(file.size / 1024).toFixed(1)} KB) — stored natively in IndexedDB. Handwrite with stylus or type per-page annotations without altering the original file.*`,
       '',
       ...noteSummaryLines,
-      '## Study Notes & Annotations',
+      '## Overall Study Summary',
       '',
-      '- Use the **Open Linked Document** button above to read the full file in the Digital Reader, or switch to **Stylus** mode to handwrite notes alongside it.',
+      '- Use the **Annotate** view to write stylus ink and typed notes directly on each page.',
     ].join('\n');
 
-    const companionNote: Note = {
+    const newNote: Note = {
       id: `note-${now}-${Math.random().toString(36).slice(2, 6)}`,
       folderId: options.folderId ?? null,
       title: resolvedTitle,
       content: companionContent,
       paperType: defaults.paperType,
-      canvasMode: defaults.canvasMode,
-      pageCount: defaults.initialPageCount,
+      canvasMode: 'paged',
+      pageCount: totalPages,
       pageSize: defaults.pageSize,
       pageBackground: defaults.pageBackground,
       tags: ['Imported', ext.toUpperCase()],
-      linkedBookId: bookId,
+      linkedBookId: linkedBook?.id,
+      sourceBlobId: blobRecord.id,
+      sourceFileType: ext,
+      sourceFileName: file.name,
+      sourcePageCount: totalPages,
       createdAt: now,
       updatedAt: now,
     };
-    await db.notes.add(companionNote);
+    await db.notes.add(newNote);
 
     return {
-      kind: 'book_and_note',
-      book: newBook,
-      note: companionNote,
-      message: `Imported "${resolvedTitle}" (.${ext}) into Books Library and created a linked notebook.`,
+      kind: linkedBook ? 'book_and_note' : 'note',
+      note: newNote,
+      book: linkedBook,
+      message: linkedBook
+        ? `Opened "${resolvedTitle}" (.${ext}) in Notes and saved a linked copy in Books (shared storage).`
+        : `Opened "${resolvedTitle}" (.${ext}) in Notes for paginated stylus & typed annotation.`,
     };
   }
 
-  throw new Error(`Unsupported file type ".${ext}". Only PDF, EPUB, TXT, and MD files are supported.`);
+  throw new Error(
+    `Unsupported file type ".${ext}". Only PDF, EPUB, TXT, MD, JSON, and CSV files are supported.`
+  );
+}
+
+/**
+ * Legacy wrapper preserved for callers that do not pass an explicit destination.
+ */
+export async function importExternalStudyFile(
+  file: File,
+  options: { folderId?: string | null; allowBackup?: boolean } = {}
+): Promise<ImportedFileResult> {
+  return importFileWithDestination(
+    file,
+    { destination: 'notes', alsoKeepInBooks: true },
+    options
+  );
 }
 
 /**
@@ -944,9 +1159,18 @@ export async function exportFullVaultAsZip() {
     usedBookNames.add(name);
     if (book.type === 'pdf' || book.type === 'epub') {
       try {
-        zip.file(`books/${name}`, dataUrlToUint8Array(book.contentOrData));
+        if (book.blobId) {
+          const stored = await getFileBlob(book.blobId);
+          if (stored?.blob) {
+            zip.file(`books/${name}`, stored.blob);
+            continue;
+          }
+        }
+        if (book.contentOrData) {
+          zip.file(`books/${name}`, dataUrlToUint8Array(book.contentOrData));
+        }
       } catch {
-        // skip malformed data URL
+        // skip malformed data
       }
     } else {
       zip.file(`books/${name}`, book.contentOrData || '');

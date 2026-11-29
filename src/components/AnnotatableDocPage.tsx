@@ -1,0 +1,813 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
+import { Layers, X } from 'lucide-react';
+import type {
+  FlashcardBoundingBox,
+  FlashcardSourceRef,
+  QuickCardDraft,
+  Stroke,
+  StrokePoint,
+  StrokeTool,
+} from '../types';
+import { getPageAnnotation, savePageAnnotation } from '../db/mediaAndTemplatesDb';
+import { renderSingleStroke } from '../utils/inkRenderer';
+
+export type AnnotatorTool =
+  | 'ballpoint'
+  | 'fountain'
+  | 'pencil'
+  | 'highlighter'
+  | 'eraser'
+  | 'clipcard'
+  | 'scroll';
+export type EraserKind = 'partial' | 'stroke';
+export type EpubPaperMode = 'light' | 'sepia' | 'dark';
+
+function distSq(ax: number, ay: number, bx: number, by: number): number {
+  const dx = ax - bx;
+  const dy = ay - by;
+  return dx * dx + dy * dy;
+}
+
+function findHitStrokeIds(strokes: Stroke[], pt: StrokePoint, radius: number): Set<string> {
+  const rSq = radius * radius;
+  const hits = new Set<string>();
+  for (const s of strokes) {
+    const pad = radius + s.size * 0.6;
+    const padSq = pad * pad;
+    for (const p of s.points) {
+      if (distSq(p.x, p.y, pt.x, pt.y) <= Math.max(rSq, padSq)) {
+        hits.add(s.id);
+        break;
+      }
+    }
+  }
+  return hits;
+}
+
+function erasePartialStrokes(
+  strokes: Stroke[],
+  pt: StrokePoint,
+  radius: number
+): { changed: boolean; keptStrokes: Stroke[]; createdStrokes: Stroke[] } {
+  let changed = false;
+  const keptStrokes: Stroke[] = [];
+  const createdStrokes: Stroke[] = [];
+
+  for (const stroke of strokes) {
+    const pad = radius + stroke.size * 0.5;
+    const padSq = pad * pad;
+    let strokeHit = false;
+    const segments: StrokePoint[][] = [];
+    let currentSeg: StrokePoint[] = [];
+
+    for (const p of stroke.points) {
+      if (distSq(p.x, p.y, pt.x, pt.y) <= padSq) {
+        strokeHit = true;
+        if (currentSeg.length >= 2) {
+          segments.push(currentSeg);
+        }
+        currentSeg = [];
+      } else {
+        currentSeg.push(p);
+      }
+    }
+    if (currentSeg.length >= 2) {
+      segments.push(currentSeg);
+    }
+
+    if (!strokeHit) {
+      keptStrokes.push(stroke);
+    } else {
+      changed = true;
+      segments.forEach((seg, idx) => {
+        createdStrokes.push({
+          ...stroke,
+          id: `${stroke.id}-p${idx}-${Math.random().toString(36).slice(2, 5)}`,
+          points: seg,
+        });
+      });
+    }
+  }
+
+  return { changed, keptStrokes, createdStrokes };
+}
+
+export interface PageInkActionSignal {
+  type: 'undo' | 'redo' | 'clear';
+  pageNumber: number;
+  nonce: number;
+}
+
+interface AnnotatableDocPageProps {
+  noteId: string;
+  noteTitle: string;
+  pageNumber: number;
+  totalPages: number;
+  sourceFileType: 'pdf' | 'epub';
+  pdfDoc: PDFDocumentProxy | null;
+  epubChapter: { id: string; title: string; html: string } | null;
+  epubPaper: EpubPaperMode;
+  zoom: number;
+  activeTool: AnnotatorTool;
+  eraserKind: EraserKind;
+  penColor: string;
+  highlighterColor: string;
+  strokeSize: number;
+  stylusOnly: boolean;
+  eager: boolean;
+  isActivePage: boolean;
+  inkActionSignal: PageInkActionSignal | null;
+  highlightBox: FlashcardBoundingBox | null;
+  pulseWholePage: boolean;
+  onActivatePage: (pageNumber: number) => void;
+  onRegisterEl?: (pageNumber: number, el: HTMLDivElement | null) => void;
+  onInkStatsChange?: (pageNumber: number, stats: { strokeCount: number; canUndo: boolean; canRedo: boolean }) => void;
+  onCreateFlashcard?: (draft: QuickCardDraft) => void;
+  onTextSelectionCapture?: (text: string, pageNumber: number) => void;
+}
+
+export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
+  noteId,
+  noteTitle,
+  pageNumber,
+  totalPages,
+  sourceFileType,
+  pdfDoc,
+  epubChapter,
+  epubPaper,
+  zoom,
+  activeTool,
+  eraserKind,
+  penColor,
+  highlighterColor,
+  strokeSize,
+  stylusOnly,
+  eager,
+  isActivePage,
+  inkActionSignal,
+  highlightBox,
+  pulseWholePage,
+  onActivatePage,
+  onRegisterEl,
+  onInkStatsChange,
+  onCreateFlashcard,
+  onTextSelectionCapture,
+}) => {
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pdfRenderTaskRef = useRef<RenderTask | null>(null);
+  const epubSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [inView, setInView] = useState(eager);
+  const [pageDims, setPageDims] = useState<{ width: number; height: number }>({
+    width: 820,
+    height: 1060,
+  });
+
+  // Per-page strokes + undo/redo
+  const [strokes, setStrokes] = useState<Stroke[]>([]);
+  const [undoStack, setUndoStack] = useState<Stroke[][]>([]);
+  const [redoStack, setRedoStack] = useState<Stroke[][]>([]);
+  const strokesRef = useRef<Stroke[]>([]);
+  const typedNotesCacheRef = useRef<string>('');
+
+  // Drawing & clip-region refs/state
+  const isDrawingRef = useRef(false);
+  const activePointerIdRef = useRef<number | null>(null);
+  const currentPointsRef = useRef<StrokePoint[]>([]);
+  const clipStartRef = useRef<{ x: number; y: number } | null>(null);
+  const [clipRect, setClipRect] = useState<FlashcardBoundingBox | null>(null);
+  const [clipFinished, setClipFinished] = useState(false);
+
+  useEffect(() => {
+    strokesRef.current = strokes;
+    onInkStatsChange?.(pageNumber, {
+      strokeCount: strokes.length,
+      canUndo: undoStack.length > 0,
+      canRedo: redoStack.length > 0,
+    });
+  }, [strokes, undoStack.length, redoStack.length, pageNumber, onInkStatsChange]);
+
+  useEffect(() => {
+    if (eager) setInView(true);
+  }, [eager]);
+
+  // Clear clip box when switching away from clipcard tool
+  useEffect(() => {
+    if (activeTool !== 'clipcard') {
+      setClipRect(null);
+      setClipFinished(false);
+    }
+  }, [activeTool]);
+
+  useEffect(() => {
+    const el = wrapperRef.current;
+    onRegisterEl?.(pageNumber, el);
+    if (!el) return;
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) setInView(true);
+        }
+      },
+      { rootMargin: '650px' }
+    );
+    io.observe(el);
+    return () => {
+      io.disconnect();
+      onRegisterEl?.(pageNumber, null);
+    };
+  }, [pageNumber, onRegisterEl]);
+
+  // Load saved per-page ink annotations from IndexedDB when entering view
+  useEffect(() => {
+    if (!inView) return;
+    let cancelled = false;
+    getPageAnnotation(noteId, pageNumber)
+      .then((rec) => {
+        if (cancelled) return;
+        const loaded = rec?.strokes || [];
+        strokesRef.current = loaded;
+        typedNotesCacheRef.current = rec?.typedNotes || '';
+        setStrokes(loaded);
+        setUndoStack([]);
+        setRedoStack([]);
+      })
+      .catch((err) => console.warn('Failed to load page ink:', err));
+    return () => {
+      cancelled = true;
+    };
+  }, [noteId, pageNumber, inView]);
+
+  const persistInk = useCallback(
+    async (nextStrokes: Stroke[]) => {
+      try {
+        // Read latest typedNotes so we never clobber edits made in the side pane
+        const existing = await getPageAnnotation(noteId, pageNumber);
+        const typedNotes = existing?.typedNotes ?? typedNotesCacheRef.current;
+        typedNotesCacheRef.current = typedNotes;
+        await savePageAnnotation({
+          noteId,
+          pageNumber,
+          strokes: nextStrokes,
+          typedNotes,
+          updatedAt: Date.now(),
+        });
+      } catch (err) {
+        console.warn('Failed to persist page ink:', err);
+      }
+    },
+    [noteId, pageNumber]
+  );
+
+  // Handle Undo / Redo / Clear signals dispatched from the parent toolbar
+  useEffect(() => {
+    if (!inkActionSignal || inkActionSignal.pageNumber !== pageNumber) return;
+    if (inkActionSignal.type === 'undo') {
+      if (undoStack.length === 0) return;
+      const prev = undoStack[undoStack.length - 1];
+      setUndoStack((u) => u.slice(0, -1));
+      setRedoStack((r) => [...r, strokesRef.current]);
+      strokesRef.current = prev;
+      setStrokes(prev);
+      void persistInk(prev);
+    } else if (inkActionSignal.type === 'redo') {
+      if (redoStack.length === 0) return;
+      const next = redoStack[redoStack.length - 1];
+      setRedoStack((r) => r.slice(0, -1));
+      setUndoStack((u) => [...u, strokesRef.current]);
+      strokesRef.current = next;
+      setStrokes(next);
+      void persistInk(next);
+    } else if (inkActionSignal.type === 'clear') {
+      if (strokesRef.current.length === 0) return;
+      setUndoStack((u) => [...u.slice(-24), strokesRef.current]);
+      setRedoStack([]);
+      strokesRef.current = [];
+      setStrokes([]);
+      void persistInk([]);
+    }
+  }, [inkActionSignal]);
+
+  // Render PDF page background canvas
+  useEffect(() => {
+    if (sourceFileType !== 'pdf' || !pdfDoc || !inView) return;
+    let cancelled = false;
+
+    const renderPdfPage = async () => {
+      const canvas = pdfCanvasRef.current;
+      if (!canvas) return;
+
+      if (pdfRenderTaskRef.current) {
+        try {
+          pdfRenderTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+      }
+
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+
+        const baseViewport = page.getViewport({ scale: 1 });
+        const baseScale = 820 / Math.max(1, baseViewport.width);
+        const logicalWidth = Math.round(baseViewport.width * baseScale);
+        const logicalHeight = Math.round(baseViewport.height * baseScale);
+        setPageDims({ width: logicalWidth, height: logicalHeight });
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const renderViewport = page.getViewport({ scale: baseScale * zoom * dpr });
+
+        canvas.width = Math.round(renderViewport.width);
+        canvas.height = Math.round(renderViewport.height);
+        canvas.style.width = `${Math.round(logicalWidth * zoom)}px`;
+        canvas.style.height = `${Math.round(logicalHeight * zoom)}px`;
+
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        ctx.save();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.restore();
+
+        const task = page.render({ canvasContext: ctx, viewport: renderViewport, canvas });
+        pdfRenderTaskRef.current = task;
+        await task.promise;
+      } catch (err) {
+        const errName = (err as { name?: string })?.name;
+        if (!cancelled && errName !== 'RenderingCancelledException') {
+          console.warn(`PDF page ${pageNumber} render warning:`, err);
+        }
+      }
+    };
+
+    void renderPdfPage();
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceFileType, pdfDoc, pageNumber, zoom, inView]);
+
+  // Measure EPUB chapter height so transparent ink canvas matches 1:1
+  useEffect(() => {
+    if (sourceFileType !== 'epub' || !inView) return;
+    const el = epubSurfaceRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      const unzoomedWidth = Math.max(600, Math.round(rect.width / Math.max(0.25, zoom)));
+      const unzoomedHeight = Math.max(880, Math.round(el.scrollHeight));
+      setPageDims({ width: unzoomedWidth, height: unzoomedHeight });
+    };
+
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [sourceFileType, epubChapter, zoom, inView]);
+
+  // Redraw ink strokes onto synchronized transparent overlay
+  const redrawInkCanvas = useCallback(
+    (activePreviewStroke?: Stroke | null) => {
+      const canvas = inkCanvasRef.current;
+      if (!canvas) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cssW = Math.round(pageDims.width * zoom);
+      const cssH = Math.round(pageDims.height * zoom);
+
+      if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.scale(zoom * dpr, zoom * dpr);
+
+      for (const stroke of strokesRef.current) {
+        renderSingleStroke(ctx, stroke);
+      }
+      if (activePreviewStroke) {
+        renderSingleStroke(ctx, activePreviewStroke);
+      }
+      ctx.restore();
+    },
+    [pageDims.width, pageDims.height, zoom]
+  );
+
+  useEffect(() => {
+    redrawInkCanvas(null);
+  }, [strokes, pageDims, zoom, redrawInkCanvas]);
+
+  const getLogicalPoint = (e: React.PointerEvent<HTMLCanvasElement>): StrokePoint => {
+    const canvas = inkCanvasRef.current!;
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / Math.max(0.1, zoom);
+    const y = (e.clientY - rect.top) / Math.max(0.1, zoom);
+    const pressure = e.pointerType === 'pen' && e.pressure > 0 ? e.pressure : 0.5;
+    return { x, y, pressure, t: Date.now() };
+  };
+
+  const applyEraserAtPoint = (pt: StrokePoint) => {
+    const radius = Math.max(10, strokeSize * 3.5);
+    const prev = strokesRef.current;
+
+    if (eraserKind === 'stroke') {
+      const hitIds = findHitStrokeIds(prev, pt, radius);
+      if (hitIds.size > 0) {
+        const next = prev.filter((s) => !hitIds.has(s.id));
+        setUndoStack((u) => [...u.slice(-24), prev]);
+        setRedoStack([]);
+        strokesRef.current = next;
+        setStrokes(next);
+        void persistInk(next);
+      }
+    } else {
+      const res = erasePartialStrokes(prev, pt, radius);
+      if (res.changed) {
+        const next = [...res.keptStrokes, ...res.createdStrokes];
+        setUndoStack((u) => [...u.slice(-24), prev]);
+        setRedoStack([]);
+        strokesRef.current = next;
+        setStrokes(next);
+        void persistInk(next);
+      }
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    onActivatePage(pageNumber);
+    if (activeTool === 'scroll') return;
+    if (stylusOnly && activeTool !== 'clipcard' && e.pointerType === 'touch') return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    activePointerIdRef.current = e.pointerId;
+    const pt = getLogicalPoint(e);
+
+    if (activeTool === 'clipcard') {
+      clipStartRef.current = { x: pt.x, y: pt.y };
+      setClipFinished(false);
+      setClipRect({ x: pt.x, y: pt.y, width: 1, height: 1 });
+      return;
+    }
+
+    isDrawingRef.current = true;
+    currentPointsRef.current = [pt];
+
+    if (activeTool === 'eraser') {
+      applyEraserAtPoint(pt);
+    } else {
+      const preview: Stroke = {
+        id: 'preview',
+        noteId,
+        points: [pt],
+        tool: activeTool as StrokeTool,
+        color: activeTool === 'highlighter' ? highlighterColor : penColor,
+        size: activeTool === 'highlighter' ? Math.max(14, strokeSize * 4) : strokeSize,
+        createdAt: Date.now(),
+      };
+      redrawInkCanvas(preview);
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+
+    if (activeTool === 'clipcard' && clipStartRef.current) {
+      e.preventDefault();
+      const pt = getLogicalPoint(e);
+      const sx = clipStartRef.current.x;
+      const sy = clipStartRef.current.y;
+      setClipRect({
+        x: Math.min(sx, pt.x),
+        y: Math.min(sy, pt.y),
+        width: Math.abs(pt.x - sx),
+        height: Math.abs(pt.y - sy),
+      });
+      return;
+    }
+
+    if (!isDrawingRef.current) return;
+    e.preventDefault();
+    const pt = getLogicalPoint(e);
+
+    if (activeTool === 'eraser') {
+      applyEraserAtPoint(pt);
+      return;
+    }
+
+    currentPointsRef.current.push(pt);
+    const preview: Stroke = {
+      id: 'preview',
+      noteId,
+      points: currentPointsRef.current,
+      tool: activeTool as StrokeTool,
+      color: activeTool === 'highlighter' ? highlighterColor : penColor,
+      size: activeTool === 'highlighter' ? Math.max(14, strokeSize * 4) : strokeSize,
+      createdAt: Date.now(),
+    };
+    redrawInkCanvas(preview);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+    activePointerIdRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+
+    if (activeTool === 'clipcard' && clipStartRef.current) {
+      clipStartRef.current = null;
+      setClipRect((prev) => {
+        if (!prev || prev.width < 18 || prev.height < 18) {
+          setClipFinished(false);
+          return null;
+        }
+        setClipFinished(true);
+        return prev;
+      });
+      return;
+    }
+
+    if (!isDrawingRef.current) return;
+    isDrawingRef.current = false;
+
+    if (activeTool === 'eraser') {
+      currentPointsRef.current = [];
+      return;
+    }
+
+    const pts = currentPointsRef.current;
+    currentPointsRef.current = [];
+    if (pts.length === 0) return;
+
+    const committed: Stroke = {
+      id: `pstroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      noteId,
+      points: pts,
+      tool: activeTool as StrokeTool,
+      color: activeTool === 'highlighter' ? highlighterColor : penColor,
+      size: activeTool === 'highlighter' ? Math.max(14, strokeSize * 4) : strokeSize,
+      createdAt: Date.now(),
+    };
+
+    const prev = strokesRef.current;
+    const next = [...prev, committed];
+    setUndoStack((u) => [...u.slice(-24), prev]);
+    setRedoStack([]);
+    strokesRef.current = next;
+    setStrokes(next);
+    void persistInk(next);
+  };
+
+  // Capture cropped PNG snapshot of the selected region (PDF canvas + stylus ink, or EPUB ink + excerpt)
+  const handleMakeFlashcardFromClip = () => {
+    if (!clipRect || !onCreateFlashcard) return;
+    const box = clipRect;
+    const exportScale = 2;
+    const outW = Math.max(40, Math.min(1200, Math.round(box.width * exportScale)));
+    const outH = Math.max(40, Math.min(1200, Math.round(box.height * exportScale)));
+
+    const off = document.createElement('canvas');
+    off.width = outW;
+    off.height = outH;
+    const ctx = off.getContext('2d');
+    let snapshotDataUrl: string | undefined;
+
+    if (ctx) {
+      // Fill paper background
+      ctx.fillStyle =
+        sourceFileType === 'pdf'
+          ? '#ffffff'
+          : epubPaper === 'dark'
+          ? '#14161A'
+          : epubPaper === 'sepia'
+          ? '#F4ECD8'
+          : '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+
+      // Composite rendered PDF page slice
+      if (sourceFileType === 'pdf' && pdfCanvasRef.current && pdfCanvasRef.current.width > 0) {
+        const pdfCanvas = pdfCanvasRef.current;
+        const scaleX = pdfCanvas.width / pageDims.width;
+        const scaleY = pdfCanvas.height / pageDims.height;
+        ctx.drawImage(
+          pdfCanvas,
+          box.x * scaleX,
+          box.y * scaleY,
+          box.width * scaleX,
+          box.height * scaleY,
+          0,
+          0,
+          outW,
+          outH
+        );
+      }
+
+      // Composite transparent ink overlay strokes inside the clipped box
+      ctx.save();
+      ctx.scale(outW / Math.max(1, box.width), outH / Math.max(1, box.height));
+      ctx.translate(-box.x, -box.y);
+      for (const stroke of strokesRef.current) {
+        renderSingleStroke(ctx, stroke);
+      }
+      ctx.restore();
+
+      snapshotDataUrl = off.toDataURL('image/png');
+    }
+
+    const epubExcerpt =
+      sourceFileType === 'epub' && epubChapter
+        ? `${epubChapter.title}`
+        : undefined;
+
+    const sourceRef: FlashcardSourceRef = {
+      noteId,
+      noteTitle,
+      pageNumber,
+      boundingBox: {
+        x: Math.round(box.x),
+        y: Math.round(box.y),
+        width: Math.round(box.width),
+        height: Math.round(box.height),
+      },
+      kind: sourceFileType,
+      excerpt: epubExcerpt,
+    };
+
+    onCreateFlashcard({
+      text: epubExcerpt,
+      imageDataUrl: snapshotDataUrl,
+      sourceRef,
+    });
+    setClipRect(null);
+    setClipFinished(false);
+  };
+
+  const handleEpubSelectionCapture = () => {
+    const sel = window.getSelection()?.toString().replace(/\s+/g, ' ').trim();
+    if (sel && sel.length >= 2) {
+      onTextSelectionCapture?.(sel, pageNumber);
+    }
+  };
+
+  const epubSurfaceClass =
+    epubPaper === 'light'
+      ? 'bg-white text-zinc-900'
+      : epubPaper === 'sepia'
+      ? 'bg-[#F4ECD8] text-[#3d2e1e]'
+      : 'bg-[#14161A] text-zinc-100';
+
+  const cssWidth = Math.round(pageDims.width * zoom);
+  const cssHeight = Math.round(pageDims.height * zoom);
+
+  return (
+    <div
+      ref={wrapperRef}
+      data-doc-page={pageNumber}
+      onPointerDown={() => onActivatePage(pageNumber)}
+      className={`relative flex flex-col items-center flex-shrink-0 snap-center transition-all ${
+        pulseWholePage
+          ? 'ring-4 ring-amber-400 rounded-2xl shadow-[0_0_32px_rgba(251,191,36,0.5)]'
+          : ''
+      }`}
+    >
+      <div
+        className={`relative shadow-2xl rounded-xl overflow-hidden border ${
+          isActivePage ? 'border-brand-500/50' : 'border-zinc-800'
+        }`}
+        style={{
+          width: `${cssWidth}px`,
+          minHeight: `${cssHeight}px`,
+        }}
+      >
+        {/* Layer 1: Underlying Document Page (Read-Only Source Blob) */}
+        {sourceFileType === 'pdf' ? (
+          <canvas ref={pdfCanvasRef} className="block bg-white" />
+        ) : (
+          <div
+            ref={epubSurfaceRef}
+            onMouseUp={handleEpubSelectionCapture}
+            onTouchEnd={handleEpubSelectionCapture}
+            className={`${epubSurfaceClass} p-8 sm:p-10 select-text transition-colors`}
+            style={{
+              width: `${pageDims.width}px`,
+              transform: `scale(${zoom})`,
+              transformOrigin: 'top left',
+            }}
+          >
+            {epubChapter ? (
+              <>
+                <div className="pb-3 mb-5 border-b border-current/15">
+                  <div className="text-[11px] font-mono uppercase tracking-wider opacity-60">
+                    Chapter {pageNumber} of {totalPages}
+                  </div>
+                  <h2 className="text-xl font-bold mt-0.5">{epubChapter.title}</h2>
+                </div>
+                <article
+                  className="epub-prose leading-relaxed font-serif text-[15px]"
+                  dangerouslySetInnerHTML={{ __html: epubChapter.html }}
+                />
+              </>
+            ) : (
+              <p className="text-xs opacity-60">No readable chapter found on this page.</p>
+            )}
+          </div>
+        )}
+
+        {/* Layer 2: Synchronized Transparent Stylus Ink Overlay ({ noteId, pageNumber }) */}
+        <canvas
+          ref={inkCanvasRef}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          style={{
+            width: `${cssWidth}px`,
+            height: `${cssHeight}px`,
+            touchAction:
+              activeTool === 'scroll' || (stylusOnly && activeTool !== 'clipcard')
+                ? 'pan-x pan-y'
+                : 'none',
+            pointerEvents: activeTool === 'scroll' ? 'none' : 'auto',
+          }}
+          className={`absolute inset-0 z-10 ${
+            activeTool === 'clipcard' ? 'cursor-crosshair' : 'cursor-crosshair'
+          }`}
+        />
+
+        {/* Layer 3: Clip-Region-to-Card Selection Box & Floating Action */}
+        {clipRect && (
+          <div
+            className="absolute z-30 border-2 border-dashed border-brand-400 bg-brand-500/15 rounded-lg pointer-events-none"
+            style={{
+              left: `${clipRect.x * zoom}px`,
+              top: `${clipRect.y * zoom}px`,
+              width: `${Math.max(4, clipRect.width * zoom)}px`,
+              height: `${Math.max(4, clipRect.height * zoom)}px`,
+            }}
+          >
+            {clipFinished && onCreateFlashcard && (
+              <div
+                className="absolute -bottom-11 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/90 border border-brand-400/60 shadow-2xl pointer-events-auto whitespace-nowrap"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={handleMakeFlashcardFromClip}
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold transition"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>Make Flashcard</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setClipRect(null);
+                    setClipFinished(false);
+                  }}
+                  className="p-1 rounded-lg text-zinc-400 hover:text-white"
+                  title="Cancel selection"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Layer 4: Jump-Back Animated Highlight Outline */}
+        {highlightBox && (
+          <div
+            className="absolute z-30 border-2 border-amber-400 bg-amber-400/20 rounded-xl pointer-events-none animate-pulse shadow-[0_0_26px_rgba(251,191,36,0.65)]"
+            style={{
+              left: `${highlightBox.x * zoom}px`,
+              top: `${highlightBox.y * zoom}px`,
+              width: `${Math.max(24, highlightBox.width * zoom)}px`,
+              height: `${Math.max(24, highlightBox.height * zoom)}px`,
+            }}
+          />
+        )}
+
+        {/* Subtle Page Badge */}
+        <div className="absolute bottom-2 right-2 z-20 px-2 py-0.5 rounded-md bg-black/65 text-[10px] font-mono text-zinc-200 pointer-events-none">
+          {sourceFileType === 'epub' ? 'Ch' : 'p.'} {pageNumber}/{totalPages} · {strokes.length}{' '}
+          ink stroke{strokes.length === 1 ? '' : 's'}
+        </div>
+      </div>
+    </div>
+  );
+};

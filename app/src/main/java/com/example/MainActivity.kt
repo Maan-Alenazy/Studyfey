@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Parcelable
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -31,9 +32,13 @@ import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.URL
 import java.net.URLDecoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -472,10 +477,44 @@ class MainActivity : ComponentActivity() {
                     mimeTypes.add("text/plain")
                     mimeTypes.add("application/octet-stream")
                 }
+                token == ".apkg" || token == ".colpkg" || token == "application/zip" || token == "application/x-anki-package" -> {
+                    mimeTypes.add("application/zip")
+                    mimeTypes.add("application/octet-stream")
+                    mimeTypes.add("application/x-zip-compressed")
+                }
+                token == ".tsv" || token == "text/tab-separated-values" -> {
+                    mimeTypes.add("text/tab-separated-values")
+                    mimeTypes.add("text/plain")
+                    mimeTypes.add("application/octet-stream")
+                }
+                token == ".csv" || token == "text/csv" -> {
+                    mimeTypes.add("text/csv")
+                    mimeTypes.add("text/comma-separated-values")
+                    mimeTypes.add("text/plain")
+                    mimeTypes.add("application/octet-stream")
+                }
                 token == ".fey" || token == ".json" || token == "application/json" -> {
                     mimeTypes.add("application/json")
                     mimeTypes.add("application/octet-stream")
                     mimeTypes.add("text/plain")
+                }
+                token == ".png" || token == "image/png" -> {
+                    mimeTypes.add("image/png")
+                }
+                token == ".jpg" || token == ".jpeg" || token == "image/jpeg" -> {
+                    mimeTypes.add("image/jpeg")
+                }
+                token == ".webp" || token == "image/webp" -> {
+                    mimeTypes.add("image/webp")
+                }
+                token == ".svg" || token == "image/svg+xml" -> {
+                    mimeTypes.add("image/svg+xml")
+                }
+                token == ".mp4" || token == "video/mp4" -> {
+                    mimeTypes.add("video/mp4")
+                }
+                token == ".webm" || token == "video/webm" -> {
+                    mimeTypes.add("video/webm")
                 }
                 token.contains("/") && token != "*/*" -> {
                     mimeTypes.add(token)
@@ -674,6 +713,14 @@ class MainActivity : ComponentActivity() {
             "text/plain" -> ".txt"
             "text/html" -> ".html"
             "application/json" -> ".json"
+            "text/csv", "text/comma-separated-values" -> ".csv"
+            "text/tab-separated-values" -> ".tsv"
+            "image/png" -> ".png"
+            "image/jpeg" -> ".jpg"
+            "image/webp" -> ".webp"
+            "image/svg+xml" -> ".svg"
+            "video/mp4" -> ".mp4"
+            "video/webm" -> ".webm"
             else -> ""
         }
         return "$cleanName$ext"
@@ -683,6 +730,9 @@ class MainActivity : ComponentActivity() {
         return when (name.substringAfterLast('.', "").lowercase()) {
             "pdf" -> "application/pdf"
             "epub" -> "application/epub+zip"
+            "apkg", "colpkg" -> "application/zip"
+            "csv" -> "text/csv"
+            "tsv" -> "text/tab-separated-values"
             "md", "markdown" -> "text/markdown"
             "txt" -> "text/plain"
             "html", "htm" -> "text/html"
@@ -690,6 +740,9 @@ class MainActivity : ComponentActivity() {
             "fey" -> "application/octet-stream"
             "png" -> "image/png"
             "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "svg" -> "image/svg+xml"
+            "mp4", "m4v" -> "video/mp4"
             "webm" -> "video/webm"
             else -> "application/octet-stream"
         }
@@ -860,6 +913,247 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun cancelExport(token: String) {
             stagedExports.remove(token)?.tempFile?.delete()
+        }
+
+        private fun resolveBackupDir(): File {
+            val base = getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: filesDir
+            return File(base, "StudyFey_Backups").apply { mkdirs() }
+        }
+
+        private fun sanitizeBackupFileName(raw: String): String {
+            val cleaned = raw.trim().replace(Regex("[^A-Za-z0-9._-]"), "_")
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+                return "studyfey-backup-${System.currentTimeMillis()}.json"
+            }
+            return if (cleaned.endsWith(".json", ignoreCase = true)) cleaned else "$cleaned.json"
+        }
+
+        @JavascriptInterface
+        fun writeAutoBackupFile(fileName: String, contentUtf8: String, maxKeep: Int): String {
+            return try {
+                val dir = resolveBackupDir()
+                val safeName = sanitizeBackupFileName(fileName)
+                val target = File(dir, safeName).canonicalFile
+                val root = dir.canonicalFile
+                if (!target.path.startsWith(root.path + File.separator)) {
+                    return JSONObject().put("ok", false).put("error", "Invalid backup path").toString()
+                }
+                val bytes = contentUtf8.toByteArray(Charsets.UTF_8)
+                FileOutputStream(target, false).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                }
+
+                val keepCount = maxKeep.coerceIn(1, 20)
+                val existing = dir.listFiles { f ->
+                    f.isFile && f.name.endsWith(".json", ignoreCase = true)
+                }?.sortedByDescending { it.lastModified() } ?: emptyList()
+
+                if (existing.size > keepCount) {
+                    existing.drop(keepCount).forEach { old ->
+                        try {
+                            old.delete()
+                        } catch (_: Exception) {
+                            // ignore rotation error
+                        }
+                    }
+                }
+
+                val kept = dir.listFiles { f ->
+                    f.isFile && f.name.endsWith(".json", ignoreCase = true)
+                }?.sortedByDescending { it.lastModified() } ?: emptyList()
+
+                val filesJson = JSONArray()
+                kept.forEach { f ->
+                    filesJson.put(
+                        JSONObject()
+                            .put("fileName", f.name)
+                            .put("sizeBytes", f.length())
+                            .put("timestamp", f.lastModified())
+                    )
+                }
+
+                JSONObject()
+                    .put("ok", true)
+                    .put("fileName", safeName)
+                    .put("sizeBytes", bytes.size)
+                    .put("location", "Documents/StudyFey_Backups/$safeName")
+                    .put("files", filesJson)
+                    .toString()
+            } catch (e: Exception) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", e.message ?: "Failed to write local backup")
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun listAutoBackupFiles(): String {
+            return try {
+                val dir = resolveBackupDir()
+                val files = dir.listFiles { f ->
+                    f.isFile && f.name.endsWith(".json", ignoreCase = true)
+                }?.sortedByDescending { it.lastModified() } ?: emptyList()
+                val arr = JSONArray()
+                files.forEach { f ->
+                    arr.put(
+                        JSONObject()
+                            .put("fileName", f.name)
+                            .put("sizeBytes", f.length())
+                            .put("timestamp", f.lastModified())
+                    )
+                }
+                arr.toString()
+            } catch (_: Exception) {
+                "[]"
+            }
+        }
+
+        @JavascriptInterface
+        fun readAutoBackupFile(fileName: String): String {
+            return try {
+                val dir = resolveBackupDir()
+                val safeName = sanitizeBackupFileName(fileName)
+                val target = File(dir, safeName).canonicalFile
+                val root = dir.canonicalFile
+                if (!target.path.startsWith(root.path + File.separator) || !target.isFile) {
+                    return ""
+                }
+                target.readText(Charsets.UTF_8)
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        private fun isRestrictedAddress(addr: InetAddress): Boolean {
+            if (addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return true
+            }
+            val bytes = addr.address
+            if (bytes.size == 4) {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                // Block 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 169.254.0.0/16, 127.0.0.0/8
+                if (b0 == 0 || b0 == 127) return true
+                if (b0 == 100 && (b1 in 64..127)) return true
+                if (b0 == 169 && b1 == 254) return true
+            } else if (bytes.size == 16) {
+                val b0 = bytes[0].toInt() and 0xFF
+                // Block IPv6 unique local fc00::/7
+                if ((b0 and 0xFE) == 0xFC) return true
+            }
+            return false
+        }
+
+        private fun validatePublicHttpUrl(rawUrl: String): URL {
+            val parsed = URL(rawUrl.trim())
+            val scheme = parsed.protocol.lowercase()
+            if (scheme != "http" && scheme != "https") {
+                throw SecurityException("Only http and https URLs are allowed.")
+            }
+            val host = parsed.host.orEmpty().trim()
+            if (host.isEmpty() || host.equals("localhost", ignoreCase = true)) {
+                throw SecurityException("Invalid or restricted host.")
+            }
+            val addresses = InetAddress.getAllByName(host)
+            if (addresses.isEmpty() || addresses.any { isRestrictedAddress(it) }) {
+                throw SecurityException("Private or local network URLs are blocked.")
+            }
+            return parsed
+        }
+
+        @JavascriptInterface
+        fun fetchUrlNative(urlString: String, asBase64: Boolean): String {
+            return try {
+                var currentUrl = validatePublicHttpUrl(urlString)
+                val maxBytes = if (asBase64) 12 * 1024 * 1024 else 4 * 1024 * 1024
+                var redirects = 0
+                var conn: HttpURLConnection
+
+                while (true) {
+                    conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 10_000
+                        readTimeout = 15_000
+                        requestMethod = "GET"
+                        setRequestProperty(
+                            "User-Agent",
+                            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                        )
+                        setRequestProperty(
+                            "Accept",
+                            if (asBase64) "*/*" else "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
+                        )
+                    }
+                    val status = conn.responseCode
+                    if (status in 300..399) {
+                        val location = conn.getHeaderField("Location")
+                        conn.disconnect()
+                        if (location.isNullOrBlank() || redirects >= 4) {
+                            throw IllegalStateException("Too many redirects.")
+                        }
+                        val nextUrl = URL(currentUrl, location).toString()
+                        currentUrl = validatePublicHttpUrl(nextUrl)
+                        redirects++
+                        continue
+                    }
+                    break
+                }
+
+                val status = conn.responseCode
+                val contentType = conn.contentType ?: "application/octet-stream"
+                val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+                val baos = ByteArrayOutputStream()
+                if (stream != null) {
+                    stream.use { input ->
+                        val buffer = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > maxBytes) {
+                                conn.disconnect()
+                                return JSONObject()
+                                    .put("ok", false)
+                                    .put("status", status)
+                                    .put("error", "Remote file exceeds offline cache size limit.")
+                                    .toString()
+                            }
+                            baos.write(buffer, 0, read)
+                        }
+                    }
+                }
+                conn.disconnect()
+
+                val bytes = baos.toByteArray()
+                val body = if (asBase64) {
+                    Base64.encodeToString(bytes, Base64.NO_WRAP)
+                } else {
+                    String(bytes, Charsets.UTF_8)
+                }
+
+                JSONObject()
+                    .put("ok", status in 200..299)
+                    .put("status", status)
+                    .put("contentType", contentType)
+                    .put("finalUrl", currentUrl.toString())
+                    .put("isBase64", asBase64)
+                    .put("body", body)
+                    .toString()
+            } catch (e: Exception) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("status", 0)
+                    .put("error", e.message ?: "Failed to fetch URL")
+                    .toString()
+            }
         }
     }
 

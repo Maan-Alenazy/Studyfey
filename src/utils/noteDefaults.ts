@@ -4,6 +4,7 @@ import type {
   NotePageSize,
   NotePaperType,
 } from '../types';
+import { getPaperThemeDefinition } from './paperThemes';
 
 export interface NoteCreationDefaults {
   canvasMode: NoteCanvasMode;
@@ -52,33 +53,14 @@ export function getPageBackgroundColors(bg: NotePageBackground): {
   label: string;
   textMuted: string;
 } {
-  switch (bg) {
-    case 'paper':
-      return {
-        fill: '#ffffff',
-        line: '#cbd5e1',
-        border: '#94a3b8',
-        label: 'White Paper',
-        textMuted: '#64748b',
-      };
-    case 'cream':
-      return {
-        fill: '#fbf5e6',
-        line: '#dfd2b5',
-        border: '#c7b58e',
-        label: 'Warm Cream',
-        textMuted: '#786646',
-      };
-    case 'dark':
-    default:
-      return {
-        fill: '#111116',
-        line: '#27272f',
-        border: '#32323d',
-        label: 'OLED Dark',
-        textMuted: '#71717a',
-      };
-  }
+  const theme = getPaperThemeDefinition(bg);
+  return {
+    fill: theme.fill,
+    line: theme.line,
+    border: theme.border,
+    label: theme.label,
+    textMuted: theme.textMuted,
+  };
 }
 
 export function loadNoteDefaults(): NoteCreationDefaults {

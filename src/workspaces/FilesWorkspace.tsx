@@ -31,9 +31,13 @@ import {
   Infinity as InfinityIcon,
   PanelLeftClose,
   PanelLeftOpen,
+  LayoutTemplate,
+  Layers,
 } from 'lucide-react';
 import { db } from '../db';
+import { deleteNotePageAnnotations } from '../db/mediaAndTemplatesDb';
 import type {
+  FlashcardSourceRef,
   Folder as FolderType,
   Note as NoteType,
   NoteAttachment,
@@ -41,9 +45,9 @@ import type {
   NotePageBackground,
   NotePageSize,
   NotePaperType,
+  QuickCardDraft,
 } from '../types';
 import { StylusCanvas } from './StylusCanvas';
-import { MarkdownWithMath } from '../utils/katex';
 import {
   downloadFeyFile,
   serializeNotebookToFey,
@@ -64,6 +68,16 @@ import {
   saveDataUrlToDevice,
 } from '../utils/nativeBridge';
 import { NewNoteModal, type NewNoteConfig } from '../components/NewNoteModal';
+import { SaveTemplateModal } from '../components/SaveTemplateModal';
+import { DocumentNoteAnnotator } from '../components/DocumentNoteAnnotator';
+import { RichNoteRenderer } from '../components/RichNoteRenderer';
+import { SlashCommandMenu } from '../components/SlashCommandMenu';
+import { WikiLinkAutocomplete } from '../components/WikiLinkAutocomplete';
+import { EmbedPromptModal } from '../components/EmbedPromptModal';
+import { BacklinksPanel } from '../components/BacklinksPanel';
+import { useNoteCommands } from '../hooks/useNoteCommands';
+import { normalizePaperTheme, PAPER_THEMES } from '../utils/paperThemes';
+import { slugifyHeading } from '../utils/transclusion';
 
 interface FilesWorkspaceProps {
   initialNoteId?: string;
@@ -71,10 +85,18 @@ interface FilesWorkspaceProps {
   onNavigateToCards?: (noteId: string) => void;
   onNavigateToBook?: (bookId: string) => void;
   onActiveNoteChange?: (noteId: string | undefined) => void;
+  onRequestImportFile?: (
+    file: File,
+    context?: { folderId?: string | null; defaultDestination?: 'notes' | 'books' | 'flashcards' }
+  ) => void;
+  onCreateFlashcard?: (draft: QuickCardDraft) => void;
+  onOpenCommandGuide?: () => void;
+  jumpSourceRef?: FlashcardSourceRef | null;
+  onJumpHandled?: () => void;
   attachmentRefreshTick?: number;
 }
 
-type EditorMode = 'split' | 'stylus' | 'edit' | 'preview';
+type EditorMode = 'annotate' | 'split' | 'stylus' | 'edit' | 'preview';
 
 export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   initialNoteId,
@@ -82,6 +104,11 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   onNavigateToCards,
   onNavigateToBook,
   onActiveNoteChange,
+  onRequestImportFile,
+  onCreateFlashcard,
+  onOpenCommandGuide,
+  jumpSourceRef,
+  onJumpHandled,
   attachmentRefreshTick,
 }) => {
   const [folders, setFolders] = useState<FolderType[]>([]);
@@ -108,9 +135,10 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const [pageSize, setPageSize] = useState<NotePageSize>('a4');
   const [pageBackground, setPageBackground] = useState<NotePageBackground>('dark');
 
-  // New Note Modal (Infinite Canvas vs Paged Notes)
+  // New Note Modal & Save-as-Template Modal
   const [isNewNoteModalOpen, setIsNewNoteModalOpen] = useState(false);
   const [newNoteDefaultOpenIn, setNewNoteDefaultOpenIn] = useState<'stylus' | 'split'>('stylus');
+  const [isSaveTemplateOpen, setIsSaveTemplateOpen] = useState(false);
 
   // Export dropdown, notebook menu, attachments drawer & feedback state
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
@@ -128,9 +156,147 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   }, [isSidebarCollapsed]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const notebookMenuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const feyImportInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Selected text / KaTeX formula in Markdown editor or live preview -> "Make Flashcard"
+  const [selectedMarkdownText, setSelectedMarkdownText] = useState<{
+    text: string;
+    scrollPercent: number;
+  } | null>(null);
+
+  // Jump-back from Flashcard source badge
+  const [activeJumpRef, setActiveJumpRef] = useState<FlashcardSourceRef | null>(null);
+  const [markdownJumpHighlight, setMarkdownJumpHighlight] = useState<{
+    excerpt?: string;
+  } | null>(null);
+  const markdownJumpTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (markdownJumpTimerRef.current) window.clearTimeout(markdownJumpTimerRef.current);
+    };
+  }, []);
+
+  // Capture highlighted text or KaTeX formula in Markdown textarea or preview
+  const handleMarkdownSelectionCapture = (source: 'textarea' | 'preview') => {
+    if (!selectedNote) return;
+    let text = '';
+    let scrollPercent = 0;
+
+    if (source === 'textarea' && textareaRef.current) {
+      const ta = textareaRef.current;
+      const start = ta.selectionStart ?? 0;
+      const end = ta.selectionEnd ?? 0;
+      if (end > start) {
+        text = ta.value.slice(start, end).trim();
+        const maxScroll = Math.max(1, ta.scrollHeight - ta.clientHeight);
+        scrollPercent =
+          ta.scrollHeight > ta.clientHeight
+            ? Math.min(100, Math.max(0, Math.round((ta.scrollTop / maxScroll) * 100)))
+            : Math.round((start / Math.max(1, ta.value.length)) * 100);
+      }
+    } else {
+      const sel = window.getSelection()?.toString().replace(/\s+/g, ' ').trim() || '';
+      if (sel.length >= 2) {
+        text = sel;
+        const container = previewContainerRef.current;
+        if (container) {
+          const maxScroll = Math.max(1, container.scrollHeight - container.clientHeight);
+          scrollPercent = Math.min(
+            100,
+            Math.max(0, Math.round((container.scrollTop / maxScroll) * 100))
+          );
+        }
+      }
+    }
+
+    if (text.length >= 2) {
+      setSelectedMarkdownText({ text, scrollPercent });
+    } else {
+      setSelectedMarkdownText(null);
+    }
+  };
+
+  const handleMakeFlashcardFromMarkdown = () => {
+    if (!selectedNote || !selectedMarkdownText || !onCreateFlashcard) return;
+    onCreateFlashcard({
+      text: selectedMarkdownText.text,
+      sourceRef: {
+        noteId: selectedNote.id,
+        noteTitle: noteTitle || selectedNote.title,
+        scrollPercent: selectedMarkdownText.scrollPercent,
+        kind: 'markdown',
+        excerpt: selectedMarkdownText.text.slice(0, 120),
+      },
+    });
+    setSelectedMarkdownText(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  // Clear selection toast when switching notes or modes
+  useEffect(() => {
+    setSelectedMarkdownText(null);
+  }, [selectedNote?.id, editorMode]);
+
+  // Execute one-tap jump-back from Flashcard source badge
+  useEffect(() => {
+    if (!jumpSourceRef) return;
+    const target = notes.find((n) => n.id === jumpSourceRef.noteId);
+    if (!target) return;
+
+    if (selectedNote?.id !== target.id) {
+      selectNote(target);
+    }
+
+    // Switch to the exact view matching the flashcard source
+    if (
+      (jumpSourceRef.kind === 'pdf' || jumpSourceRef.kind === 'epub') &&
+      target.sourceBlobId
+    ) {
+      setEditorMode('annotate');
+    } else if (jumpSourceRef.kind === 'stylus') {
+      setEditorMode('stylus');
+    } else {
+      setEditorMode((prev) => (prev === 'preview' ? 'preview' : 'split'));
+    }
+
+    setActiveJumpRef(jumpSourceRef);
+
+    // For Markdown notes, scroll to exact scrollPercent and highlight matched excerpt
+    if (!jumpSourceRef.kind || jumpSourceRef.kind === 'markdown') {
+      const pct = Math.min(100, Math.max(0, jumpSourceRef.scrollPercent ?? 0)) / 100;
+      window.setTimeout(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          const maxScroll = Math.max(0, ta.scrollHeight - ta.clientHeight);
+          ta.scrollTop = Math.round(maxScroll * pct);
+          if (jumpSourceRef.excerpt) {
+            const idx = ta.value.indexOf(jumpSourceRef.excerpt.slice(0, 48));
+            if (idx >= 0) {
+              ta.focus();
+              ta.setSelectionRange(idx, Math.min(ta.value.length, idx + jumpSourceRef.excerpt.length));
+            }
+          }
+        }
+        const previewEl = previewContainerRef.current;
+        if (previewEl) {
+          const maxScroll = Math.max(0, previewEl.scrollHeight - previewEl.clientHeight);
+          previewEl.scrollTo({ top: Math.round(maxScroll * pct), behavior: 'smooth' });
+        }
+      }, 120);
+
+      setMarkdownJumpHighlight({ excerpt: jumpSourceRef.excerpt });
+      if (markdownJumpTimerRef.current) window.clearTimeout(markdownJumpTimerRef.current);
+      markdownJumpTimerRef.current = window.setTimeout(() => {
+        setMarkdownJumpHighlight(null);
+      }, 3000);
+    }
+
+    onJumpHandled?.();
+  }, [jumpSourceRef, notes]);
 
   // Load folders & notes from IndexedDB
   const refreshData = async () => {
@@ -202,6 +368,14 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     setPageCount(Math.max(1, note.pageCount || 1));
     setPageSize(note.pageSize || 'a4');
     setPageBackground(note.pageBackground || 'dark');
+    if (
+      note.sourceBlobId &&
+      (note.sourceFileType === 'pdf' || note.sourceFileType === 'epub')
+    ) {
+      setEditorMode('annotate');
+    } else {
+      setEditorMode((prev) => (prev === 'annotate' ? 'split' : prev));
+    }
   };
 
   // Debounced auto-save note
@@ -295,20 +469,24 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     setIsNewNoteModalOpen(true);
   };
 
-  // Create new note from modal configuration
+  // Create new note from modal configuration (with optional template structure)
   const handleCreateNoteFromModal = async (config: NewNoteConfig) => {
     const now = Date.now();
     const newNote: NoteType = {
       id: `note-${now}`,
       folderId: selectedFolderId,
       title: config.title,
-      content: `# ${config.title}\n\nWrite your thoughts, formulas ($E=mc^2$), and summaries here...`,
+      content:
+        config.content !== undefined
+          ? config.content
+          : `# ${config.title}\n\nWrite your thoughts, formulas ($E=mc^2$), and summaries here...`,
       paperType: config.paperType,
       canvasMode: config.canvasMode,
       pageCount: config.canvasMode === 'paged' ? config.pageCount : 1,
       pageSize: config.pageSize,
       pageBackground: config.pageBackground,
-      tags: [],
+      templateId: config.templateId,
+      tags: config.templateId ? ['Template'] : [],
       createdAt: now,
       updatedAt: now,
     };
@@ -324,6 +502,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     if (window.confirm('Delete this note permanently?')) {
       await db.notes.delete(id);
       await db.strokes.where('noteId').equals(id).delete();
+      await deleteNotePageAnnotations(id).catch(() => {});
       if (selectedNote?.id === id) {
         setSelectedNote(null);
         setNoteTitle('');
@@ -442,14 +621,22 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }
   };
 
-  // Strict Multi-Format File Import (.pdf, .epub, .txt, .md) with pre-read validation
+  // Strict Multi-Format File Import (.pdf, .epub, .txt, .md, .json, .csv) routed through Destination Chooser
   const processImportedFile = async (file: File) => {
-    const check = validateImportFile(file);
+    const check = validateImportFile(file, { allowBackup: true });
     if (!check.valid) {
       showFeyNotice(
-        check.error || 'Unsupported file type. Only PDF, EPUB, TXT, and MD files are supported.',
+        check.error || 'Unsupported file type. Only PDF, EPUB, TXT, MD, JSON, and CSV files are supported.',
         'error'
       );
+      return;
+    }
+
+    if (onRequestImportFile) {
+      onRequestImportFile(file, {
+        folderId: selectedFolderId,
+        defaultDestination: 'notes',
+      });
       return;
     }
 
@@ -495,6 +682,67 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }
     feyImportInputRef.current?.click();
   };
+
+  // Live cross-note update (used by Inline Edit inside transclusions & ^block-id auto-generation)
+  const handleUpdateOtherNote = async (targetNoteId: string, updatedContent: string) => {
+    const now = Date.now();
+    await db.notes.update(targetNoteId, { content: updatedContent, updatedAt: now });
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.id === targetNoteId ? { ...n, content: updatedContent, updatedAt: now } : n
+      )
+    );
+    if (selectedNote?.id === targetNoteId) {
+      setNoteContent(updatedContent);
+      setSelectedNote((prev) =>
+        prev ? { ...prev, content: updatedContent, updatedAt: now } : prev
+      );
+    }
+  };
+
+  // Jump to linked/transcluded note (and optional #Heading)
+  const handleJumpToLinkedNote = (targetNoteId: string, heading?: string) => {
+    const target = notes.find((n) => n.id === targetNoteId);
+    if (!target) return;
+    if (selectedNote?.id !== target.id) {
+      selectNote(target);
+    }
+    if (editorMode === 'stylus' || editorMode === 'annotate' || editorMode === 'edit') {
+      setEditorMode('split');
+    }
+    if (heading) {
+      const slug = slugifyHeading(heading);
+      window.setTimeout(() => {
+        const el = document.getElementById(`heading-${target.id}-${slug}`);
+        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 120);
+    }
+  };
+
+  // Unified Slash Commands (/), WikiLink/Transclusion autocomplete ([[ / ![[), Markdown auto-shortcuts, & Ctrl+P actions
+  const noteCommands = useNoteCommands({
+    textareaRef,
+    selectedNote,
+    noteTitle,
+    noteContent,
+    notes,
+    setNoteContent,
+    onUpdateOtherNote: handleUpdateOtherNote,
+    onCreateFlashcard,
+    onOpenCommandGuide,
+    onPaletteModeChange: (mode) => setEditorMode(mode),
+    onPaletteNewNote: () => openNewNoteModal('split'),
+    onPaletteToggleSidebar: () => setIsSidebarCollapsed((prev) => !prev),
+    onPaletteExport: (fmt) => void handleExportFormat(fmt),
+  });
+
+  const normalizedPaper = normalizePaperTheme(pageBackground);
+  const activePaperSpec = PAPER_THEMES[normalizedPaper];
+  const isLightNotePaper = normalizedPaper === 'light' || normalizedPaper === 'sepia';
+  const isSepiaNotePaper = normalizedPaper === 'sepia';
+  const currentFolderName = selectedNote?.folderId
+    ? folders.find((f) => f.id === selectedNote.folderId)?.name
+    : undefined;
 
   // Filter notes by search query
   const filteredNotes = notes.filter((n) => {
@@ -794,6 +1042,25 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
 
             {/* View Mode Switcher */}
             <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border">
+              {selectedNote.sourceBlobId &&
+                (selectedNote.sourceFileType === 'pdf' ||
+                  selectedNote.sourceFileType === 'epub') && (
+                  <button
+                    type="button"
+                    onClick={() => setEditorMode('annotate')}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
+                      editorMode === 'annotate'
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : 'text-emerald-300 hover:text-white hover:bg-emerald-500/15'
+                    }`}
+                    title={`Annotate ${selectedNote.sourceFileType.toUpperCase()} pages with stylus & typed notes`}
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">
+                      Annotate {selectedNote.sourceFileType.toUpperCase()}
+                    </span>
+                  </button>
+                )}
               <button
                 onClick={() => setEditorMode('split')}
                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition ${
@@ -1014,6 +1281,18 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                       <span>Export as EPUB (.epub)</span>
                     </button>
 
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsNotebookMenuOpen(false);
+                        setIsSaveTemplateOpen(true);
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-accent-300 hover:text-white hover:bg-oled-hover transition text-left font-medium"
+                    >
+                      <LayoutTemplate className="w-3.5 h-3.5 text-accent-400 flex-shrink-0" />
+                      <span>Save Current Note as Template</span>
+                    </button>
+
                     <div className="my-1 border-t border-oled-border" />
 
                     <button
@@ -1021,8 +1300,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                       onClick={() => void triggerStudioImport()}
                       className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
                     >
-                      <Upload className="w-3.5 h-3.5 text-accent-400 flex-shrink-0" />
-                      <span>Import File (.pdf/.epub/.md/.txt)</span>
+                      <Upload className="w-3.5 h-3.5 text-brand-400 flex-shrink-0" />
+                      <span>Import File (.pdf/.epub/.md/.txt/.json/.csv)</span>
                     </button>
                   </div>
                 )}
@@ -1166,11 +1445,29 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
             </div>
           )}
 
-          {/* Editor / Canvas Content Container */}
+          {/* Editor / Canvas / Document Annotator Content Container */}
           <div className="flex-1 overflow-hidden relative">
-            {editorMode === 'stylus' ? (
+            {editorMode === 'annotate' &&
+            selectedNote.sourceBlobId &&
+            (selectedNote.sourceFileType === 'pdf' ||
+              selectedNote.sourceFileType === 'epub') ? (
+              <DocumentNoteAnnotator
+                noteId={selectedNote.id}
+                title={noteTitle || selectedNote.title}
+                sourceBlobId={selectedNote.sourceBlobId}
+                sourceFileType={selectedNote.sourceFileType}
+                onPageCountResolved={(resolvedCount) => {
+                  if (resolvedCount > 0 && resolvedCount !== pageCount) {
+                    setPageCount(resolvedCount);
+                  }
+                }}
+                onCreateFlashcard={onCreateFlashcard}
+                jumpHighlightRef={activeJumpRef}
+              />
+            ) : editorMode === 'stylus' ? (
               <StylusCanvas
                 noteId={selectedNote.id}
+                noteTitle={noteTitle || selectedNote.title}
                 paperType={paperType}
                 onChangePaperType={(type) => setPaperType(type)}
                 canvasMode={canvasMode}
@@ -1182,42 +1479,199 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 pageBackground={pageBackground}
                 onChangePageBackground={(bg) => setPageBackground(bg)}
                 onRequestNewNote={() => openNewNoteModal('stylus')}
+                onCreateFlashcard={onCreateFlashcard}
+                jumpHighlightRef={activeJumpRef}
               />
             ) : editorMode === 'split' ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 h-full divide-y md:divide-y-0 md:divide-x divide-oled-border">
-                {/* Markdown Input Area */}
-                <div className="h-full flex flex-col p-4 bg-oled-bg">
+              <div
+                className={`grid grid-cols-1 md:grid-cols-2 h-full divide-y md:divide-y-0 md:divide-x divide-oled-border transition-all ${
+                  markdownJumpHighlight
+                    ? 'ring-2 ring-inset ring-amber-400/80 shadow-[inset_0_0_28px_rgba(251,191,36,0.25)]'
+                    : ''
+                }`}
+              >
+                {/* Markdown Input Area with Slash Commands & WikiLink Autocomplete */}
+                <div className="h-full flex flex-col p-4 bg-oled-bg relative">
                   <textarea
                     ref={textareaRef}
                     value={noteContent}
-                    onChange={(e) => setNoteContent(e.target.value)}
-                    placeholder="Type markdown, equations ($E=mc^2$), and study notes..."
+                    onChange={noteCommands.handleEditorChange}
+                    onKeyDown={noteCommands.handleEditorKeyDown}
+                    onMouseUp={() => handleMarkdownSelectionCapture('textarea')}
+                    onKeyUp={() => handleMarkdownSelectionCapture('textarea')}
+                    onTouchEnd={() => handleMarkdownSelectionCapture('textarea')}
+                    placeholder="Type / for commands, ![[ to embed a note, or $E=mc^2$ for math..."
                     className="w-full h-full bg-transparent text-sm text-zinc-200 font-mono leading-relaxed resize-none focus:outline-none"
                     spellCheck="false"
                   />
+                  {noteCommands.slashTrigger && (
+                    <SlashCommandMenu
+                      query={noteCommands.slashTrigger.query}
+                      selectedIndex={noteCommands.slashIndex}
+                      onSelect={noteCommands.handleSelectSlashCommand}
+                      onHoverIndex={noteCommands.setSlashIndex}
+                      onClose={noteCommands.closeSlashMenu}
+                    />
+                  )}
+                  {noteCommands.wikiTrigger && (
+                    <WikiLinkAutocomplete
+                      isEmbed={noteCommands.wikiTrigger.isEmbed}
+                      query={noteCommands.wikiTrigger.query}
+                      notes={notes}
+                      currentNoteId={selectedNote.id}
+                      selectedIndex={noteCommands.wikiIndex}
+                      onSelect={(item) => void noteCommands.handleSelectWikiItem(item)}
+                      onHoverIndex={noteCommands.setWikiIndex}
+                      onClose={noteCommands.closeWikiMenu}
+                    />
+                  )}
                 </div>
 
-                {/* KaTeX Live Math Preview Area */}
-                <div className="h-full overflow-y-auto p-6 bg-oled-card/30">
-                  <MarkdownWithMath content={noteContent} />
+                {/* Blended Paper-Matched Live Rich Preview Area */}
+                <div
+                  ref={previewContainerRef}
+                  onMouseUp={() => handleMarkdownSelectionCapture('preview')}
+                  onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
+                  style={{ backgroundColor: activePaperSpec.fill }}
+                  className="h-full overflow-y-auto p-6 select-text transition-colors"
+                >
+                  <RichNoteRenderer
+                    content={noteContent}
+                    currentNote={selectedNote}
+                    allNotes={notes}
+                    folderName={currentFolderName}
+                    paperTheme={normalizedPaper}
+                    onJumpToNote={handleJumpToLinkedNote}
+                    onUpdateCurrentNoteContent={setNoteContent}
+                    onUpdateOtherNote={handleUpdateOtherNote}
+                    onPinTimestamp={noteCommands.handlePinTimestampToNote}
+                  />
+                  <BacklinksPanel
+                    currentNote={selectedNote}
+                    allNotes={notes}
+                    isLightPaper={isLightNotePaper}
+                    isSepiaPaper={isSepiaNotePaper}
+                    onJumpToNote={(id) => handleJumpToLinkedNote(id)}
+                  />
                 </div>
               </div>
             ) : editorMode === 'edit' ? (
-              <div className="h-full p-6 overflow-y-auto">
+              <div
+                className={`h-full p-6 overflow-y-auto relative ${
+                  markdownJumpHighlight
+                    ? 'ring-2 ring-inset ring-amber-400/80 shadow-[inset_0_0_28px_rgba(251,191,36,0.25)]'
+                    : ''
+                }`}
+              >
                 <textarea
                   ref={textareaRef}
                   value={noteContent}
-                  onChange={(e) => setNoteContent(e.target.value)}
-                  placeholder="Type notes and equations..."
+                  onChange={noteCommands.handleEditorChange}
+                  onKeyDown={noteCommands.handleEditorKeyDown}
+                  onMouseUp={() => handleMarkdownSelectionCapture('textarea')}
+                  onKeyUp={() => handleMarkdownSelectionCapture('textarea')}
+                  onTouchEnd={() => handleMarkdownSelectionCapture('textarea')}
+                  placeholder="Type / for commands, ![[ to embed a note, or Ctrl+P for palette..."
                   className="w-full h-full bg-transparent text-sm text-zinc-200 font-mono leading-relaxed resize-none focus:outline-none"
                   spellCheck="false"
                 />
+                {noteCommands.slashTrigger && (
+                  <SlashCommandMenu
+                    query={noteCommands.slashTrigger.query}
+                    selectedIndex={noteCommands.slashIndex}
+                    onSelect={noteCommands.handleSelectSlashCommand}
+                    onHoverIndex={noteCommands.setSlashIndex}
+                    onClose={noteCommands.closeSlashMenu}
+                  />
+                )}
+                {noteCommands.wikiTrigger && (
+                  <WikiLinkAutocomplete
+                    isEmbed={noteCommands.wikiTrigger.isEmbed}
+                    query={noteCommands.wikiTrigger.query}
+                    notes={notes}
+                    currentNoteId={selectedNote.id}
+                    selectedIndex={noteCommands.wikiIndex}
+                    onSelect={(item) => void noteCommands.handleSelectWikiItem(item)}
+                    onHoverIndex={noteCommands.setWikiIndex}
+                    onClose={noteCommands.closeWikiMenu}
+                  />
+                )}
               </div>
             ) : (
-              <div className="h-full p-8 overflow-y-auto max-w-4xl mx-auto">
-                <MarkdownWithMath content={noteContent} />
+              <div
+                ref={previewContainerRef}
+                onMouseUp={() => handleMarkdownSelectionCapture('preview')}
+                onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
+                style={{ backgroundColor: activePaperSpec.fill }}
+                className="h-full overflow-y-auto select-text transition-colors"
+              >
+                <div
+                  className={`p-8 max-w-4xl mx-auto ${
+                    markdownJumpHighlight
+                      ? 'ring-2 ring-amber-400/80 rounded-2xl shadow-[0_0_28px_rgba(251,191,36,0.25)]'
+                      : ''
+                  }`}
+                >
+                  <RichNoteRenderer
+                    content={noteContent}
+                    currentNote={selectedNote}
+                    allNotes={notes}
+                    folderName={currentFolderName}
+                    paperTheme={normalizedPaper}
+                    onJumpToNote={handleJumpToLinkedNote}
+                    onUpdateCurrentNoteContent={setNoteContent}
+                    onUpdateOtherNote={handleUpdateOtherNote}
+                    onPinTimestamp={noteCommands.handlePinTimestampToNote}
+                  />
+                  <BacklinksPanel
+                    currentNote={selectedNote}
+                    allNotes={notes}
+                    isLightPaper={isLightNotePaper}
+                    isSepiaPaper={isSepiaNotePaper}
+                    onJumpToNote={(id) => handleJumpToLinkedNote(id)}
+                  />
+                </div>
               </div>
             )}
+
+            {/* Jump-Back Animated Highlight Banner for Markdown Notes */}
+            {markdownJumpHighlight &&
+              editorMode !== 'stylus' &&
+              editorMode !== 'annotate' && (
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3.5 py-2 rounded-2xl bg-amber-500/20 backdrop-blur-md border border-amber-400/70 text-amber-200 text-xs font-semibold shadow-2xl animate-pulse max-w-[90%] truncate pointer-events-none">
+                  Jumped to Flashcard Source
+                  {markdownJumpHighlight.excerpt
+                    ? `: "${markdownJumpHighlight.excerpt.slice(0, 72)}"`
+                    : ''}
+                </div>
+              )}
+
+            {/* Floating "Make Flashcard" Button for Highlighted Text / KaTeX Formula */}
+            {selectedMarkdownText &&
+              onCreateFlashcard &&
+              (editorMode === 'split' || editorMode === 'edit' || editorMode === 'preview') && (
+                <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3 py-2 rounded-2xl bg-black/90 backdrop-blur-md border border-brand-500/50 shadow-2xl text-xs animate-in fade-in slide-in-from-bottom-2">
+                  <span className="max-w-[200px] truncate text-zinc-300 italic">
+                    "{selectedMarkdownText.text}"
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleMakeFlashcardFromMarkdown}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold transition shadow-sm"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>Make Flashcard</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedMarkdownText(null)}
+                    className="p-1 text-zinc-400 hover:text-white"
+                    title="Dismiss"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
           </div>
         </main>
       ) : (
@@ -1247,13 +1701,41 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
         </main>
       )}
 
-      {/* StarNote / Notability Style New Note Chooser Modal */}
+      {/* Template Picker & New Note Chooser Modal */}
       <NewNoteModal
         isOpen={isNewNoteModalOpen}
         defaultOpenIn={newNoteDefaultOpenIn}
         onClose={() => setIsNewNoteModalOpen(false)}
         onCreate={handleCreateNoteFromModal}
       />
+
+      {/* Save Current Note as Reusable Template Modal */}
+      {selectedNote && (
+        <SaveTemplateModal
+          isOpen={isSaveTemplateOpen}
+          defaultName={noteTitle || selectedNote.title}
+          content={noteContent}
+          paperType={paperType}
+          pageBackground={pageBackground}
+          canvasMode={canvasMode}
+          pageSize={pageSize}
+          pageCount={pageCount}
+          defaultOpenIn={editorMode === 'stylus' ? 'stylus' : 'split'}
+          onClose={() => setIsSaveTemplateOpen(false)}
+          onSaved={(tpl) =>
+            showFeyNotice(`Saved "${tpl.name}" to your reusable note templates.`, 'success')
+          }
+        />
+      )}
+
+      {/* Command-First Embed Prompt Modal (/web, /video, /image) */}
+      {noteCommands.embedModalMode && (
+        <EmbedPromptModal
+          mode={noteCommands.embedModalMode}
+          onInsertDirective={noteCommands.handleInsertEmbedDirective}
+          onClose={noteCommands.closeEmbedModal}
+        />
+      )}
     </div>
   );
 };

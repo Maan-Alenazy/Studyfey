@@ -1,4 +1,9 @@
-import type { Stroke, StrokePoint } from '../types';
+import type { Stroke, StrokePoint, StrokeTool } from '../types';
+import {
+  DEFAULT_STYLUS_SETTINGS,
+  type StylusHandwritingSettings,
+} from './stylusSettings';
+import { stabilizeIncomingPoint } from './stylusProcessing';
 
 export interface RenderLayers {
   highlightCanvas: HTMLCanvasElement;
@@ -46,30 +51,14 @@ function getPencilPattern(
 }
 
 /**
- * Smooths raw coalesced stylus coordinates and pressure using a lightweight
- * exponential moving average to remove hardware digitizer jitter without lag.
+ * Backwards-compatible point smoother delegating to configurable stabilization.
  */
 export function smoothIncomingPoint(
   prev: StrokePoint | undefined,
-  raw: StrokePoint
+  raw: StrokePoint,
+  settings: StylusHandwritingSettings = DEFAULT_STYLUS_SETTINGS
 ): StrokePoint {
-  if (!prev) return raw;
-  const dx = raw.x - prev.x;
-  const dy = raw.y - prev.y;
-  const dist = Math.hypot(dx, dy);
-
-  // Adaptive position smoothing: stronger for slow tiny jitter, snappier for fast sweeps
-  const posAlpha = dist < 4 ? 0.55 : dist < 16 ? 0.72 : 0.88;
-  const pressureAlpha = 0.38;
-
-  return {
-    x: prev.x + dx * posAlpha,
-    y: prev.y + dy * posAlpha,
-    pressure: prev.pressure + (raw.pressure - prev.pressure) * pressureAlpha,
-    t: raw.t,
-    tiltX: raw.tiltX,
-    tiltY: raw.tiltY,
-  };
+  return stabilizeIncomingPoint(prev, raw, settings);
 }
 
 /**
@@ -105,14 +94,39 @@ export function traceQuadraticMidpointPath(
   ctx.lineTo(last.x, last.y);
 }
 
+/**
+ * Computes per-point width for Ballpoint Pen while preserving its crisp, uniform
+ * default feel at 50% sensitivity and scaling dynamically from 0% to 100%.
+ */
+export function computeBallpointPointWidth(
+  pressure: number,
+  baseSize: number,
+  settings: StylusHandwritingSettings = DEFAULT_STYLUS_SETTINGS
+): number {
+  if (!settings.pressureEnabled || settings.pressureSensitivity <= 0) {
+    return baseSize;
+  }
+  const strength = Math.min(1, Math.max(0, settings.pressureSensitivity / 100));
+  const clampedP = Math.min(1, Math.max(0.05, pressure || 0.5));
+  // At default 50%: span = ~0.38 around 1.0 (0.81x..1.19x) -> preserves crisp ballpoint feel
+  // At 100%: span = ~0.95 (0.52x..1.48x) -> expressive width modulation
+  const span = 0.08 + strength * 0.85;
+  const factor = Math.max(0.35, 1 + (clampedP - 0.5) * span);
+  return Math.max(0.55, baseSize * factor);
+}
+
 function computeFountainWidths(
   points: StrokePoint[],
   baseSize: number,
-  taperEnd: boolean
+  taperEnd: boolean,
+  settings: StylusHandwritingSettings = DEFAULT_STYLUS_SETTINGS
 ): number[] {
   const n = points.length;
   const rawWidths: number[] = new Array(n);
   let smoothedVel = 0.5;
+  const pStrength = settings.pressureEnabled
+    ? Math.min(1, Math.max(0, settings.pressureSensitivity / 100))
+    : 0;
 
   for (let i = 0; i < n; i++) {
     const p = points[i];
@@ -128,7 +142,10 @@ function computeFountainWidths(
 
     // Slower strokes produce fuller ink; rapid strokes thin gracefully
     const velocityScale = Math.max(0.55, Math.min(1.28, 1.24 - smoothedVel * 0.28));
-    const pressureScale = 0.42 + pressure * 1.45;
+    const neutralPressureScale = 0.42 + pressure * 1.45;
+    // Blend between flat (1.0) and expressive pressure scale according to sensitivity slider
+    const pressureScale =
+      1 + (neutralPressureScale - 1) * (0.25 + pStrength * 1.15);
 
     // Tapered start & end caps for expressive calligraphy
     const startTaper = i < 3 ? 0.32 + (i / 3) * 0.68 : 1;
@@ -156,10 +173,11 @@ function renderFountainStroke(
   points: StrokePoint[],
   color: string,
   baseSize: number,
-  taperEnd: boolean
+  taperEnd: boolean,
+  settings: StylusHandwritingSettings
 ) {
   if (points.length < 2) return;
-  const widths = computeFountainWidths(points, baseSize, taperEnd);
+  const widths = computeFountainWidths(points, baseSize, taperEnd, settings);
 
   ctx.fillStyle = color;
   ctx.globalAlpha = 0.98;
@@ -196,15 +214,81 @@ function renderFountainStroke(
   }
 }
 
+function renderBallpointStroke(
+  ctx: CanvasRenderingContext2D,
+  points: StrokePoint[],
+  color: string,
+  baseSize: number,
+  settings: StylusHandwritingSettings
+) {
+  if (points.length < 2) return;
+
+  // Check if pressure actually varies across the stroke (real stylus pressure or beautified taper)
+  let minP = 1;
+  let maxP = 0;
+  for (const p of points) {
+    const pv = p.pressure || 0.5;
+    if (pv < minP) minP = pv;
+    if (pv > maxP) maxP = pv;
+  }
+
+  const hasDynamicPressure =
+    settings.pressureEnabled &&
+    settings.pressureSensitivity > 0 &&
+    maxP - minP > 0.04;
+
+  ctx.globalAlpha = 0.97;
+  ctx.strokeStyle = color;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (!hasDynamicPressure) {
+    // Fast single-path render preserving original ballpoint crispness
+    const avgP = (minP + maxP) * 0.5;
+    ctx.lineWidth = computeBallpointPointWidth(avgP, baseSize, settings);
+    traceQuadraticMidpointPath(ctx, points);
+    ctx.stroke();
+    return;
+  }
+
+  // Smooth variable-width quadratic midpoint segments for pressure & nib tapers
+  let prevMidX = points[0].x;
+  let prevMidY = points[0].y;
+
+  for (let i = 1; i < points.length; i++) {
+    const curr = points[i];
+    const next = points[i + 1];
+    const endX = next ? (curr.x + next.x) / 2 : curr.x;
+    const endY = next ? (curr.y + next.y) / 2 : curr.y;
+
+    const prevP = points[i - 1].pressure || 0.5;
+    const currP = curr.pressure || 0.5;
+    const segWidth = computeBallpointPointWidth((prevP + currP) * 0.5, baseSize, settings);
+
+    ctx.lineWidth = segWidth;
+    ctx.beginPath();
+    ctx.moveTo(prevMidX, prevMidY);
+    if (next) {
+      ctx.quadraticCurveTo(curr.x, curr.y, endX, endY);
+    } else {
+      ctx.lineTo(endX, endY);
+    }
+    ctx.stroke();
+
+    prevMidX = endX;
+    prevMidY = endY;
+  }
+}
+
 function renderPencilStroke(
   ctx: CanvasRenderingContext2D,
   points: StrokePoint[],
   color: string,
-  baseSize: number
+  baseSize: number,
+  settings: StylusHandwritingSettings
 ) {
   if (points.length < 2) return;
 
-  // Average pressure & tilt sensitivity for graphite darkness and width
   let pressureSum = 0;
   let tiltSum = 0;
   for (const pt of points) {
@@ -212,15 +296,19 @@ function renderPencilStroke(
     const tiltMag = Math.hypot(pt.tiltX || 0, pt.tiltY || 0);
     tiltSum += Math.min(1, tiltMag / 60);
   }
-  const avgPressure = pressureSum / points.length;
+  const avgPressure = settings.pressureEnabled ? pressureSum / points.length : 0.5;
   const avgTilt = tiltSum / points.length;
+  const strength = settings.pressureEnabled ? settings.pressureSensitivity / 100 : 0;
 
   const pattern = getPencilPattern(ctx, color);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   ctx.strokeStyle = pattern || color;
-  ctx.lineWidth = Math.max(1, baseSize * (0.85 + avgTilt * 0.9));
-  ctx.globalAlpha = Math.min(0.75, Math.max(0.32, 0.36 + avgPressure * 0.32));
+  ctx.lineWidth = Math.max(
+    1,
+    baseSize * (0.85 + avgTilt * 0.9 + (avgPressure - 0.5) * 0.45 * strength)
+  );
+  ctx.globalAlpha = Math.min(0.82, Math.max(0.28, 0.36 + avgPressure * (0.2 + 0.35 * strength)));
 
   traceQuadraticMidpointPath(ctx, points);
   ctx.stroke();
@@ -228,7 +316,7 @@ function renderPencilStroke(
   // Subtle core graphite pass so textured edges blend naturally and darken on overlap
   ctx.strokeStyle = color;
   ctx.lineWidth = Math.max(0.6, baseSize * 0.45);
-  ctx.globalAlpha = Math.min(0.45, Math.max(0.18, 0.2 + avgPressure * 0.2));
+  ctx.globalAlpha = Math.min(0.48, Math.max(0.18, 0.2 + avgPressure * 0.22));
   traceQuadraticMidpointPath(ctx, points);
   ctx.stroke();
 }
@@ -240,10 +328,11 @@ function renderPencilStroke(
 export function renderSingleStroke(
   ctx: CanvasRenderingContext2D,
   stroke: Pick<Stroke, 'points' | 'tool' | 'color' | 'size'>,
-  options: { taperEnd?: boolean } = {}
+  options: { taperEnd?: boolean; stylusSettings?: StylusHandwritingSettings } = {}
 ) {
   const { points, tool, color, size } = stroke;
   if (!points || points.length < 2) return;
+  const settings = options.stylusSettings ?? DEFAULT_STYLUS_SETTINGS;
 
   ctx.save();
 
@@ -264,24 +353,188 @@ export function renderSingleStroke(
     traceQuadraticMidpointPath(ctx, points);
     ctx.stroke();
   } else if (tool === 'fountain') {
-    renderFountainStroke(ctx, points, color, size, options.taperEnd !== false);
+    renderFountainStroke(ctx, points, color, size, options.taperEnd !== false, settings);
   } else if (tool === 'pencil') {
-    renderPencilStroke(ctx, points, color, size);
+    renderPencilStroke(ctx, points, color, size, settings);
   } else {
-    // Ballpoint Pen & legacy 'pen' — consistent crisp uniform width with minimal pressure variation
-    let avgP = 0.5;
-    for (const p of points) avgP += p.pressure || 0.5;
-    avgP = avgP / (points.length + 1);
-    const subtleWidth = size * (0.94 + avgP * 0.12);
+    renderBallpointStroke(ctx, points, color, size, settings);
+  }
 
+  ctx.restore();
+}
+
+/**
+ * Ultra-low-latency incremental segment renderer for the dedicated active stroke canvas.
+ * Draws ONLY the newly appended segment(s) starting from `startIndex` in O(1) time per sample
+ * without re-rendering prior strokes or the static base canvas.
+ */
+export function renderIncrementalStrokeSegments(
+  ctx: CanvasRenderingContext2D,
+  points: StrokePoint[],
+  startIndex: number,
+  tool: StrokeTool,
+  color: string,
+  baseSize: number,
+  settings: StylusHandwritingSettings = DEFAULT_STYLUS_SETTINGS
+) {
+  const n = points.length;
+  if (n < 2) return;
+  const fromIdx = Math.max(1, startIndex);
+  if (fromIdx >= n) return;
+
+  ctx.save();
+
+  if (tool === 'fountain') {
+    const pStrength = settings.pressureEnabled
+      ? Math.min(1, Math.max(0, settings.pressureSensitivity / 100))
+      : 0;
+    ctx.fillStyle = color;
+    ctx.globalAlpha = 0.98;
+
+    for (let i = fromIdx; i < n; i++) {
+      const p0 = i >= 2 ? points[i - 2] : points[0];
+      const p1 = points[i - 1];
+      const p2 = points[i];
+
+      const startX = i === 1 ? p1.x : (p0.x + p1.x) / 2;
+      const startY = i === 1 ? p1.y : (p0.y + p1.y) / 2;
+      const endX = (p1.x + p2.x) / 2;
+      const endY = (p1.y + p2.y) / 2;
+
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const dt = Math.max(1, (p2.t ?? i * 8) - (p1.t ?? (i - 1) * 8));
+      const vel = Math.min(3.5, dist / dt);
+      const velScale = Math.max(0.55, Math.min(1.28, 1.24 - vel * 0.28));
+
+      const rawP1 = Math.min(1, Math.max(0.05, p1.pressure || 0.5));
+      const rawP2 = Math.min(1, Math.max(0.05, p2.pressure || 0.5));
+      const scale1 = 1 + (0.42 + rawP1 * 1.45 - 1) * (0.25 + pStrength * 1.15);
+      const scale2 = 1 + (0.42 + rawP2 * 1.45 - 1) * (0.25 + pStrength * 1.15);
+
+      const w1 = Math.max(0.6, baseSize * scale1 * velScale);
+      const w2 = Math.max(0.6, baseSize * scale2 * velScale);
+
+      const segDist = Math.hypot(endX - startX, endY - startY);
+      const steps = Math.max(2, Math.min(20, Math.ceil(segDist / 1.35)));
+
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const omt = 1 - t;
+        const x = omt * omt * startX + 2 * omt * t * p1.x + t * t * endX;
+        const y = omt * omt * startY + 2 * omt * t * p1.y + t * t * endY;
+        const w = w1 + (w2 - w1) * t;
+
+        ctx.beginPath();
+        ctx.ellipse(x, y, w * 0.52, w * 0.4, -Math.PI / 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else if (tool === 'pencil') {
+    const pattern = getPencilPattern(ctx, color);
+    const strength = settings.pressureEnabled ? settings.pressureSensitivity / 100 : 0;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (let i = fromIdx; i < n; i++) {
+      const p0 = i >= 2 ? points[i - 2] : points[0];
+      const p1 = points[i - 1];
+      const p2 = points[i];
+
+      const startX = i === 1 ? p1.x : (p0.x + p1.x) / 2;
+      const startY = i === 1 ? p1.y : (p0.y + p1.y) / 2;
+      const endX = (p1.x + p2.x) / 2;
+      const endY = (p1.y + p2.y) / 2;
+      const avgP = settings.pressureEnabled
+        ? ((p1.pressure || 0.5) + (p2.pressure || 0.5)) * 0.5
+        : 0.5;
+      const tilt = Math.min(1, Math.hypot(p2.tiltX || 0, p2.tiltY || 0) / 60);
+
+      ctx.strokeStyle = pattern || color;
+      ctx.lineWidth = Math.max(
+        1,
+        baseSize * (0.85 + tilt * 0.9 + (avgP - 0.5) * 0.45 * strength)
+      );
+      ctx.globalAlpha = Math.min(0.82, Math.max(0.28, 0.36 + avgP * (0.2 + 0.35 * strength)));
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.quadraticCurveTo(p1.x, p1.y, endX, endY);
+      ctx.stroke();
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = Math.max(0.6, baseSize * 0.45);
+      ctx.globalAlpha = Math.min(0.48, Math.max(0.18, 0.2 + avgP * 0.22));
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.quadraticCurveTo(p1.x, p1.y, endX, endY);
+      ctx.stroke();
+    }
+  } else {
+    // Ballpoint & legacy pen incremental quadratic segments
     ctx.globalAlpha = 0.97;
     ctx.strokeStyle = color;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    ctx.lineWidth = subtleWidth;
-    traceQuadraticMidpointPath(ctx, points);
-    ctx.stroke();
+
+    for (let i = fromIdx; i < n; i++) {
+      const p0 = i >= 2 ? points[i - 2] : points[0];
+      const p1 = points[i - 1];
+      const p2 = points[i];
+
+      const startX = i === 1 ? p1.x : (p0.x + p1.x) / 2;
+      const startY = i === 1 ? p1.y : (p0.y + p1.y) / 2;
+      const endX = (p1.x + p2.x) / 2;
+      const endY = (p1.y + p2.y) / 2;
+      const avgP = ((p1.pressure || 0.5) + (p2.pressure || 0.5)) * 0.5;
+
+      ctx.lineWidth = computeBallpointPointWidth(avgP, baseSize, settings);
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.quadraticCurveTo(p1.x, p1.y, endX, endY);
+      ctx.stroke();
+    }
   }
 
+  ctx.restore();
+}
+
+/**
+ * Draws an ephemeral 1-frame predicted stroke tip (from `getPredictedEvents()`)
+ * starting from the latest real committed midpoint through predicted coordinates.
+ * Never persisted to IndexedDB.
+ */
+export function renderPredictedStrokeTip(
+  ctx: CanvasRenderingContext2D,
+  realPoints: StrokePoint[],
+  predictedPoints: StrokePoint[],
+  tool: StrokeTool,
+  color: string,
+  baseSize: number,
+  settings: StylusHandwritingSettings = DEFAULT_STYLUS_SETTINGS
+) {
+  if (realPoints.length === 0 || predictedPoints.length === 0) return;
+  if (tool === 'eraser') return;
+
+  const n = realPoints.length;
+  const anchor =
+    n >= 2
+      ? {
+          x: (realPoints[n - 2].x + realPoints[n - 1].x) / 2,
+          y: (realPoints[n - 2].y + realPoints[n - 1].y) / 2,
+          pressure: realPoints[n - 1].pressure,
+        }
+      : realPoints[n - 1];
+
+  const tail: StrokePoint[] = [anchor, realPoints[n - 1], ...predictedPoints];
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.globalAlpha = tool === 'highlighter' ? 0.25 : tool === 'pencil' ? 0.52 : 0.92;
+  ctx.lineWidth =
+    tool === 'highlighter'
+      ? baseSize * 4.2
+      : computeBallpointPointWidth(realPoints[n - 1].pressure || 0.5, baseSize, settings);
+  traceQuadraticMidpointPath(ctx, tail);
+  ctx.stroke();
   ctx.restore();
 }

@@ -282,6 +282,17 @@ function parseNcxToc(
   return items;
 }
 
+export async function parseEpubFromBlob(
+  blob: Blob,
+  cacheKey?: string
+): Promise<ParsedEpub> {
+  if (cacheKey && epubCache.has(cacheKey)) {
+    return epubCache.get(cacheKey)!;
+  }
+  const buffer = await blob.arrayBuffer();
+  return parseEpubFromBytes(new Uint8Array(buffer), cacheKey);
+}
+
 export async function parseEpubFromDataUrl(
   dataUrl: string,
   cacheKey?: string
@@ -291,6 +302,13 @@ export async function parseEpubFromDataUrl(
   }
 
   const bytes = dataUrlToUint8Array(dataUrl);
+  return parseEpubFromBytes(bytes, cacheKey);
+}
+
+async function parseEpubFromBytes(
+  bytes: Uint8Array,
+  cacheKey?: string
+): Promise<ParsedEpub> {
   const zip = await JSZip.loadAsync(bytes);
 
   // 1. Locate OPF package file via META-INF/container.xml

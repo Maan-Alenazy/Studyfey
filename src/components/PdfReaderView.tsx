@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   GlobalWorkerOptions,
   TextLayer,
@@ -10,6 +10,8 @@ import {
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { ChevronLeft, ChevronRight, RefreshCw, AlertCircle } from 'lucide-react';
 import { dataUrlToUint8Array } from '../utils/epubParser';
+import { getFileBlob } from '../db/mediaAndTemplatesDb';
+import type { BookNavMode } from '../types';
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -26,43 +28,241 @@ interface PdfReaderViewProps {
   bookId: string;
   title: string;
   contentOrData: string;
+  blobId?: string;
   currentPage: number;
   readerTheme: ReaderTheme;
   fontSize: number;
+  navMode?: BookNavMode;
   onPageChange: (page: number, totalPages: number) => void;
   onOutlineLoaded: (entries: PdfTocEntry[]) => void;
   onSelectionCapture: () => void;
 }
 
+interface PdfPageTileProps {
+  pdfDoc: PDFDocumentProxy;
+  pageNumber: number;
+  availWidth: number;
+  fontSize: number;
+  canvasFilter: string;
+  eager: boolean;
+  onSelectionCapture: () => void;
+  onRegisterEl?: (pageNumber: number, el: HTMLDivElement | null) => void;
+}
+
+const PdfPageTile: React.FC<PdfPageTileProps> = ({
+  pdfDoc,
+  pageNumber,
+  availWidth,
+  fontSize,
+  canvasFilter,
+  eager,
+  onSelectionCapture,
+  onRegisterEl,
+}) => {
+  const tileRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
+  const renderTaskRef = useRef<RenderTask | null>(null);
+  const textLayerInstanceRef = useRef<TextLayer | null>(null);
+
+  const [inView, setInView] = useState(eager);
+  const [renderedSize, setRenderedSize] = useState<{ w: number; h: number }>({
+    w: Math.max(320, Math.min(720, availWidth)),
+    h: Math.round(Math.max(320, Math.min(720, availWidth)) * 1.32),
+  });
+
+  useEffect(() => {
+    if (eager) setInView(true);
+  }, [eager]);
+
+  useEffect(() => {
+    const el = tileRef.current;
+    onRegisterEl?.(pageNumber, el);
+    if (!el) return;
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setInView(true);
+          }
+        }
+      },
+      { rootMargin: '600px' }
+    );
+    io.observe(el);
+    return () => {
+      io.disconnect();
+      onRegisterEl?.(pageNumber, null);
+    };
+  }, [pageNumber, onRegisterEl]);
+
+  useEffect(() => {
+    if (!inView) return;
+    let cancelled = false;
+
+    const renderPage = async () => {
+      const canvas = canvasRef.current;
+      const textDiv = textLayerRef.current;
+      if (!canvas || !textDiv) return;
+
+      try {
+        if (renderTaskRef.current) {
+          renderTaskRef.current.cancel();
+          renderTaskRef.current = null;
+        }
+        if (textLayerInstanceRef.current) {
+          textLayerInstanceRef.current.cancel();
+          textLayerInstanceRef.current = null;
+        }
+
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+
+        const baseViewport = page.getViewport({ scale: 1 });
+        const fitScale = Math.min(1.65, Math.max(300, availWidth) / baseViewport.width);
+        const zoomMultiplier = fontSize / 16;
+        const scale = Math.max(0.65, Math.min(2.4, fitScale * zoomMultiplier));
+
+        const viewport = page.getViewport({ scale });
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+        const cssW = Math.floor(viewport.width);
+        const cssH = Math.floor(viewport.height);
+        setRenderedSize({ w: cssW, h: cssH });
+
+        canvas.width = Math.floor(viewport.width * dpr);
+        canvas.height = Math.floor(viewport.height * dpr);
+        canvas.style.width = `${cssW}px`;
+        canvas.style.height = `${cssH}px`;
+
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        const renderTask = page.render({
+          canvasContext: ctx,
+          canvas,
+          viewport,
+          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+        });
+        renderTaskRef.current = renderTask;
+        await renderTask.promise;
+        if (cancelled) return;
+
+        textDiv.innerHTML = '';
+        textDiv.style.width = `${cssW}px`;
+        textDiv.style.height = `${cssH}px`;
+        textDiv.style.setProperty('--total-scale-factor', String(viewport.scale));
+        setLayerDimensions(textDiv, viewport);
+
+        const textContent = await page.getTextContent();
+        if (cancelled) return;
+
+        const textLayer = new TextLayer({
+          textContentSource: textContent,
+          container: textDiv,
+          viewport,
+        });
+        textLayerInstanceRef.current = textLayer;
+        await textLayer.render();
+      } catch (err) {
+        if ((err as { name?: string })?.name !== 'RenderingCancelledException') {
+          console.warn(`PDF page ${pageNumber} render warning:`, err);
+        }
+      }
+    };
+
+    void renderPage();
+
+    return () => {
+      cancelled = true;
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+      }
+      if (textLayerInstanceRef.current) {
+        try {
+          textLayerInstanceRef.current.cancel();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [pdfDoc, pageNumber, availWidth, fontSize, inView]);
+
+  return (
+    <div
+      ref={tileRef}
+      data-pdf-page={pageNumber}
+      className="relative flex flex-col items-center flex-shrink-0 snap-center"
+    >
+      <div
+        className="relative shadow-2xl rounded-lg overflow-hidden border border-black/15 bg-white"
+        style={{
+          minWidth: `${renderedSize.w}px`,
+          minHeight: `${renderedSize.h}px`,
+        }}
+        onMouseUp={onSelectionCapture}
+        onTouchEnd={onSelectionCapture}
+      >
+        <canvas ref={canvasRef} style={{ filter: canvasFilter }} className="block" />
+        <div ref={textLayerRef} className="textLayer select-text" />
+      </div>
+      <div className="mt-2 px-2.5 py-0.5 rounded-full bg-black/50 text-[10px] font-mono text-zinc-200 select-none">
+        Page {pageNumber}
+      </div>
+    </div>
+  );
+};
+
 export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   bookId,
   title,
   contentOrData,
+  blobId,
   currentPage,
   readerTheme,
   fontSize,
+  navMode = 'horizontal',
   onPageChange,
   onOutlineLoaded,
   onSelectionCapture,
 }) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const textLayerRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
+  const horizontalStripRef = useRef<HTMLDivElement | null>(null);
+  const pageElMapRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const loadingTaskRef = useRef<ReturnType<typeof getDocument> | null>(null);
-  const renderTaskRef = useRef<RenderTask | null>(null);
-  const textLayerInstanceRef = useRef<TextLayer | null>(null);
+  const programmaticScrollRef = useRef<number>(0);
 
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(1);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pageInput, setPageInput] = useState(String(currentPage || 1));
+  const [availWidth, setAvailWidth] = useState(680);
 
   useEffect(() => {
     setPageInput(String(currentPage || 1));
   }, [currentPage]);
 
-  // Load PDF document from Data URL / Base64
+  // Measure available width responsively
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = Math.max(300, el.clientWidth - (navMode === 'horizontal' ? 56 : 32));
+      setAvailWidth(w);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [navMode]);
+
+  // Load PDF document from IndexedDB Blob or legacy Data URL
   useEffect(() => {
     let cancelled = false;
     let loadedDoc: PDFDocumentProxy | null = null;
@@ -70,8 +270,18 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     const loadPdf = async () => {
       setLoading(true);
       setErrorMsg(null);
+      setPdfDoc(null);
       try {
-        const bytes = dataUrlToUint8Array(contentOrData);
+        let bytes: Uint8Array;
+        if (blobId) {
+          const stored = await getFileBlob(blobId);
+          if (!stored?.blob) {
+            throw new Error('Stored PDF binary could not be found in IndexedDB.');
+          }
+          bytes = new Uint8Array(await stored.blob.arrayBuffer());
+        } else {
+          bytes = dataUrlToUint8Array(contentOrData);
+        }
         const task = getDocument({ data: bytes });
         const doc = await task.promise;
         if (cancelled) {
@@ -80,8 +290,8 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
           return;
         }
         loadedDoc = doc;
-        pdfDocRef.current = doc;
         loadingTaskRef.current = task;
+        setPdfDoc(doc);
         setNumPages(doc.numPages);
         onPageChange(Math.min(Math.max(1, currentPage || 1), doc.numPages), doc.numPages);
 
@@ -137,7 +347,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       }
     };
 
-    loadPdf();
+    void loadPdf();
 
     return () => {
       cancelled = true;
@@ -148,100 +358,108 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         loadingTaskRef.current.destroy().catch(() => {});
         loadingTaskRef.current = null;
       }
-      pdfDocRef.current = null;
     };
-  }, [bookId, contentOrData]);
+  }, [bookId, contentOrData, blobId]);
 
-  // Render active page + selectable text layer
-  useEffect(() => {
-    let cancelled = false;
-
-    const renderPage = async () => {
-      const doc = pdfDocRef.current;
-      const canvas = canvasRef.current;
-      const textDiv = textLayerRef.current;
-      const container = containerRef.current;
-      if (!doc || !canvas || !textDiv || !container) return;
-
-      const safePage = Math.min(Math.max(1, currentPage || 1), doc.numPages);
-
-      try {
-        if (renderTaskRef.current) {
-          renderTaskRef.current.cancel();
-          renderTaskRef.current = null;
-        }
-        if (textLayerInstanceRef.current) {
-          textLayerInstanceRef.current.cancel();
-          textLayerInstanceRef.current = null;
-        }
-
-        const page = await doc.getPage(safePage);
-        if (cancelled) return;
-
-        // Scale relative to container width and user's fontSize preference
-        const baseViewport = page.getViewport({ scale: 1 });
-        const availWidth = Math.max(320, container.clientWidth - 48);
-        const fitScale = Math.min(1.65, availWidth / baseViewport.width);
-        const zoomMultiplier = fontSize / 16;
-        const scale = Math.max(0.65, Math.min(2.6, fitScale * zoomMultiplier));
-
-        const viewport = page.getViewport({ scale });
-        const dpr = window.devicePixelRatio || 1;
-
-        canvas.width = Math.floor(viewport.width * dpr);
-        canvas.height = Math.floor(viewport.height * dpr);
-        canvas.style.width = `${Math.floor(viewport.width)}px`;
-        canvas.style.height = `${Math.floor(viewport.height)}px`;
-
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-
-        const renderTask = page.render({
-          canvasContext: ctx,
-          canvas,
-          viewport,
-          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
-        });
-        renderTaskRef.current = renderTask;
-        await renderTask.promise;
-        if (cancelled) return;
-
-        // Build selectable DOM text layer directly over rendered PDF canvas
-        textDiv.innerHTML = '';
-        textDiv.style.width = `${Math.floor(viewport.width)}px`;
-        textDiv.style.height = `${Math.floor(viewport.height)}px`;
-        textDiv.style.setProperty('--total-scale-factor', String(viewport.scale));
-        setLayerDimensions(textDiv, viewport);
-
-        const textContent = await page.getTextContent();
-        if (cancelled) return;
-
-        const textLayer = new TextLayer({
-          textContentSource: textContent,
-          container: textDiv,
-          viewport,
-        });
-        textLayerInstanceRef.current = textLayer;
-        await textLayer.render();
-      } catch (err) {
-        if ((err as { name?: string })?.name !== 'RenderingCancelledException') {
-          console.warn('PDF page render warning:', err);
-        }
-      }
-    };
-
-    if (!loading && !errorMsg) {
-      renderPage();
+  const registerPageEl = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
+    if (el) {
+      pageElMapRef.current.set(pageNumber, el);
+    } else {
+      pageElMapRef.current.delete(pageNumber);
     }
+  }, []);
 
-    return () => {
-      cancelled = true;
-    };
-  }, [currentPage, fontSize, loading, errorMsg, numPages]);
+  const scrollToPageTile = useCallback(
+    (targetPage: number, smooth = true) => {
+      if (navMode === 'floating') return;
+      const el = pageElMapRef.current.get(targetPage);
+      if (!el) return;
+      programmaticScrollRef.current = Date.now();
+      el.scrollIntoView({
+        behavior: smooth ? 'smooth' : 'auto',
+        block: navMode === 'vertical' ? 'start' : 'nearest',
+        inline: navMode === 'horizontal' ? 'center' : 'nearest',
+      });
+    },
+    [navMode]
+  );
+
+  // Sync external currentPage jumps (TOC / bookmarks / mode switch) into scroll position
+  const lastExternalPageRef = useRef<number>(currentPage);
+  useEffect(() => {
+    if (loading || !pdfDoc || navMode === 'floating') return;
+    if (lastExternalPageRef.current !== currentPage) {
+      lastExternalPageRef.current = currentPage;
+      scrollToPageTile(currentPage, true);
+    }
+  }, [currentPage, loading, pdfDoc, navMode, scrollToPageTile]);
+
+  // Initial align when switching into horizontal or vertical mode
+  useEffect(() => {
+    if (loading || !pdfDoc || navMode === 'floating') return;
+    const t = window.setTimeout(() => {
+      scrollToPageTile(Math.min(Math.max(1, currentPage || 1), numPages), false);
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [navMode, loading, pdfDoc]);
+
+  // Track active page while scrolling horizontally
+  const handleHorizontalScroll = () => {
+    if (Date.now() - programmaticScrollRef.current < 450) return;
+    const strip = horizontalStripRef.current;
+    if (!strip) return;
+    const stripRect = strip.getBoundingClientRect();
+    const centerX = stripRect.left + stripRect.width / 2;
+    let bestPage = currentPage;
+    let bestDist = Infinity;
+    pageElMapRef.current.forEach((el, pNum) => {
+      const r = el.getBoundingClientRect();
+      const d = Math.abs(r.left + r.width / 2 - centerX);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPage = pNum;
+      }
+    });
+    if (bestPage !== currentPage) {
+      lastExternalPageRef.current = bestPage;
+      onPageChange(bestPage, numPages);
+    }
+  };
+
+  // Track active page while scrolling vertically via IntersectionObserver
+  useEffect(() => {
+    if (navMode !== 'vertical' || loading || !pdfDoc) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (Date.now() - programmaticScrollRef.current < 450) return;
+        let topBest: { page: number; ratio: number } | null = null;
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const p = Number((entry.target as HTMLElement).dataset.pdfPage || 0);
+            if (p > 0 && (!topBest || entry.intersectionRatio > topBest.ratio)) {
+              topBest = { page: p, ratio: entry.intersectionRatio };
+            }
+          }
+        }
+        if (topBest && topBest.page !== currentPage) {
+          lastExternalPageRef.current = topBest.page;
+          onPageChange(topBest.page, numPages);
+        }
+      },
+      { threshold: [0.35, 0.6] }
+    );
+
+    pageElMapRef.current.forEach((el) => io.observe(el));
+    return () => io.disconnect();
+  }, [navMode, loading, pdfDoc, numPages, currentPage, onPageChange]);
 
   const goToPage = (target: number) => {
     const clamped = Math.min(Math.max(1, target), numPages);
+    lastExternalPageRef.current = clamped;
     onPageChange(clamped, numPages);
+    if (navMode !== 'floating') {
+      scrollToPageTile(clamped, true);
+    }
   };
 
   if (errorMsg) {
@@ -267,73 +485,140 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       ? 'sepia(0.32) brightness(0.97) contrast(0.98)'
       : 'none';
 
-  return (
-    <div ref={containerRef} className="w-full flex flex-col items-center gap-4">
-      {/* Page Navigation Bar */}
-      <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-oled-panel/90 border border-oled-border text-xs text-zinc-200 shadow-sm">
-        <button
-          type="button"
-          onClick={() => goToPage(currentPage - 1)}
-          disabled={currentPage <= 1 || loading}
-          className="p-1 rounded-lg hover:bg-oled-hover disabled:opacity-35 transition"
-          title="Previous Page"
-        >
-          <ChevronLeft className="w-4 h-4" />
-        </button>
+  const safeCurrent = Math.min(Math.max(1, currentPage || 1), numPages);
+  const pageNumbers = Array.from({ length: numPages }, (_, idx) => idx + 1);
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const parsed = parseInt(pageInput, 10);
-            if (!Number.isNaN(parsed)) goToPage(parsed);
-          }}
-          className="flex items-center gap-1.5"
-        >
-          <span className="text-oled-muted">Page</span>
-          <input
-            type="number"
-            min={1}
-            max={numPages}
-            value={pageInput}
-            onChange={(e) => setPageInput(e.target.value)}
-            onBlur={() => {
+  return (
+    <div ref={containerRef} className="w-full flex flex-col items-center gap-4 relative">
+      {/* Floating Black Pill Top Bar (Mode 3: Floating Top Bar) */}
+      {navMode === 'floating' && (
+        <div className="sticky top-2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/90 backdrop-blur-md border border-zinc-700/80 text-xs text-white shadow-2xl select-none">
+          <button
+            type="button"
+            onClick={() => goToPage(safeCurrent - 1)}
+            disabled={safeCurrent <= 1 || loading}
+            className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+            title="Back Page"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            <span>Back</span>
+          </button>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
               const parsed = parseInt(pageInput, 10);
               if (!Number.isNaN(parsed)) goToPage(parsed);
             }}
-            className="w-12 bg-oled-bg border border-oled-border rounded-lg px-1.5 py-0.5 text-center font-mono text-white text-xs focus:outline-none focus:border-brand-500"
-          />
-          <span className="text-oled-muted font-mono">/ {numPages}</span>
-        </form>
+            className="flex items-center gap-1.5 px-2 border-x border-zinc-700/80"
+          >
+            <input
+              type="number"
+              min={1}
+              max={numPages}
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value)}
+              onBlur={() => {
+                const parsed = parseInt(pageInput, 10);
+                if (!Number.isNaN(parsed)) goToPage(parsed);
+              }}
+              className="w-11 bg-zinc-900 border border-zinc-700 rounded-md px-1 py-0.5 text-center font-mono text-white text-xs focus:outline-none focus:border-brand-400"
+            />
+            <span className="text-zinc-400 font-mono text-[11px]">/ {numPages}</span>
+          </form>
 
-        <button
-          type="button"
-          onClick={() => goToPage(currentPage + 1)}
-          disabled={currentPage >= numPages || loading}
-          className="p-1 rounded-lg hover:bg-oled-hover disabled:opacity-35 transition"
-          title="Next Page"
-        >
-          <ChevronRight className="w-4 h-4" />
-        </button>
-      </div>
+          <button
+            type="button"
+            onClick={() => goToPage(safeCurrent + 1)}
+            disabled={safeCurrent >= numPages || loading}
+            className="flex items-center gap-0.5 px-2.5 py-1 rounded-full hover:bg-white/15 disabled:opacity-35 font-semibold transition"
+            title="Forward Page"
+          >
+            <span>Forward</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
-      {/* Rendered PDF Page + Selectable TextLayer */}
-      {loading ? (
+      {/* Subtle status/jump hint for Side Scrolling mode */}
+      {navMode === 'horizontal' && !loading && numPages > 1 && (
+        <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-black/60 border border-zinc-700/60 text-[11px] text-zinc-200 select-none">
+          <button
+            type="button"
+            onClick={() => goToPage(safeCurrent - 1)}
+            disabled={safeCurrent <= 1}
+            className="p-0.5 rounded hover:bg-white/15 disabled:opacity-30"
+            title="Scroll left to previous page"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+          </button>
+          <span className="font-mono">
+            Side Scroll · Page {safeCurrent} / {numPages}
+          </span>
+          <button
+            type="button"
+            onClick={() => goToPage(safeCurrent + 1)}
+            disabled={safeCurrent >= numPages}
+            className="p-0.5 rounded hover:bg-white/15 disabled:opacity-30"
+            title="Scroll right to next page"
+          >
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Rendered PDF Content */}
+      {loading || !pdfDoc ? (
         <div className="py-20 flex flex-col items-center gap-2 text-xs text-oled-muted">
           <RefreshCw className="w-5 h-5 animate-spin text-brand-400" />
           <span>Loading PDF pages &amp; text layer...</span>
         </div>
-      ) : (
+      ) : navMode === 'floating' ? (
+        <PdfPageTile
+          key={`pdf-single-${safeCurrent}`}
+          pdfDoc={pdfDoc}
+          pageNumber={safeCurrent}
+          availWidth={availWidth}
+          fontSize={fontSize}
+          canvasFilter={canvasFilter}
+          eager
+          onSelectionCapture={onSelectionCapture}
+        />
+      ) : navMode === 'horizontal' ? (
         <div
-          className="relative shadow-2xl rounded-lg overflow-hidden border border-black/15"
-          onMouseUp={onSelectionCapture}
-          onTouchEnd={onSelectionCapture}
+          ref={horizontalStripRef}
+          onScroll={handleHorizontalScroll}
+          className="w-full flex flex-row items-start gap-6 overflow-x-auto snap-x snap-mandatory pb-6 px-4 scroll-smooth"
         >
-          <canvas
-            ref={canvasRef}
-            style={{ filter: canvasFilter }}
-            className="block"
-          />
-          <div ref={textLayerRef} className="textLayer select-text" />
+          {pageNumbers.map((pNum) => (
+            <PdfPageTile
+              key={`pdf-h-${pNum}`}
+              pdfDoc={pdfDoc}
+              pageNumber={pNum}
+              availWidth={Math.min(availWidth, 760)}
+              fontSize={fontSize}
+              canvasFilter={canvasFilter}
+              eager={Math.abs(pNum - safeCurrent) <= 1}
+              onSelectionCapture={onSelectionCapture}
+              onRegisterEl={registerPageEl}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="w-full flex flex-col items-center gap-6 pb-8">
+          {pageNumbers.map((pNum) => (
+            <PdfPageTile
+              key={`pdf-v-${pNum}`}
+              pdfDoc={pdfDoc}
+              pageNumber={pNum}
+              availWidth={availWidth}
+              fontSize={fontSize}
+              canvasFilter={canvasFilter}
+              eager={Math.abs(pNum - safeCurrent) <= 1}
+              onSelectionCapture={onSelectionCapture}
+              onRegisterEl={registerPageEl}
+            />
+          ))}
         </div>
       )}
     </div>

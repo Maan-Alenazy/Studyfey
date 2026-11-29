@@ -289,6 +289,12 @@ export async function runStartupMigration(): Promise<StartupMigrationReport> {
   }
 
   await seedDatabaseIfEmpty();
+  try {
+    const { seedBuiltInTemplatesIfNeeded } = await import('./mediaAndTemplatesDb');
+    await seedBuiltInTemplatesIfNeeded();
+  } catch (tplErr) {
+    console.warn('Built-in template seeding warning:', tplErr);
+  }
 
   try {
     if (typeof localStorage !== 'undefined') {
