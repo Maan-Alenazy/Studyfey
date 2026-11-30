@@ -138,6 +138,8 @@ interface FilesWorkspaceProps {
   jumpSourceRef?: FlashcardSourceRef | null;
   onJumpHandled?: () => void;
   attachmentRefreshTick?: number;
+  isSidebarCollapsed?: boolean;
+  onSetSidebarCollapsed?: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
 type EditorMode = 'annotate' | 'split' | 'stylus' | 'edit' | 'preview';
@@ -154,6 +156,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   jumpSourceRef,
   onJumpHandled,
   attachmentRefreshTick,
+  isSidebarCollapsed: controlledSidebarCollapsed,
+  onSetSidebarCollapsed,
 }) => {
   const [folders, setFolders] = useState<FolderType[]>([]);
   const [notes, setNotes] = useState<NoteType[]>([]);
@@ -190,14 +194,19 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const [isAttachmentsOpen, setIsAttachmentsOpen] = useState(false);
   const [feyNotice, setFeyNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
-  // Collapsible File Vault left sidebar for wider writing & typing canvas
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
+  // Collapsible File Vault left sidebar (controlled by App.tsx so Activity Rail toggle stays synced)
+  const [localSidebarCollapsed, setLocalSidebarCollapsed] = useState<boolean>(() => {
     return localStorage.getItem('studyfey_files_sidebar_collapsed') === 'true';
   });
+  const isSidebarCollapsed = controlledSidebarCollapsed ?? localSidebarCollapsed;
+  const setIsSidebarCollapsed: React.Dispatch<React.SetStateAction<boolean>> =
+    onSetSidebarCollapsed ?? setLocalSidebarCollapsed;
 
   useEffect(() => {
-    localStorage.setItem('studyfey_files_sidebar_collapsed', String(isSidebarCollapsed));
-  }, [isSidebarCollapsed]);
+    if (controlledSidebarCollapsed === undefined) {
+      localStorage.setItem('studyfey_files_sidebar_collapsed', String(localSidebarCollapsed));
+    }
+  }, [controlledSidebarCollapsed, localSidebarCollapsed]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
@@ -822,11 +831,11 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   });
 
   return (
-    <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden relative">
+    <div className="flex h-full w-full min-w-0 bg-oled-bg text-oled-text overflow-hidden relative">
       {/* Floating Import/Export Feedback Toast (always visible even when no note is selected) */}
       {feyNotice && (
         <div
-          className={`absolute top-3 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl text-xs font-medium flex items-center gap-3 border shadow-2xl max-w-[90vw] ${
+          className={`absolute top-3 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl text-xs font-medium flex items-center gap-3 border shadow-sm max-w-[90vw] ${
             feyNotice.type === 'success'
               ? 'bg-emerald-950/95 border-emerald-500/40 text-emerald-200'
               : 'bg-red-950/95 border-red-500/40 text-red-200'
@@ -853,9 +862,9 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
         className="sr-only"
       />
 
-      {/* Collapsible File Tree Left Sidebar */}
+      {/* Collapsible File Vault Left Sidebar (never affects pinned Activity Rail) */}
       {!isSidebarCollapsed && (
-      <aside className="w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full flex-shrink-0 select-none">
+      <aside className="w-64 sm:w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full shrink-0 select-none">
         {/* Search & Actions Header */}
         <div className="p-3 border-b border-oled-border space-y-2">
           <div className="relative">
@@ -1075,7 +1084,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
 
       {/* Main Studio Area */}
       {selectedNote ? (
-        <main className="flex-1 flex flex-col h-full overflow-hidden bg-oled-bg">
+        <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-oled-bg">
           {/* Top Note Studio Header */}
           <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-oled-panel border-b border-oled-border">
             {/* Sidebar Collapse / Expand Toggle + Note Title Input */}

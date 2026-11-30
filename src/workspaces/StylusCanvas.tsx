@@ -346,8 +346,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   onCreateFlashcard,
   jumpHighlightRef,
 }) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Dual-layer canvas stack:
+  // 1) Bottom committed layer: static paged sheets + finished strokes (NEVER redrawn on pointermove)
+  // 2) Top live layer: low-latency desynchronized 2D context for ONLY the in-progress stroke via refs
+  const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const activeCommittedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const isDesynchronizedRef = useRef<boolean>(false);
@@ -358,6 +361,12 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     w: number;
     h: number;
   } | null>(null);
+
+  // Coalesced/predicted point queue & single rAF loop for smooth 60Hz/120Hz/240Hz incremental drawing
+  const pendingPointsQueueRef = useRef<StrokePoint[]>([]);
+  const pendingPredictedPtsRef = useRef<StrokePoint[]>([]);
+  const lastQueuedPointRef = useRef<StrokePoint | null>(null);
+  const liveStrokeRafRef = useRef<number | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasAreaRef = useRef<HTMLDivElement | null>(null);
@@ -863,12 +872,45 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     return activeCommittedCanvasRef.current;
   }, []);
 
+  const cancelLiveStrokeRaf = useCallback(() => {
+    if (liveStrokeRafRef.current !== null) {
+      window.cancelAnimationFrame(liveStrokeRafRef.current);
+      liveStrokeRafRef.current = null;
+    }
+    pendingPointsQueueRef.current = [];
+    pendingPredictedPtsRef.current = [];
+  }, []);
+
+  const drainPendingPointsIntoStroke = useCallback(() => {
+    if (liveStrokeRafRef.current !== null) {
+      window.cancelAnimationFrame(liveStrokeRafRef.current);
+      liveStrokeRafRef.current = null;
+    }
+    if (pendingPointsQueueRef.current.length > 0) {
+      for (const pt of pendingPointsQueueRef.current) {
+        currentStrokeRef.current.push(pt);
+      }
+      pendingPointsQueueRef.current = [];
+    }
+    pendingPredictedPtsRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (liveStrokeRafRef.current !== null) {
+        window.cancelAnimationFrame(liveStrokeRafRef.current);
+        liveStrokeRafRef.current = null;
+      }
+    };
+  }, []);
+
   const clearActiveLayer = useCallback(() => {
-    const activeCanvas = activeCanvasRef.current;
+    cancelLiveStrokeRaf();
+    const liveCanvas = liveCanvasRef.current;
     const activeCtx = activeCtxRef.current;
-    if (activeCanvas && activeCtx) {
+    if (liveCanvas && activeCtx) {
       activeCtx.setTransform(1, 0, 0, 1, 0, 0);
-      activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
+      activeCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
     }
     const committed = activeCommittedCanvasRef.current;
     if (committed) {
@@ -879,8 +921,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       }
     }
     lastRenderedPointIdxRef.current = 0;
+    lastQueuedPointRef.current = null;
     predictedDirtyRectRef.current = null;
-  }, []);
+  }, [cancelLiveStrokeRaf]);
 
   // Load strokes & Hide Tape boxes for note from IndexedDB (with web-safe localStorage fallback)
   useEffect(() => {
@@ -1070,14 +1113,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           continue;
         }
 
-        // Subtle sheet drop shadow
-        ctx.save();
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.32)';
-        ctx.shadowBlur = 18;
-        ctx.shadowOffsetY = 6;
+        // Fast GPU-friendly paper edge shadow (avoids expensive ctx.shadowBlur Gaussian recompositing)
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+        ctx.fillRect(page.x + 4, page.y + 5, page.width, page.height);
         ctx.fillStyle = palette.fill;
         ctx.fillRect(page.x, page.y, page.width, page.height);
-        ctx.restore();
 
         // Clipped paper template ruling inside page bounds
         if (paperType !== 'blank') {
@@ -1248,10 +1288,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     []
   );
 
-  // Redraw visible strokes using viewport culling + layered highlighter/ink compositing
+  // Redraw visible strokes onto bottom committed canvas (ONLY on commit, undo/redo, erase, page/camera change, or resize)
   const redrawAll = useCallback(
     (strokeList: Stroke[], cam: CameraState) => {
-      const canvas = canvasRef.current;
+      const canvas = committedCanvasRef.current;
       if (!canvas || canvas.width <= 0 || canvas.height <= 0) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
@@ -1383,9 +1423,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     ]
   );
 
-  // Render ephemeral lasso loop & dual-eraser live radius cursor ring on top active canvas without touching base canvas
+  // Render ephemeral lasso loop & dual-eraser live radius cursor ring on top live canvas without touching committed canvas
   const drawActiveToolOverlay = useCallback((cam: CameraState) => {
-    const activeCanvas = activeCanvasRef.current;
+    const activeCanvas = liveCanvasRef.current;
     const activeCtx = activeCtxRef.current;
     if (!activeCanvas || !activeCtx || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
       return;
@@ -1463,11 +1503,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     activeCtx.restore();
   }, []);
 
-  // Ultra-low-latency incremental renderer on the dedicated desynchronized top active canvas.
-  // Never re-renders the static base canvas during pointermove!
+  // Ultra-low-latency incremental renderer on the dedicated desynchronized top live canvas.
+  // Never re-renders the bottom committed canvas during pointermove!
   const renderIncrementalActiveStroke = useCallback(
     (cam: CameraState, predictedWorldPts: StrokePoint[] = []) => {
-      const activeCanvas = activeCanvasRef.current;
+      const activeCanvas = liveCanvasRef.current;
       const activeCtx = activeCtxRef.current;
       if (!activeCanvas || !activeCtx || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
         return;
@@ -1650,10 +1690,40 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     ]
   );
 
-  // Live Hold-to-Snap Geometric Shape preview on the top active canvas (with live drag handles)
+  const renderIncrementalActiveStrokeRef = useRef(renderIncrementalActiveStroke);
+  useEffect(() => {
+    renderIncrementalActiveStrokeRef.current = renderIncrementalActiveStroke;
+  }, [renderIncrementalActiveStroke]);
+
+  // Single requestAnimationFrame consumer draining queued coalesced points + 1-frame predicted lookahead
+  const scheduleLiveStrokeRender = useCallback(() => {
+    if (liveStrokeRafRef.current !== null) return;
+    liveStrokeRafRef.current = window.requestAnimationFrame(() => {
+      liveStrokeRafRef.current = null;
+      if (!isDrawingRef.current || snappedShapeRef.current) {
+        pendingPointsQueueRef.current = [];
+        pendingPredictedPtsRef.current = [];
+        return;
+      }
+      const queued = pendingPointsQueueRef.current;
+      if (queued.length > 0) {
+        for (let i = 0; i < queued.length; i++) {
+          currentStrokeRef.current.push(queued[i]);
+        }
+        pendingPointsQueueRef.current = [];
+      }
+      const predicted = pendingPredictedPtsRef.current;
+      pendingPredictedPtsRef.current = [];
+      if (currentStrokeRef.current.length > 0) {
+        renderIncrementalActiveStrokeRef.current(cameraRef.current, predicted);
+      }
+    });
+  }, []);
+
+  // Live Hold-to-Snap Geometric Shape preview on the top live canvas (with live drag handles)
   const renderSnappedShapePreview = useCallback(
     (shape: SnappedShape, tool: StrokeTool, cam: CameraState) => {
-      const activeCanvas = activeCanvasRef.current;
+      const activeCanvas = liveCanvasRef.current;
       const activeCtx = activeCtxRef.current;
       if (!activeCanvas || !activeCtx || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
         return;
@@ -1760,10 +1830,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     [renderSnappedShapePreview, showCanvasToast]
   );
 
-  // Adjust both static base canvas and dedicated low-latency active canvas sizes to container
+  // Adjust both bottom committed canvas and dedicated low-latency top live canvas sizes to container
   const resizeCanvas = useCallback(() => {
-    const canvas = canvasRef.current;
-    const activeCanvas = activeCanvasRef.current;
+    const canvas = committedCanvasRef.current;
+    const activeCanvas = liveCanvasRef.current;
     const area = canvasAreaRef.current || containerRef.current;
     if (!canvas || !area) return;
 
@@ -2012,10 +2082,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   );
 
   // Track 1-finger scroll & 2-finger pinch/pan touch pointers
-  const registerTouchNavPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
+  const registerTouchNavPointer = (e: React.PointerEvent<HTMLDivElement>) => {
+    const surface = canvasAreaRef.current || committedCanvasRef.current;
+    if (!surface) return;
+    const rect = surface.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
@@ -2113,9 +2183,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     [redrawAll, drawActiveToolOverlay]
   );
 
-  // Pointer Handlers with Strict Palm Rejection, Auto-Stylus Detection, 1-Finger Scroll, 2-Finger Pinch, Hold-to-Snap & Dual Eraser
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = activeCanvasRef.current || e.currentTarget;
+  // Pointer Handlers on Interactive Canvas Container (both <canvas> layers are pointer-events-none)
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const canvas = canvasAreaRef.current || e.currentTarget;
     if (!canvas) return;
 
     // Immediately stop any active momentum coast on new touch/pen/mouse input
@@ -2364,20 +2434,23 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       stylusSettingsRef.current
     );
     const nativeEvt = e.nativeEvent as PointerEvent;
-    currentStrokeRef.current = [
-      makePlainStrokePoint(
-        world.x,
-        world.y,
-        pressure,
-        ts,
-        nativeEvt?.tiltX,
-        nativeEvt?.tiltY
-      ),
-    ];
+    const firstPt = makePlainStrokePoint(
+      world.x,
+      world.y,
+      pressure,
+      ts,
+      nativeEvt?.tiltX,
+      nativeEvt?.tiltY
+    );
+    currentStrokeRef.current = [firstPt];
+    lastQueuedPointRef.current = firstPt;
+    pendingPointsQueueRef.current = [];
+    pendingPredictedPtsRef.current = [];
+    scheduleLiveStrokeRender();
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = activeCanvasRef.current || e.currentTarget;
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const canvas = canvasAreaRef.current || e.currentTarget;
     if (!canvas) return;
 
     // Auto-enable Stylus Only Palm Rejection even on S-Pen hover detection
@@ -2646,7 +2719,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         typeof timeStampVal === 'number' && Number.isFinite(timeStampVal) && timeStampVal > 0
           ? timeStampVal
           : performance.now();
-      const prevPt = currentStrokeRef.current[currentStrokeRef.current.length - 1];
+      const prevPt =
+        lastQueuedPointRef.current ??
+        currentStrokeRef.current[currentStrokeRef.current.length - 1];
       const safeRawPressure =
         typeof rawPressureInput === 'number' && Number.isFinite(rawPressureInput) && rawPressureInput > 0
           ? rawPressureInput
@@ -2685,7 +2760,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         !prevPt ||
         Math.hypot(finalPt.x - prevPt.x, finalPt.y - prevPt.y) >= 0.35
       ) {
-        currentStrokeRef.current.push(finalPt);
+        pendingPointsQueueRef.current.push(finalPt);
+        lastQueuedPointRef.current = finalPt;
         return true;
       }
       return false;
@@ -2738,7 +2814,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     try {
       if (typeof nativeEvt.getPredictedEvents === 'function') {
         const rawPredicted = nativeEvt.getPredictedEvents() || [];
-        const lastReal = currentStrokeRef.current[currentStrokeRef.current.length - 1];
+        const lastReal =
+          lastQueuedPointRef.current ??
+          currentStrokeRef.current[currentStrokeRef.current.length - 1];
         for (const pEvt of rawPredicted) {
           const effType = pEvt.pointerType || e.pointerType;
           if (isLargePalmContact({ pointerType: effType, width: pEvt.width, height: pEvt.height })) {
@@ -2765,12 +2843,17 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
 
     if (addedAny || predictedWorldPts.length > 0) {
-      renderIncrementalActiveStroke(cam, predictedWorldPts);
+      pendingPredictedPtsRef.current = predictedWorldPts;
+      scheduleLiveStrokeRender();
     }
 
     // Track stationary hold (450ms) at end of pen stroke for geometric shape snapping
-    const latestPt = currentStrokeRef.current[currentStrokeRef.current.length - 1];
-    if (latestPt && currentStrokeRef.current.length >= 6) {
+    const latestPt =
+      lastQueuedPointRef.current ??
+      currentStrokeRef.current[currentStrokeRef.current.length - 1];
+    const totalStrokeLen =
+      currentStrokeRef.current.length + pendingPointsQueueRef.current.length;
+    if (latestPt && totalStrokeLen >= 6) {
       const currentWritingTool: StrokeTool =
         activeTool === 'ballpoint' ||
         activeTool === 'fountain' ||
@@ -2785,6 +2868,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   // Fail-safe shared commit pipeline for freehand ink & snapped shapes (invoked on pointerup, pointercancel, pointerleave & window pointerup)
   const commitActiveInkStroke = useCallback(async () => {
     cancelShapeHoldTimer();
+    drainPendingPointsIntoStroke();
+    lastQueuedPointRef.current = null;
     isDrawingRef.current = false;
     activeDrawPointerIdRef.current = null;
     activeStrokePageRectRef.current = null;
@@ -2958,6 +3043,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     cancelShapeHoldTimer,
     clearActiveLayer,
     currentColor,
+    drainPendingPointsIntoStroke,
     highlighterColor,
     inkColor,
     noteId,
@@ -2975,12 +3061,22 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   useEffect(() => {
     const onWindowPointerUp = (ev: PointerEvent) => {
       if (!isDrawingRef.current || activeDrawPointerIdRef.current !== ev.pointerId) return;
-      if (ev.target === activeCanvasRef.current) return;
+      if (
+        canvasAreaRef.current &&
+        ev.target instanceof Node &&
+        canvasAreaRef.current.contains(ev.target)
+      ) {
+        return;
+      }
       if (ev.pointerId === activePenPointerIdRef.current) {
         activePenPointerIdRef.current = null;
         lastPenUpTimeRef.current = performance.now();
       }
-      if (currentStrokeRef.current.length > 0 || snappedShapeRef.current) {
+      if (
+        currentStrokeRef.current.length > 0 ||
+        pendingPointsQueueRef.current.length > 0 ||
+        snappedShapeRef.current
+      ) {
         void commitActiveInkStrokeRef.current();
       }
     };
@@ -2988,8 +3084,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     return () => window.removeEventListener('pointerup', onWindowPointerUp);
   }, []);
 
-  const handlePointerUp = async (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = activeCanvasRef.current || e.currentTarget;
+  const handlePointerUp = async (e: React.PointerEvent<HTMLDivElement>) => {
+    const canvas = canvasAreaRef.current || e.currentTarget;
     safeReleasePointerCapture(canvas, e.pointerId);
 
     if (mousePanPointerIdRef.current === e.pointerId) {
@@ -3197,8 +3293,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     await commitActiveInkStroke();
   };
 
-  const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = activeCanvasRef.current || e.currentTarget;
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    const canvas = canvasAreaRef.current || e.currentTarget;
     safeReleasePointerCapture(canvas, e.pointerId);
 
     if (mousePanPointerIdRef.current === e.pointerId) {
@@ -3226,7 +3322,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       // Mobile browsers (Samsung Internet / Chrome) frequently fire pointercancel on S Pen lift or gesture preemption.
       // Preserve & commit any accumulated ink/highlighter stroke (>= 1 point) or snapped shape instead of discarding it!
       if (
-        (currentStrokeRef.current.length >= 1 || snappedShapeRef.current) &&
+        (currentStrokeRef.current.length >= 1 ||
+          pendingPointsQueueRef.current.length >= 1 ||
+          snappedShapeRef.current) &&
         activeTool !== 'eraser' &&
         activeTool !== 'lasso' &&
         activeTool !== 'hidetape' &&
@@ -3272,14 +3370,16 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   };
 
-  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = activeCanvasRef.current || e.currentTarget;
+  const handlePointerLeave = (e: React.PointerEvent<HTMLDivElement>) => {
+    const canvas = canvasAreaRef.current || e.currentTarget;
     // If pointer capture failed or isn't held on a mobile browser and the stylus leaves the canvas mid-stroke, commit safely
     if (
       isDrawingRef.current &&
       activeDrawPointerIdRef.current === e.pointerId &&
       !safeHasPointerCapture(canvas, e.pointerId) &&
-      (currentStrokeRef.current.length >= 1 || snappedShapeRef.current) &&
+      (currentStrokeRef.current.length >= 1 ||
+        pendingPointsQueueRef.current.length >= 1 ||
+        snappedShapeRef.current) &&
       activeTool !== 'eraser' &&
       activeTool !== 'lasso' &&
       activeTool !== 'hidetape' &&
@@ -3303,7 +3403,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   // In Paged mode: respects vertical (Scroll Down), horizontal (Side Scrolling), and floating (Floating Top Bar).
   // In Infinite mode: wheel zooms at cursor.
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    const canvas = canvasRef.current;
+    const canvas = committedCanvasRef.current;
     if (!canvas) return;
     stopPanInertia();
 
@@ -3830,7 +3930,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   };
 
   const handleExportPNG = () => {
-    const canvas = canvasRef.current;
+    const canvas = committedCanvasRef.current;
     if (!canvas) return;
     const url = canvas.toDataURL('image/png');
     void saveDataUrlToDevice(url, `studyfey-note-${noteId}.png`);
@@ -3919,8 +4019,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
   return (
     <div className="flex flex-col h-full w-full select-none" ref={containerRef}>
-      {/* Floating Stylus Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 p-2 bg-oled-card/90 backdrop-blur-md border-b border-oled-border z-20">
+      {/* Stylus Toolbar (solid surface, no backdrop-blur recompositing penalty) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 p-2 bg-oled-card border-b border-oled-border z-20">
         {/* 4 Distinct Writing Tools + Eraser + Hide Tape + Stylus Only Mode */}
         <div className="flex flex-wrap items-center gap-1.5">
           <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border">
@@ -4356,11 +4456,22 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         </div>
       </div>
 
-      {/* Drawing Canvas Area with touch-action: none for Stylus Ergonomics */}
+      {/* Interactive Drawing Canvas Container (touch-action: none; both stacked canvases are pointer-events: none) */}
       <div
         ref={canvasAreaRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onPointerLeave={handlePointerLeave}
         className={`relative flex-1 w-full h-full overflow-hidden touch-none select-none ${
           canvasMode === 'paged' ? 'bg-zinc-950/90' : ''
+        } ${
+          activeTool === 'lasso'
+            ? 'cursor-move'
+            : activeTool === 'eraser'
+            ? 'cursor-none'
+            : 'cursor-crosshair'
         }`}
         style={{
           ...getPaperBackgroundStyle(),
@@ -4370,30 +4481,20 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         }}
         onWheel={handleWheel}
       >
-        {/* Static Base Canvas: paged sheets + committed saved strokes (never redrawn on pointermove) */}
+        {/* Bottom Committed Layer: paged sheets + finished strokes (ONLY redrawn on commit/undo/redo/erase/resize/camera) */}
         <canvas
-          ref={canvasRef}
+          ref={committedCanvasRef}
           className="absolute inset-0 w-full h-full pointer-events-none touch-none"
-          style={{ touchAction: 'none' }}
+          style={{ touchAction: 'none', pointerEvents: 'none' }}
         />
 
-        {/* Dedicated Top Active Canvas: low-latency desynchronized 2D context for live incremental ink */}
+        {/* Top Live Stroke Layer: desynchronized 2D context rendering ONLY the active in-progress stroke via rAF */}
         <canvas
-          ref={activeCanvasRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerCancel}
-          onPointerLeave={handlePointerLeave}
-          className={`absolute inset-0 w-full h-full touch-none select-none ${
-            activeTool === 'lasso'
-              ? 'cursor-move'
-              : activeTool === 'eraser'
-              ? 'cursor-none'
-              : 'cursor-crosshair'
-          }`}
+          ref={liveCanvasRef}
+          className="absolute inset-0 w-full h-full pointer-events-none touch-none select-none"
           style={{
             touchAction: 'none',
+            pointerEvents: 'none',
             userSelect: 'none',
             WebkitUserSelect: 'none',
           }}
@@ -4438,7 +4539,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
                 left: `${clampedLeft}px`,
                 top: `${clampedTop}px`,
               }}
-              className="absolute -translate-x-1/2 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-oled-panel/95 backdrop-blur-md border border-cyan-500/50 shadow-2xl text-xs animate-in fade-in zoom-in-95"
+              className="absolute -translate-x-1/2 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-oled-panel border border-cyan-500/50 shadow-sm text-xs"
             >
               <span className="text-[10px] font-mono font-bold text-cyan-300 pr-1">
                 {selectedStrokeIds.size} sel · Drag box
@@ -4524,7 +4625,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             {clipCardFinished && onCreateFlashcard && (
               <div
                 onPointerDown={(e) => e.stopPropagation()}
-                className="absolute -bottom-11 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/90 border border-accent-400/60 shadow-2xl pointer-events-auto whitespace-nowrap"
+                className="absolute -bottom-11 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/95 border border-accent-400/60 shadow-sm pointer-events-auto whitespace-nowrap"
               >
                 <button
                   type="button"
@@ -4567,11 +4668,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           />
         )}
 
-        {/* Adaptive High-Contrast Top Bar for Floating Bar & Side Scroll Modes */}
+        {/* Adaptive High-Contrast Top Bar for Floating Bar & Side Scroll Modes (no backdrop-blur over canvas) */}
         {canvasMode === 'paged' && notesNavMode === 'floating' && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full backdrop-blur-md border shadow-2xl text-xs ${
+            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full border shadow-sm text-xs ${
               normalizePaperTheme(pageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
                 : 'floating-nav-bar-dark'
@@ -4606,7 +4707,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         {canvasMode === 'paged' && notesNavMode === 'horizontal' && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1 rounded-full backdrop-blur-md border shadow-lg text-[11px] font-semibold pointer-events-none ${
+            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1 rounded-full border shadow-sm text-[11px] font-semibold pointer-events-none ${
               normalizePaperTheme(pageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
                 : 'floating-nav-bar-dark'
@@ -4620,7 +4721,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
         {/* Auto-Add Page / Scribble Feedback Toast Indicator */}
         {autoPageToast && (
-          <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-30 px-3 py-1 rounded-full bg-brand-500 text-white text-[11px] font-semibold shadow-lg animate-in fade-in slide-in-from-bottom-2">
+          <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-30 px-3 py-1 rounded-full bg-brand-500 text-white text-[11px] font-semibold shadow-sm">
             {autoPageToast}
           </div>
         )}
@@ -4629,7 +4730,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         {canvasMode === 'paged' && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className={`absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-2xl backdrop-blur-md border shadow-2xl text-xs ${
+            className={`absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-2xl border shadow-sm text-xs ${
               normalizePaperTheme(pageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
                 : 'floating-nav-bar-dark'

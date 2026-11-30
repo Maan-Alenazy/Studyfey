@@ -109,14 +109,23 @@ export const App: React.FC = () => {
     return saved !== 'light';
   });
 
-  // Collapsible Left Navigation Rail
-  const [isNavCollapsed, setIsNavCollapsed] = useState<boolean>(() => {
-    return localStorage.getItem('studyfey_nav_collapsed') === 'true';
+  // Collapsible File Vault Panel (far-left Activity Rail stays permanently pinned)
+  const [isFileVaultCollapsed, setIsFileVaultCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem('studyfey_files_sidebar_collapsed') === 'true';
   });
 
   useEffect(() => {
-    localStorage.setItem('studyfey_nav_collapsed', String(isNavCollapsed));
-  }, [isNavCollapsed]);
+    localStorage.setItem('studyfey_files_sidebar_collapsed', String(isFileVaultCollapsed));
+  }, [isFileVaultCollapsed]);
+
+  const handleToggleFileVault = useCallback(() => {
+    if (currentTab !== 'files') {
+      setCurrentTab('files');
+      setIsFileVaultCollapsed(false);
+    } else {
+      setIsFileVaultCollapsed((prev) => !prev);
+    }
+  }, [currentTab]);
 
   // Offline status
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
@@ -688,30 +697,38 @@ export const App: React.FC = () => {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-oled-bg text-oled-text font-sans antialiased">
-      {/* Slim 72px Collapsible Left Navigation Rail for Tablet Thumb & S-Pen Reach */}
+      {/* Permanently Pinned Far-Left Activity Rail (Collapse toggle controls File Vault only) */}
       <NavigationRail
         currentTab={currentTab}
         onSelectTab={handleSelectTab}
         onOpenSettings={() => handleSelectTab('settings')}
         isOffline={isOffline}
-        isCollapsed={isNavCollapsed}
-        onToggleCollapse={() => setIsNavCollapsed((prev) => !prev)}
+        isCollapsed={isFileVaultCollapsed}
+        onToggleCollapse={handleToggleFileVault}
       />
 
       {/* Main Workspace Frame */}
-      <div className="flex-1 flex flex-col h-full overflow-hidden relative">
+      <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden relative">
         {/* Persistent Global Top Dock with Search Bar, Workspace Recorder, Focus Timer & Mascot */}
         <header className="h-12 border-b border-oled-border bg-oled-panel flex items-center justify-between gap-2 px-4 z-30 flex-shrink-0 select-none">
-          {/* Collapse Toggle + Breadcrumb / Title */}
+          {/* File Vault Collapse Toggle + Breadcrumb / Title */}
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
-              onClick={() => setIsNavCollapsed((prev) => !prev)}
-              className="hidden md:flex items-center justify-center p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition flex-shrink-0"
-              title={isNavCollapsed ? 'Expand Left Toolbar' : 'Collapse Left Toolbar'}
-              aria-label={isNavCollapsed ? 'Expand Left Toolbar' : 'Collapse Left Toolbar'}
+              onClick={handleToggleFileVault}
+              className="flex items-center justify-center p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition flex-shrink-0"
+              title={
+                currentTab !== 'files' || isFileVaultCollapsed
+                  ? 'Show File Vault Panel'
+                  : 'Collapse File Vault Panel'
+              }
+              aria-label={
+                currentTab !== 'files' || isFileVaultCollapsed
+                  ? 'Show File Vault Panel'
+                  : 'Collapse File Vault Panel'
+              }
             >
-              {isNavCollapsed ? (
+              {currentTab !== 'files' || isFileVaultCollapsed ? (
                 <PanelLeftOpen className="w-4 h-4 text-brand-400" />
               ) : (
                 <PanelLeftClose className="w-4 h-4" />
@@ -896,6 +913,8 @@ export const App: React.FC = () => {
               jumpSourceRef={pendingJumpSourceRef}
               onJumpHandled={() => setPendingJumpSourceRef(null)}
               attachmentRefreshTick={attachmentRefreshTick}
+              isSidebarCollapsed={isFileVaultCollapsed}
+              onSetSidebarCollapsed={setIsFileVaultCollapsed}
             />
           )}
 

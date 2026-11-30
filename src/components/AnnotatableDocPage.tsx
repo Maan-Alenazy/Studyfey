@@ -10,7 +10,12 @@ import type {
   StrokeTool,
 } from '../types';
 import { getPageAnnotation, savePageAnnotation } from '../db/mediaAndTemplatesDb';
-import { renderSingleStroke } from '../utils/inkRenderer';
+import {
+  renderIncrementalStrokeSegments,
+  renderPredictedStrokeTip,
+  renderSingleStroke,
+} from '../utils/inkRenderer';
+import { initLowLatencyContext } from '../utils/stylusProcessing';
 import { loadStylusSettings } from '../utils/stylusSettings';
 import { detectScribbleToErase } from '../utils/scribbleToErase';
 
@@ -160,7 +165,12 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pdfRenderTaskRef = useRef<RenderTask | null>(null);
   const epubSurfaceRef = useRef<HTMLDivElement | null>(null);
-  const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const inkLayerContainerRef = useRef<HTMLDivElement | null>(null);
+  const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const liveCommittedBufRef = useRef<HTMLCanvasElement | null>(null);
+  const lastRenderedIdxRef = useRef<number>(0);
 
   const [inView, setInView] = useState(eager);
   const [pageDims, setPageDims] = useState<{ width: number; height: number }>({
@@ -175,10 +185,13 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   const strokesRef = useRef<Stroke[]>([]);
   const typedNotesCacheRef = useRef<string>('');
 
-  // Drawing & clip-region refs/state
+  // Drawing, rAF coalesced/predicted point queue & clip-region refs/state
   const isDrawingRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const currentPointsRef = useRef<StrokePoint[]>([]);
+  const pendingPointsRef = useRef<StrokePoint[]>([]);
+  const pendingPredictedRef = useRef<StrokePoint[]>([]);
+  const liveRafRef = useRef<number | null>(null);
   const clipStartRef = useRef<{ x: number; y: number } | null>(null);
   const [clipRect, setClipRect] = useState<FlashcardBoundingBox | null>(null);
   const [clipFinished, setClipFinished] = useState(false);
@@ -373,51 +386,200 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     return () => ro.disconnect();
   }, [sourceFileType, epubChapter, zoom, inView]);
 
-  // Redraw ink strokes onto synchronized transparent overlay
-  const redrawInkCanvas = useCallback(
-    (activePreviewStroke?: Stroke | null) => {
-      const canvas = inkCanvasRef.current;
-      if (!canvas) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const cssW = Math.round(pageDims.width * zoom);
-      const cssH = Math.round(pageDims.height * zoom);
+  const clearLiveLayer = useCallback(() => {
+    if (liveRafRef.current !== null) {
+      window.cancelAnimationFrame(liveRafRef.current);
+      liveRafRef.current = null;
+    }
+    pendingPointsRef.current = [];
+    pendingPredictedRef.current = [];
+    lastRenderedIdxRef.current = 0;
 
-      if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-        canvas.width = Math.round(cssW * dpr);
-        canvas.height = Math.round(cssH * dpr);
+    const liveCanvas = liveCanvasRef.current;
+    const liveCtx = liveCtxRef.current;
+    if (liveCanvas && liveCtx) {
+      liveCtx.setTransform(1, 0, 0, 1, 0, 0);
+      liveCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+    }
+    const buf = liveCommittedBufRef.current;
+    if (buf) {
+      const bCtx = buf.getContext('2d');
+      if (bCtx) {
+        bCtx.setTransform(1, 0, 0, 1, 0, 0);
+        bCtx.clearRect(0, 0, buf.width, buf.height);
       }
-
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.scale(zoom * dpr, zoom * dpr);
-
-      for (const stroke of strokesRef.current) {
-        renderSingleStroke(ctx, stroke);
-      }
-      if (activePreviewStroke) {
-        renderSingleStroke(ctx, activePreviewStroke);
-      }
-      ctx.restore();
-    },
-    [pageDims.width, pageDims.height, zoom]
-  );
+    }
+  }, []);
 
   useEffect(() => {
-    redrawInkCanvas(null);
-  }, [strokes, pageDims, zoom, redrawInkCanvas]);
+    return () => {
+      if (liveRafRef.current !== null) {
+        window.cancelAnimationFrame(liveRafRef.current);
+        liveRafRef.current = null;
+      }
+    };
+  }, []);
 
-  const getLogicalPoint = (e: React.PointerEvent<HTMLCanvasElement>): StrokePoint => {
-    const canvas = inkCanvasRef.current!;
-    const rect = canvas.getBoundingClientRect();
-    const x = (e.clientX - rect.left) / Math.max(0.1, zoom);
-    const y = (e.clientY - rect.top) / Math.max(0.1, zoom);
-    const rawPressure = e.pressure;
+  // Redraw bottom committed ink canvas ONLY on commit, undo/redo, erase, page resize, or zoom change
+  const redrawCommittedCanvas = useCallback(() => {
+    const committedCanvas = committedCanvasRef.current;
+    const liveCanvas = liveCanvasRef.current;
+    if (!committedCanvas) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW = Math.round(pageDims.width * zoom);
+    const cssH = Math.round(pageDims.height * zoom);
+    const pixelW = Math.max(1, Math.round(cssW * dpr));
+    const pixelH = Math.max(1, Math.round(cssH * dpr));
+
+    if (committedCanvas.width !== pixelW || committedCanvas.height !== pixelH) {
+      committedCanvas.width = pixelW;
+      committedCanvas.height = pixelH;
+    }
+
+    if (liveCanvas) {
+      if (liveCanvas.width !== pixelW || liveCanvas.height !== pixelH) {
+        liveCanvas.width = pixelW;
+        liveCanvas.height = pixelH;
+      }
+      if (!liveCtxRef.current) {
+        liveCtxRef.current = initLowLatencyContext(liveCanvas).ctx;
+      }
+      if (!liveCommittedBufRef.current) {
+        liveCommittedBufRef.current = document.createElement('canvas');
+      }
+      if (
+        liveCommittedBufRef.current.width !== pixelW ||
+        liveCommittedBufRef.current.height !== pixelH
+      ) {
+        liveCommittedBufRef.current.width = pixelW;
+        liveCommittedBufRef.current.height = pixelH;
+      }
+    }
+
+    const ctx = committedCanvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, committedCanvas.width, committedCanvas.height);
+    ctx.scale(zoom * dpr, zoom * dpr);
+
+    for (const stroke of strokesRef.current) {
+      renderSingleStroke(ctx, stroke);
+    }
+    ctx.restore();
+  }, [pageDims.width, pageDims.height, zoom]);
+
+  useEffect(() => {
+    redrawCommittedCanvas();
+  }, [strokes, pageDims, zoom, redrawCommittedCanvas]);
+
+  // Render ONLY the in-progress stroke incrementally onto the desynchronized top live canvas inside rAF
+  const renderLiveStrokeFrame = useCallback(() => {
+    liveRafRef.current = null;
+    if (!isDrawingRef.current) return;
+
+    const queued = pendingPointsRef.current;
+    if (queued.length > 0) {
+      for (let i = 0; i < queued.length; i++) {
+        currentPointsRef.current.push(queued[i]);
+      }
+      pendingPointsRef.current = [];
+    }
+    const predicted = pendingPredictedRef.current;
+    pendingPredictedRef.current = [];
+
+    const pts = currentPointsRef.current;
+    const liveCanvas = liveCanvasRef.current;
+    if (!liveCanvas || pts.length === 0) return;
+
+    if (!liveCtxRef.current) {
+      liveCtxRef.current = initLowLatencyContext(liveCanvas).ctx;
+    }
+    const liveCtx = liveCtxRef.current;
+    if (!liveCtx) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const tool = activeTool as StrokeTool;
+    const color = tool === 'highlighter' ? highlighterColor : penColor;
+    const size = tool === 'highlighter' ? Math.max(14, strokeSize * 4) : strokeSize;
+    const settings = loadStylusSettings();
+
+    if (tool === 'highlighter') {
+      liveCtx.setTransform(1, 0, 0, 1, 0, 0);
+      liveCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+      liveCtx.save();
+      liveCtx.scale(zoom * dpr, zoom * dpr);
+      renderSingleStroke(
+        liveCtx,
+        { points: pts, tool: 'highlighter', color, size },
+        { taperEnd: false, stylusSettings: settings }
+      );
+      if (predicted.length > 0) {
+        renderPredictedStrokeTip(liveCtx, pts, predicted, 'highlighter', color, size, settings);
+      }
+      liveCtx.restore();
+      return;
+    }
+
+    if (!liveCommittedBufRef.current) {
+      liveCommittedBufRef.current = document.createElement('canvas');
+      liveCommittedBufRef.current.width = liveCanvas.width;
+      liveCommittedBufRef.current.height = liveCanvas.height;
+    }
+    const buf = liveCommittedBufRef.current;
+    const bCtx = buf.getContext('2d');
+    if (!bCtx) return;
+
+    const startIdx = Math.max(1, lastRenderedIdxRef.current);
+    if (pts.length > startIdx) {
+      bCtx.save();
+      bCtx.setTransform(zoom * dpr, 0, 0, zoom * dpr, 0, 0);
+      renderIncrementalStrokeSegments(bCtx, pts, startIdx, tool, color, size, settings);
+      bCtx.restore();
+      lastRenderedIdxRef.current = pts.length;
+    }
+
+    liveCtx.setTransform(1, 0, 0, 1, 0, 0);
+    liveCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+    liveCtx.drawImage(buf, 0, 0);
+
+    if (predicted.length > 0) {
+      liveCtx.save();
+      liveCtx.setTransform(zoom * dpr, 0, 0, zoom * dpr, 0, 0);
+      renderPredictedStrokeTip(liveCtx, pts, predicted, tool, color, size, settings);
+      liveCtx.restore();
+    }
+  }, [activeTool, highlighterColor, penColor, strokeSize, zoom]);
+
+  const renderLiveStrokeFrameRef = useRef(renderLiveStrokeFrame);
+  useEffect(() => {
+    renderLiveStrokeFrameRef.current = renderLiveStrokeFrame;
+  }, [renderLiveStrokeFrame]);
+
+  const scheduleLiveFrame = useCallback(() => {
+    if (liveRafRef.current === null) {
+      liveRafRef.current = window.requestAnimationFrame(() => {
+        renderLiveStrokeFrameRef.current();
+      });
+    }
+  }, []);
+
+  const toLogicalPoint = (
+    clientX: number,
+    clientY: number,
+    rawPressure: number | undefined,
+    pointerType: string,
+    rect: DOMRect
+  ): StrokePoint => {
+    const x = (clientX - rect.left) / Math.max(0.1, zoom);
+    const y = (clientY - rect.top) / Math.max(0.1, zoom);
     const pressure =
-      e.pointerType === 'pen' && typeof rawPressure === 'number' && Number.isFinite(rawPressure) && rawPressure > 0
+      pointerType === 'pen' &&
+      typeof rawPressure === 'number' &&
+      Number.isFinite(rawPressure) &&
+      rawPressure > 0
         ? Math.min(1, Math.max(0.05, rawPressure))
         : 0.5;
     return {
@@ -455,20 +617,24 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     }
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     onActivatePage(pageNumber);
     if (activeTool === 'scroll') return;
     if (stylusOnly && activeTool !== 'clipcard' && e.pointerType === 'touch') return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
 
+    const surface = inkLayerContainerRef.current || e.currentTarget;
+    if (!surface) return;
+
     e.preventDefault();
     try {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      surface.setPointerCapture(e.pointerId);
     } catch {
       // Mobile browsers (Samsung Internet / Chrome) may throw InvalidStateError/NotFoundError
     }
     activePointerIdRef.current = e.pointerId;
-    const pt = getLogicalPoint(e);
+    const rect = surface.getBoundingClientRect();
+    const pt = toLogicalPoint(e.clientX, e.clientY, e.pressure, e.pointerType, rect);
 
     if (activeTool === 'clipcard') {
       clipStartRef.current = { x: pt.x, y: pt.y };
@@ -478,30 +644,25 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     }
 
     isDrawingRef.current = true;
+    clearLiveLayer();
     currentPointsRef.current = [pt];
 
     if (activeTool === 'eraser') {
       applyEraserAtPoint(pt);
     } else {
-      const preview: Stroke = {
-        id: 'preview',
-        noteId,
-        points: [pt],
-        tool: activeTool as StrokeTool,
-        color: activeTool === 'highlighter' ? highlighterColor : penColor,
-        size: activeTool === 'highlighter' ? Math.max(14, strokeSize * 4) : strokeSize,
-        createdAt: Date.now(),
-      };
-      redrawInkCanvas(preview);
+      scheduleLiveFrame();
     }
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activePointerIdRef.current !== e.pointerId) return;
+    const surface = inkLayerContainerRef.current || e.currentTarget;
+    if (!surface) return;
+    const rect = surface.getBoundingClientRect();
 
     if (activeTool === 'clipcard' && clipStartRef.current) {
       e.preventDefault();
-      const pt = getLogicalPoint(e);
+      const pt = toLogicalPoint(e.clientX, e.clientY, e.pressure, e.pointerType, rect);
       const sx = clipStartRef.current.x;
       const sy = clipStartRef.current.y;
       setClipRect({
@@ -515,31 +676,62 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
 
     if (!isDrawingRef.current) return;
     e.preventDefault();
-    const pt = getLogicalPoint(e);
 
     if (activeTool === 'eraser') {
+      const pt = toLogicalPoint(e.clientX, e.clientY, e.pressure, e.pointerType, rect);
       applyEraserAtPoint(pt);
       return;
     }
 
-    currentPointsRef.current.push(pt);
-    const preview: Stroke = {
-      id: 'preview',
-      noteId,
-      points: currentPointsRef.current,
-      tool: activeTool as StrokeTool,
-      color: activeTool === 'highlighter' ? highlighterColor : penColor,
-      size: activeTool === 'highlighter' ? Math.max(14, strokeSize * 4) : strokeSize,
-      createdAt: Date.now(),
-    };
-    redrawInkCanvas(preview);
+    // Collect high-frequency coalesced events into pending queue & render incrementally inside rAF (zero setState)
+    const nativeEvt = e.nativeEvent as PointerEvent;
+    let rawCoalesced: PointerEvent[] = [];
+    try {
+      if (typeof nativeEvt.getCoalescedEvents === 'function') {
+        rawCoalesced = nativeEvt.getCoalescedEvents() || [];
+      }
+    } catch {
+      rawCoalesced = [];
+    }
+    const samples = rawCoalesced.length > 0 ? rawCoalesced : [nativeEvt];
+    for (const sEvt of samples) {
+      const effType = sEvt.pointerType || e.pointerType;
+      if (stylusOnly && effType === 'touch') continue;
+      pendingPointsRef.current.push(
+        toLogicalPoint(sEvt.clientX, sEvt.clientY, sEvt.pressure, effType, rect)
+      );
+    }
+
+    // Collect ephemeral 1-frame predicted events (never saved)
+    const predictedPts: StrokePoint[] = [];
+    try {
+      if (typeof nativeEvt.getPredictedEvents === 'function') {
+        const rawPredicted = nativeEvt.getPredictedEvents() || [];
+        for (const pEvt of rawPredicted) {
+          predictedPts.push(
+            toLogicalPoint(
+              pEvt.clientX,
+              pEvt.clientY,
+              pEvt.pressure,
+              pEvt.pointerType || e.pointerType,
+              rect
+            )
+          );
+        }
+      }
+    } catch {
+      // Ignore partial Pointer Events Level 3 implementations
+    }
+    pendingPredictedRef.current = predictedPts;
+    scheduleLiveFrame();
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activePointerIdRef.current !== e.pointerId) return;
     activePointerIdRef.current = null;
+    const surface = inkLayerContainerRef.current || e.currentTarget;
     try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+      surface.releasePointerCapture(e.pointerId);
     } catch {
       // ignore
     }
@@ -560,8 +752,21 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
 
+    if (liveRafRef.current !== null) {
+      window.cancelAnimationFrame(liveRafRef.current);
+      liveRafRef.current = null;
+    }
+    if (pendingPointsRef.current.length > 0) {
+      for (const pt of pendingPointsRef.current) {
+        currentPointsRef.current.push(pt);
+      }
+      pendingPointsRef.current = [];
+    }
+    pendingPredictedRef.current = [];
+
     if (activeTool === 'eraser') {
       currentPointsRef.current = [];
+      clearLiveLayer();
       return;
     }
 
@@ -575,10 +780,18 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       t: Number.isFinite(pt.t) ? pt.t : Date.now(),
     }));
     currentPointsRef.current = [];
-    if (pts.length === 0) return;
+    if (pts.length === 0) {
+      clearLiveLayer();
+      return;
+    }
 
     if (pts.length === 1) {
-      pts.push({ ...pts[0], x: pts[0].x + 0.08, y: pts[0].y + 0.08, t: (pts[0].t ?? Date.now()) + 1 });
+      pts.push({
+        ...pts[0],
+        x: pts[0].x + 0.08,
+        y: pts[0].y + 0.08,
+        t: (pts[0].t ?? Date.now()) + 1,
+      });
     }
 
     const prev = strokesRef.current;
@@ -592,7 +805,8 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
           setUndoStack((u) => [...u.slice(-24), prev]);
           setRedoStack([]);
           strokesRef.current = next;
-          redrawInkCanvas(null);
+          redrawCommittedCanvas();
+          clearLiveLayer();
           setStrokes(next);
           void persistInk(next);
           return;
@@ -614,18 +828,20 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
 
     const next = [...prev, committed];
     strokesRef.current = next;
-    redrawInkCanvas(null);
+    redrawCommittedCanvas();
+    clearLiveLayer();
     setUndoStack((u) => [...u.slice(-24), prev]);
     setRedoStack([]);
     setStrokes(next);
     void persistInk(next);
   };
 
-  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerLeave = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) return;
+    const surface = inkLayerContainerRef.current || e.currentTarget;
     let captured = false;
     try {
-      captured = e.currentTarget.hasPointerCapture(e.pointerId);
+      captured = surface.hasPointerCapture(e.pointerId);
     } catch {
       captured = false;
     }
@@ -747,7 +963,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       }`}
     >
       <div
-        className={`relative shadow-2xl rounded-xl overflow-hidden border ${
+        className={`relative shadow-sm rounded-xl overflow-hidden border ${
           isActivePage ? 'border-brand-500/50' : 'border-zinc-800'
         }`}
         style={{
@@ -789,9 +1005,9 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
           </div>
         )}
 
-        {/* Layer 2: Synchronized Transparent Stylus Ink Overlay ({ noteId, pageNumber }) */}
-        <canvas
-          ref={inkCanvasRef}
+        {/* Layer 2: Dual-Layer Interactive Stylus Ink Surface (committedCanvasRef + desynchronized liveCanvasRef) */}
+        <div
+          ref={inkLayerContainerRef}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -808,10 +1024,27 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
             WebkitUserSelect: 'none',
             pointerEvents: activeTool === 'scroll' ? 'none' : 'auto',
           }}
-          className={`absolute inset-0 z-10 ${
-            activeTool === 'clipcard' ? 'cursor-crosshair' : 'cursor-crosshair'
-          }`}
-        />
+          className="absolute inset-0 z-10 cursor-crosshair"
+        >
+          <canvas
+            ref={committedCanvasRef}
+            style={{
+              width: `${cssWidth}px`,
+              height: `${cssHeight}px`,
+              pointerEvents: 'none',
+            }}
+            className="absolute inset-0 pointer-events-none"
+          />
+          <canvas
+            ref={liveCanvasRef}
+            style={{
+              width: `${cssWidth}px`,
+              height: `${cssHeight}px`,
+              pointerEvents: 'none',
+            }}
+            className="absolute inset-0 pointer-events-none"
+          />
+        </div>
 
         {/* Layer 3: Clip-Region-to-Card Selection Box & Floating Action */}
         {clipRect && (
