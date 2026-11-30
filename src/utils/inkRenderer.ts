@@ -498,8 +498,37 @@ export function renderIncrementalStrokeSegments(
 }
 
 /**
- * Draws an ephemeral 1-frame predicted stroke tip (from `getPredictedEvents()`)
- * starting from the latest real committed midpoint through predicted coordinates.
+ * Draws an immediate single-point contact dot on `pointerdown` so ink appears
+ * on the live desynchronized canvas with zero delay before the first `pointermove`.
+ */
+export function renderLiveInitialDot(
+  ctx: CanvasRenderingContext2D,
+  point: StrokePoint,
+  tool: StrokeTool,
+  color: string,
+  baseSize: number,
+  settings: StylusHandwritingSettings = DEFAULT_STYLUS_SETTINGS
+) {
+  if (tool === 'eraser') return;
+  const radius =
+    tool === 'highlighter'
+      ? Math.max(2, baseSize * 2.1)
+      : Math.max(0.75, computeBallpointPointWidth(point.pressure || 0.5, baseSize, settings) * 0.5);
+
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.globalAlpha = tool === 'highlighter' ? 0.3 : tool === 'pencil' ? 0.55 : 0.97;
+  ctx.beginPath();
+  ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/**
+ * Draws the ephemeral tip from the latest committed quadratic midpoint
+ * straight to the newest real stylus sample AND through any OS `getPredictedEvents()`
+ * lookahead coordinates. Always restored via tight bounding-box `getImageData`/`putImageData`
+ * on the next `pointermove` so ink stays glued to the stylus tip with zero doubling.
  * Never persisted to IndexedDB.
  */
 export function renderPredictedStrokeTip(
@@ -511,7 +540,8 @@ export function renderPredictedStrokeTip(
   baseSize: number,
   settings: StylusHandwritingSettings = DEFAULT_STYLUS_SETTINGS
 ) {
-  if (realPoints.length === 0 || predictedPoints.length === 0) return;
+  if (realPoints.length === 0) return;
+  if (realPoints.length < 2 && predictedPoints.length === 0) return;
   if (tool === 'eraser') return;
 
   const n = realPoints.length;
@@ -524,12 +554,22 @@ export function renderPredictedStrokeTip(
         }
       : realPoints[n - 1];
 
-  const tail: StrokePoint[] = [anchor, realPoints[n - 1], ...predictedPoints];
+  const tail: StrokePoint[] =
+    n >= 2 ? [anchor, realPoints[n - 1], ...predictedPoints] : [anchor, ...predictedPoints];
+  if (tail.length < 2) return;
+
   ctx.save();
   ctx.strokeStyle = color;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.globalAlpha = tool === 'highlighter' ? 0.25 : tool === 'pencil' ? 0.52 : 0.92;
+  ctx.globalAlpha =
+    tool === 'highlighter'
+      ? 0.25
+      : tool === 'pencil'
+      ? 0.55
+      : predictedPoints.length > 0
+      ? 0.95
+      : 0.97;
   ctx.lineWidth =
     tool === 'highlighter'
       ? baseSize * 4.2
@@ -538,3 +578,4 @@ export function renderPredictedStrokeTip(
   ctx.stroke();
   ctx.restore();
 }
+

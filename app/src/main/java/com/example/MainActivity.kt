@@ -15,6 +15,7 @@ import android.os.Parcelable
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -29,6 +30,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONArray
 import org.json.JSONObject
@@ -82,6 +86,9 @@ class MainActivity : ComponentActivity() {
 
     @Volatile
     private var isWebReady: Boolean = false
+
+    @Volatile
+    private var immersiveModeEnabled: Boolean = true
 
     private val pendingImports = mutableListOf<PendingImport>()
     private val incomingFileMap = ConcurrentHashMap<String, File>()
@@ -237,6 +244,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Enable true edge-to-edge rendering and cutout extension before attaching WebView
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+
         incomingDir = File(cacheDir, "incoming_files").apply { mkdirs() }
         exportStagingDir = File(cacheDir, "export_staging").apply { mkdirs() }
 
@@ -371,6 +385,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContentView(webView)
+        applyImmersiveMode(immersiveModeEnabled)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -385,6 +400,26 @@ class MainActivity : ComponentActivity() {
 
         // Handle cold-launch "Open with StudyFey" or "Share to StudyFey" intent
         handleIncomingIntent(intent)
+    }
+
+    private fun applyImmersiveMode(enabled: Boolean) {
+        immersiveModeEnabled = enabled
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (enabled) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && immersiveModeEnabled) {
+            applyImmersiveMode(true)
+        }
     }
 
     private fun clearStaleWebViewCacheOnAppUpdate(targetWebView: WebView) {
@@ -785,6 +820,18 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun isAvailable(): Boolean = true
+
+        @JavascriptInterface
+        fun isImmersiveFullscreen(): Boolean = immersiveModeEnabled
+
+        @JavascriptInterface
+        fun setImmersiveFullscreen(enabled: Boolean): Boolean {
+            immersiveModeEnabled = enabled
+            runOnUiThread {
+                applyImmersiveMode(enabled)
+            }
+            return enabled
+        }
 
         @JavascriptInterface
         fun notifyWebReady() {

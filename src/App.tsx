@@ -45,7 +45,15 @@ import {
   Upload,
   X,
   Loader2,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
+import {
+  isAppFullscreen,
+  isFullscreenSupported,
+  subscribeFullscreenChange,
+  toggleAppFullscreen,
+} from './utils/fullscreen';
 import {
   getFileExtension,
   IMPORT_FILE_ACCEPT,
@@ -129,6 +137,21 @@ export const App: React.FC = () => {
 
   // Offline status
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
+
+  // Immersive Fullscreen state synced with browser fullscreenchange / webkitfullscreenchange & native bridge
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => isAppFullscreen());
+  const fullscreenSupported = isFullscreenSupported();
+
+  useEffect(() => {
+    return subscribeFullscreenChange((active) => {
+      setIsFullscreen(active);
+    });
+  }, []);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    const active = await toggleAppFullscreen();
+    setIsFullscreen(active);
+  }, []);
 
   // Resilient Startup Boot & Auto-Migration State
   const [bootState, setBootState] = useState<'booting' | 'ready' | 'error'>('booting');
@@ -696,7 +719,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-oled-bg text-oled-text font-sans antialiased">
+    <div className="safe-area-shell flex h-full w-full overflow-hidden bg-oled-bg text-oled-text font-sans antialiased">
       {/* Permanently Pinned Far-Left Activity Rail (Collapse toggle controls File Vault only) */}
       <NavigationRail
         currentTab={currentTab}
@@ -802,6 +825,32 @@ export const App: React.FC = () => {
             >
               <Search className="w-3.5 h-3.5 text-brand-400" />
             </button>
+
+            {/* In-App Immersive Fullscreen / Distraction-Free Toggle */}
+            {fullscreenSupported && (
+              <button
+                type="button"
+                onClick={() => void handleToggleFullscreen()}
+                className={`p-1.5 rounded-xl border transition flex-shrink-0 ${
+                  isFullscreen
+                    ? 'bg-brand-500/20 border-brand-500/40 text-brand-300 hover:bg-brand-500/30'
+                    : 'bg-oled-card border-oled-border text-oled-muted hover:text-white hover:border-brand-500/40'
+                }`}
+                title={
+                  isFullscreen
+                    ? 'Exit Fullscreen Mode'
+                    : 'Enter Immersive Fullscreen (Hide Status Bar & Taskbar)'
+                }
+                aria-label={isFullscreen ? 'Exit Fullscreen Mode' : 'Enter Fullscreen Mode'}
+                aria-pressed={isFullscreen}
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
 
             {/* In-App Workspace Container Recorder + Optional Microphone */}
             <WorkspaceRecorderControl
@@ -986,6 +1035,9 @@ export const App: React.FC = () => {
               onToggleTheme={(nextDark) =>
                 setIsDark((prev) => (typeof nextDark === 'boolean' ? nextDark : !prev))
               }
+              isFullscreen={isFullscreen}
+              fullscreenSupported={fullscreenSupported}
+              onToggleFullscreen={handleToggleFullscreen}
               isStorageProtected={isStorageProtected}
               onStorageProtectedChange={setIsStorageProtected}
               onNavigateToNote={handleNavigateToNote}

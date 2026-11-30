@@ -25,6 +25,8 @@ import {
   ArrowUpDown,
   PanelTop,
   Layers,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import { db } from '../db';
 import { deleteAllSampleData, seedDatabaseIfEmpty } from '../db/seed';
@@ -79,6 +81,9 @@ import { FsrsSettingsControls } from '../components/CardsSettingsModal';
 interface SettingsWorkspaceProps {
   isDark: boolean;
   onToggleTheme: (nextDark?: boolean) => void;
+  isFullscreen?: boolean;
+  fullscreenSupported?: boolean;
+  onToggleFullscreen?: () => void | Promise<void>;
   isStorageProtected?: boolean | null;
   onStorageProtectedChange?: (protectedState: boolean) => void;
   onNavigateToNote?: (noteId: string) => void;
@@ -96,6 +101,9 @@ const STYLUS_ONLY_MODE_EVENT = 'studyfey-stylus-only-changed';
 export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   isDark,
   onToggleTheme,
+  isFullscreen = false,
+  fullscreenSupported = true,
+  onToggleFullscreen,
   isStorageProtected: initialStorageProtected = null,
   onStorageProtectedChange,
   onNavigateToNote,
@@ -731,6 +739,47 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               </div>
             </button>
           </div>
+
+          {onToggleFullscreen && (
+            <div className="pt-3 border-t border-oled-border flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white flex items-center gap-2">
+                  {isFullscreen ? (
+                    <Minimize2 className="w-4 h-4 text-brand-400" />
+                  ) : (
+                    <Maximize2 className="w-4 h-4 text-brand-400" />
+                  )}
+                  <span>Immersive Fullscreen Mode</span>
+                </div>
+                <p className="text-[11px] text-oled-muted mt-0.5">
+                  Hide the device status bar and bottom navigation/taskbar for distraction-free studying.
+                  {!fullscreenSupported && ' Install StudyFey to Home Screen on iPadOS for full-screen launch.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={!fullscreenSupported}
+                onClick={() => void onToggleFullscreen()}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition disabled:opacity-40 ${
+                  isFullscreen
+                    ? 'bg-brand-500 text-white border-brand-400 hover:bg-brand-600'
+                    : 'bg-oled-card text-zinc-200 border-oled-border hover:border-brand-500/50 hover:text-white'
+                }`}
+              >
+                {isFullscreen ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    <span>Exit Fullscreen</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span>Enter Fullscreen</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
         </section>
 
         {/* Section 2: Master AI Toggle & Feynman AI Assistant */}
