@@ -220,7 +220,12 @@ export const StylusSettingsSection: React.FC = () => {
     if (!canvas) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
 
-    canvas.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Mobile browsers may throw on setPointerCapture
+    }
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -411,8 +416,12 @@ export const StylusSettingsSection: React.FC = () => {
 
   const finishPadStroke = (e: React.PointerEvent<HTMLCanvasElement>, commit: boolean) => {
     const canvas = activeCanvasRef.current || e.currentTarget;
-    if (canvas && canvas.hasPointerCapture(e.pointerId)) {
-      canvas.releasePointerCapture(e.pointerId);
+    try {
+      if (canvas && canvas.hasPointerCapture(e.pointerId)) {
+        canvas.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore if pointer capture already released
     }
     if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) return;
 
@@ -801,9 +810,9 @@ export const StylusSettingsSection: React.FC = () => {
               onPointerDown={handlePadPointerDown}
               onPointerMove={handlePadPointerMove}
               onPointerUp={(e) => finishPadStroke(e, true)}
-              onPointerCancel={(e) => finishPadStroke(e, false)}
-              className="absolute inset-0 w-full h-full touch-none cursor-crosshair"
-              style={{ touchAction: 'none' }}
+              onPointerCancel={(e) => finishPadStroke(e, true)}
+              className="absolute inset-0 w-full h-full touch-none cursor-crosshair select-none"
+              style={{ touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
             />
           </div>
 

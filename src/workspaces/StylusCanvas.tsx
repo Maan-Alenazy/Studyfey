@@ -239,6 +239,96 @@ function isLargePalmContact(evt: {
   return (evt.width ?? 0) > 20 || (evt.height ?? 0) > 20;
 }
 
+function safeSetPointerCapture(el: Element | null | undefined, pointerId: number): void {
+  if (!el || typeof el.setPointerCapture !== 'function') return;
+  try {
+    el.setPointerCapture(pointerId);
+  } catch {
+    // Mobile browsers (Samsung Internet / Chrome) can throw InvalidStateError/NotFoundError
+  }
+}
+
+function safeReleasePointerCapture(el: Element | null | undefined, pointerId: number): void {
+  if (!el || typeof el.releasePointerCapture !== 'function') return;
+  try {
+    if (typeof el.hasPointerCapture !== 'function' || el.hasPointerCapture(pointerId)) {
+      el.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // Ignore if browser already released capture on stylus lift
+  }
+}
+
+function safeHasPointerCapture(el: Element | null | undefined, pointerId: number): boolean {
+  if (!el || typeof el.hasPointerCapture !== 'function') return false;
+  try {
+    return el.hasPointerCapture(pointerId);
+  } catch {
+    return false;
+  }
+}
+
+function makePlainStrokePoint(
+  x: number,
+  y: number,
+  rawPressure: number | undefined,
+  t: number,
+  tiltX?: number,
+  tiltY?: number
+): StrokePoint {
+  const safeX = Number.isFinite(x) ? x : 0;
+  const safeY = Number.isFinite(y) ? y : 0;
+  const safePressure =
+    typeof rawPressure === 'number' && Number.isFinite(rawPressure) && rawPressure > 0
+      ? Math.min(1, Math.max(0.05, rawPressure))
+      : 0.5;
+  const pt: StrokePoint = {
+    x: safeX,
+    y: safeY,
+    pressure: safePressure,
+    t: Number.isFinite(t) ? t : Date.now(),
+  };
+  if (typeof tiltX === 'number' && Number.isFinite(tiltX) && tiltX !== 0) {
+    pt.tiltX = tiltX;
+  }
+  if (typeof tiltY === 'number' && Number.isFinite(tiltY) && tiltY !== 0) {
+    pt.tiltY = tiltY;
+  }
+  return pt;
+}
+
+const LS_STROKE_FALLBACK_PREFIX = 'studyfey_strokes_fallback_';
+
+function loadFallbackStrokes(noteId: string): Stroke[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(`${LS_STROKE_FALLBACK_PREFIX}${noteId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as Stroke[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveFallbackStrokes(noteId: string, strokes: Stroke[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(`${LS_STROKE_FALLBACK_PREFIX}${noteId}`, JSON.stringify(strokes));
+  } catch {
+    // Ignore quota errors on secondary web fallback
+  }
+}
+
+function clearFallbackStrokes(noteId: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(`${LS_STROKE_FALLBACK_PREFIX}${noteId}`);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   noteId,
   noteTitle,
@@ -409,7 +499,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   const isDrawingRef = useRef(false);
   const activeDrawPointerIdRef = useRef<number | null>(null);
   const activePenPointerIdRef = useRef<number | null>(null);
-  const currentPointsRef = useRef<StrokePoint[]>([]);
+  const currentStrokeRef = useRef<StrokePoint[]>([]);
   const tapeDragStartRef = useRef<{ x: number; y: number } | null>(null);
 
   // Touch & middle-mouse pan/pinch tracking (1-finger scroll + 2-finger pinch/pan)
@@ -792,28 +882,46 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     predictedDirtyRectRef.current = null;
   }, []);
 
-  // Load strokes & Hide Tape boxes for note from IndexedDB
+  // Load strokes & Hide Tape boxes for note from IndexedDB (with web-safe localStorage fallback)
   useEffect(() => {
     let isMounted = true;
     const loadNoteCanvasData = async () => {
+      let loadedStrokes: Stroke[] = [];
+      let loadedBoxes: HideTapeRegion[] = [];
       try {
-        const [loadedStrokes, loadedBoxes] = await Promise.all([
-          db.strokes.where('noteId').equals(noteId).toArray(),
-          loadHideTapeBoxes(noteId),
-        ]);
-        if (isMounted) {
-          setStrokes(loadedStrokes);
-          strokesRef.current = loadedStrokes;
-          setHistoryUndoStack([]);
-          setHistoryRedoStack([]);
-          setSelectedStrokeIds(new Set());
-          setHideTapeBoxes(loadedBoxes);
+        loadedStrokes = await db.strokes.where('noteId').equals(noteId).toArray();
+        const fallback = loadFallbackStrokes(noteId);
+        if (fallback.length > 0) {
+          const existingIds = new Set(loadedStrokes.map((s) => s.id));
+          const merged = [...loadedStrokes];
+          for (const fs of fallback) {
+            if (!existingIds.has(fs.id)) {
+              merged.push(fs);
+            }
+          }
+          loadedStrokes = merged;
         }
       } catch (err) {
-        console.warn('Could not load canvas data for note', noteId, err);
+        console.warn('Could not load strokes from IndexedDB, using localStorage fallback', noteId, err);
+        loadedStrokes = loadFallbackStrokes(noteId);
+      }
+
+      try {
+        loadedBoxes = await loadHideTapeBoxes(noteId);
+      } catch (err) {
+        console.warn('Could not load Hide Tape boxes for note', noteId, err);
+      }
+
+      if (isMounted) {
+        setStrokes(loadedStrokes);
+        strokesRef.current = loadedStrokes;
+        setHistoryUndoStack([]);
+        setHistoryRedoStack([]);
+        setSelectedStrokeIds(new Set());
+        setHideTapeBoxes(loadedBoxes);
       }
     };
-    loadNoteCanvasData();
+    void loadNoteCanvasData();
     clearActiveLayer();
     laserOverlayRef.current?.clear();
     return () => {
@@ -1365,7 +1473,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         return;
       }
 
-      const pts = currentPointsRef.current;
+      const pts = currentStrokeRef.current;
       if (pts.length === 0) return;
 
       const dpr = window.devicePixelRatio || 1;
@@ -1636,7 +1744,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       shapeHoldTimerRef.current = window.setTimeout(() => {
         shapeHoldTimerRef.current = null;
         if (!isDrawingRef.current || snappedShapeRef.current) return;
-        const pts = currentPointsRef.current;
+        const pts = currentStrokeRef.current;
         if (pts.length < 6) return;
 
         const detected = detectGeometricShape(pts);
@@ -1660,30 +1768,39 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     if (!canvas || !area) return;
 
     const rect = area.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     const dpr = window.devicePixelRatio || 1;
     const pixelW = Math.max(1, Math.round(rect.width * dpr));
     const pixelH = Math.max(1, Math.round(rect.height * dpr));
 
-    canvas.style.width = `${rect.width}px`;
-    canvas.style.height = `${rect.height}px`;
-    canvas.width = pixelW;
-    canvas.height = pixelH;
+    const baseChanged = canvas.width !== pixelW || canvas.height !== pixelH;
+    if (baseChanged) {
+      canvas.style.width = `${rect.width}px`;
+      canvas.style.height = `${rect.height}px`;
+      canvas.width = pixelW;
+      canvas.height = pixelH;
+    }
 
     if (activeCanvas) {
-      activeCanvas.style.width = `${rect.width}px`;
-      activeCanvas.style.height = `${rect.height}px`;
-      activeCanvas.width = pixelW;
-      activeCanvas.height = pixelH;
+      const activeChanged = activeCanvas.width !== pixelW || activeCanvas.height !== pixelH;
+      if (activeChanged) {
+        activeCanvas.style.width = `${rect.width}px`;
+        activeCanvas.style.height = `${rect.height}px`;
+        activeCanvas.width = pixelW;
+        activeCanvas.height = pixelH;
+      }
       if (!activeCtxRef.current) {
         const { ctx, isDesynchronized } = initLowLatencyContext(activeCanvas);
         activeCtxRef.current = ctx;
         isDesynchronizedRef.current = isDesynchronized;
       }
       ensureActiveCommittedBuffer(pixelW, pixelH);
-      clearActiveLayer();
+      if (activeChanged && !isDrawingRef.current) {
+        clearActiveLayer();
+      }
     }
 
-    if (centerLockZoomRef.current) {
+    if (centerLockZoomRef.current && !(canvasMode === 'paged' && notesNavModeRef.current === 'horizontal')) {
       const pageWidth = getReferencePageWidth(canvasMode, pageSize, rect.width);
       const recentered = applyCenterLockToCamera(cameraRef.current, {
         centerLockEnabled: true,
@@ -1693,7 +1810,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       cameraRef.current = recentered;
       setCamera(recentered);
       redrawAll(strokesRef.current, recentered);
-    } else {
+    } else if (baseChanged || strokesRef.current.length > 0) {
       redrawAll(strokesRef.current, cameraRef.current);
     }
   }, [canvasMode, pageSize, redrawAll, ensureActiveCommittedBuffer, clearActiveLayer]);
@@ -1701,7 +1818,18 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   useEffect(() => {
     resizeCanvas();
     window.addEventListener('resize', resizeCanvas);
-    return () => window.removeEventListener('resize', resizeCanvas);
+    const area = canvasAreaRef.current || containerRef.current;
+    let observer: ResizeObserver | null = null;
+    if (area && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        resizeCanvas();
+      });
+      observer.observe(area);
+    }
+    return () => {
+      window.removeEventListener('resize', resizeCanvas);
+      observer?.disconnect();
+    };
   }, [resizeCanvas]);
 
   useEffect(() => {
@@ -2015,8 +2143,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     // 3. Middle mouse button always pans for desktop navigation; ignore right-click drawing
     if (e.pointerType === 'mouse') {
       if (e.button === 1) {
+        e.preventDefault();
         const rect = canvas.getBoundingClientRect();
-        canvas.setPointerCapture(e.pointerId);
+        safeSetPointerCapture(canvas, e.pointerId);
         mousePanPointerIdRef.current = e.pointerId;
         const sx = e.clientX - rect.left;
         const sy = e.clientY - rect.top;
@@ -2035,7 +2164,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     //    - When Stylus Only is OFF: 1-finger draws, landing a 2nd finger cancels drawing and starts 2-finger pinch/pan
     if (e.pointerType === 'touch') {
       if (stylusOnlyModeRef.current) {
-        canvas.setPointerCapture(e.pointerId);
+        e.preventDefault();
+        safeSetPointerCapture(canvas, e.pointerId);
         const rect = canvas.getBoundingClientRect();
         panVelocitySamplesRef.current = [];
         recordPanVelocitySample(e.clientX - rect.left, e.clientY - rect.top);
@@ -2044,6 +2174,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       }
 
       if (navPointersRef.current.size >= 1) {
+        e.preventDefault();
         if (activeLaserPointerIdRef.current !== null) {
           activeLaserPointerIdRef.current = null;
           laserOverlayRef.current?.endPointer();
@@ -2054,7 +2185,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           isDrawingRef.current = false;
           activeDrawPointerIdRef.current = null;
           activeStrokePageRectRef.current = null;
-          currentPointsRef.current = [];
+          currentStrokeRef.current = [];
           tapeDragStartRef.current = null;
           lassoPathRef.current = [];
           lassoDragStartRef.current = null;
@@ -2065,7 +2196,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           clearActiveLayer();
           redrawAll(strokesRef.current, cameraRef.current);
         }
-        canvas.setPointerCapture(e.pointerId);
+        safeSetPointerCapture(canvas, e.pointerId);
         registerTouchNavPointer(e);
         return;
       }
@@ -2087,6 +2218,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
+    // Prevent mobile browsers (Samsung Internet / Chrome) from hijacking S Pen strokes into scroll/selection/handwriting overlays
+    e.preventDefault();
+
     if (e.pointerType === 'pen') {
       activePenPointerIdRef.current = e.pointerId;
     }
@@ -2104,7 +2238,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     // 5b. Customizable Ephemeral Laser Pointer (strictly in memory — never writes to IndexedDB)
     if (activeTool === 'laser') {
-      canvas.setPointerCapture(e.pointerId);
+      safeSetPointerCapture(canvas, e.pointerId);
       activeLaserPointerIdRef.current = e.pointerId;
       laserOverlayRef.current?.beginPointer(visualWorld.x, visualWorld.y);
       return;
@@ -2112,7 +2246,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     // 6. Lasso Tool: drag inside selection box to move, or draw freeform loop to select strokes
     if (activeTool === 'lasso') {
-      canvas.setPointerCapture(e.pointerId);
+      safeSetPointerCapture(canvas, e.pointerId);
       isDrawingRef.current = true;
       activeDrawPointerIdRef.current = e.pointerId;
       activeStrokePageOffsetRef.current = { dx: 0, dy: 0 };
@@ -2147,7 +2281,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     // 6b. Clip Region to Flashcard drag box
     if (activeTool === 'clipcard') {
-      canvas.setPointerCapture(e.pointerId);
+      safeSetPointerCapture(canvas, e.pointerId);
       isDrawingRef.current = true;
       activeDrawPointerIdRef.current = e.pointerId;
       activeStrokePageOffsetRef.current = { dx: 0, dy: 0 };
@@ -2183,7 +2317,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       activeStrokePageOffsetRef.current = { dx: 0, dy: 0 };
     }
 
-    canvas.setPointerCapture(e.pointerId);
+    safeSetPointerCapture(canvas, e.pointerId);
 
     // 8. Dual Eraser Modes: Stroke Eraser (whole-stroke delete) vs Precision Eraser (segment clip/split)
     if (activeTool === 'eraser') {
@@ -2212,15 +2346,16 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // 10. Ink Stroke Start (buffered strictly in refs — never React state)
+    // 10. Ink Stroke Start (buffered strictly as plain serializable points in currentStrokeRef)
     cancelShapeHoldTimer();
     snappedShapeRef.current = null;
     isDrawingRef.current = true;
     activeDrawPointerIdRef.current = e.pointerId;
     clearActiveLayer();
-    const ts = e.timeStamp || performance.now();
+    const ts = Number.isFinite(e.timeStamp) && e.timeStamp > 0 ? e.timeStamp : performance.now();
+    const rawPressure = typeof e.pressure === 'number' && e.pressure > 0 ? e.pressure : 0.5;
     const pressure = resolveEffectivePressure(
-      e.pressure,
+      rawPressure,
       e.pointerType,
       world.x,
       world.y,
@@ -2228,15 +2363,16 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       undefined,
       stylusSettingsRef.current
     );
-    currentPointsRef.current = [
-      {
-        x: world.x,
-        y: world.y,
+    const nativeEvt = e.nativeEvent as PointerEvent;
+    currentStrokeRef.current = [
+      makePlainStrokePoint(
+        world.x,
+        world.y,
         pressure,
-        t: ts,
-        tiltX: (e.nativeEvent as PointerEvent).tiltX,
-        tiltY: (e.nativeEvent as PointerEvent).tiltY,
-      },
+        ts,
+        nativeEvt?.tiltX,
+        nativeEvt?.tiltY
+      ),
     ];
   };
 
@@ -2473,33 +2609,51 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // Read high-frequency coalesced stylus events + configurable pressure & stabilization
+    // Accumulate plain serializable stroke points in currentStrokeRef (with safe coalesced-event enrichment)
+    e.preventDefault();
     const nativeEvt = e.nativeEvent as PointerEvent;
-    const rawCoalesced =
-      typeof nativeEvt.getCoalescedEvents === 'function'
-        ? nativeEvt.getCoalescedEvents()
-        : [];
-    const eventsToProcess = rawCoalesced.length > 0 ? rawCoalesced : [nativeEvt];
+    let rawCoalesced: PointerEvent[] = [];
+    try {
+      if (typeof nativeEvt.getCoalescedEvents === 'function') {
+        rawCoalesced = nativeEvt.getCoalescedEvents() || [];
+      }
+    } catch {
+      rawCoalesced = [];
+    }
+    const eventsToProcess: PointerEvent[] =
+      rawCoalesced.length > 0 ? rawCoalesced : [nativeEvt];
     const settings = stylusSettingsRef.current;
 
-    let addedAny = false;
-    for (const evt of eventsToProcess) {
-      if (isLargePalmContact(evt)) continue;
-      if (stylusOnlyModeRef.current && evt.pointerType !== 'pen') continue;
-
-      const sx = evt.clientX - rect.left;
-      const sy = evt.clientY - rect.top;
+    const appendPointerSample = (
+      clientX: number,
+      clientY: number,
+      rawPressureInput: number | undefined,
+      pointerTypeStr: string,
+      timeStampVal: number | undefined,
+      tiltX?: number,
+      tiltY?: number
+    ): boolean => {
+      if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
       const rawVis = screenToWorld(sx, sy, cam);
       const rawWorld = { x: rawVis.x - activePageOff.dx, y: rawVis.y - activePageOff.dy };
       const world =
         canvasMode === 'paged' && activeStrokePageRectRef.current
           ? clampPointToRect(rawWorld.x, rawWorld.y, activeStrokePageRectRef.current)
           : rawWorld;
-      const ts = evt.timeStamp || performance.now();
-      const prevPt = currentPointsRef.current[currentPointsRef.current.length - 1];
+      const ts =
+        typeof timeStampVal === 'number' && Number.isFinite(timeStampVal) && timeStampVal > 0
+          ? timeStampVal
+          : performance.now();
+      const prevPt = currentStrokeRef.current[currentStrokeRef.current.length - 1];
+      const safeRawPressure =
+        typeof rawPressureInput === 'number' && Number.isFinite(rawPressureInput) && rawPressureInput > 0
+          ? rawPressureInput
+          : 0.5;
       const pressure = resolveEffectivePressure(
-        evt.pressure,
-        evt.pointerType,
+        safeRawPressure,
+        pointerTypeStr,
         world.x,
         world.y,
         ts,
@@ -2509,54 +2663,105 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       const stabilized = stabilizeIncomingPoint(
         prevPt,
-        {
-          x: world.x,
-          y: world.y,
-          pressure,
-          t: ts,
-          tiltX: evt.tiltX,
-          tiltY: evt.tiltY,
-        },
+        makePlainStrokePoint(world.x, world.y, pressure, ts, tiltX, tiltY),
         settings
       );
 
-      const finalPt =
+      const clampedPos =
         canvasMode === 'paged' && activeStrokePageRectRef.current
-          ? {
-              ...stabilized,
-              ...clampPointToRect(stabilized.x, stabilized.y, activeStrokePageRectRef.current),
-            }
-          : stabilized;
+          ? clampPointToRect(stabilized.x, stabilized.y, activeStrokePageRectRef.current)
+          : { x: stabilized.x, y: stabilized.y };
+
+      const finalPt = makePlainStrokePoint(
+        clampedPos.x,
+        clampedPos.y,
+        stabilized.pressure,
+        stabilized.t ?? ts,
+        stabilized.tiltX,
+        stabilized.tiltY
+      );
 
       if (
         !prevPt ||
         Math.hypot(finalPt.x - prevPt.x, finalPt.y - prevPt.y) >= 0.35
       ) {
-        currentPointsRef.current.push(finalPt);
+        currentStrokeRef.current.push(finalPt);
+        return true;
+      }
+      return false;
+    };
+
+    let addedAny = false;
+    let processedAnySample = false;
+    for (const evt of eventsToProcess) {
+      // Chromium / Samsung Internet coalesced sub-events sometimes omit pointerType ('') — inherit parent pointerType
+      const effectiveType = evt.pointerType || e.pointerType;
+      if (isLargePalmContact({ pointerType: effectiveType, width: evt.width, height: evt.height })) {
+        continue;
+      }
+      if (stylusOnlyModeRef.current && effectiveType !== 'pen') continue;
+      processedAnySample = true;
+      if (
+        appendPointerSample(
+          evt.clientX,
+          evt.clientY,
+          evt.pressure,
+          effectiveType,
+          evt.timeStamp,
+          evt.tiltX,
+          evt.tiltY
+        )
+      ) {
         addedAny = true;
       }
     }
 
-    // Collect ephemeral 1-frame predicted pointer events (NEVER pushed to currentPointsRef or saved to IndexedDB)
-    const predictedWorldPts: StrokePoint[] = [];
-    if (typeof nativeEvt.getPredictedEvents === 'function') {
-      const rawPredicted = nativeEvt.getPredictedEvents();
-      const lastReal = currentPointsRef.current[currentPointsRef.current.length - 1];
-      for (const pEvt of rawPredicted) {
-        if (isLargePalmContact(pEvt)) continue;
-        const rawPVis = screenToWorld(pEvt.clientX - rect.left, pEvt.clientY - rect.top, cam);
-        const rawPWorld = { x: rawPVis.x - activePageOff.dx, y: rawPVis.y - activePageOff.dy };
-        const clampedPWorld =
-          canvasMode === 'paged' && activeStrokePageRectRef.current
-            ? clampPointToRect(rawPWorld.x, rawPWorld.y, activeStrokePageRectRef.current)
-            : rawPWorld;
-        predictedWorldPts.push({
-          x: clampedPWorld.x,
-          y: clampedPWorld.y,
-          pressure: lastReal?.pressure ?? 0.5,
-          t: pEvt.timeStamp || performance.now(),
-        });
+    // Fallback to the primary React pointermove event if coalesced sub-events yielded nothing
+    if (!processedAnySample) {
+      if (
+        appendPointerSample(
+          e.clientX,
+          e.clientY,
+          e.pressure,
+          e.pointerType,
+          e.timeStamp,
+          nativeEvt?.tiltX,
+          nativeEvt?.tiltY
+        )
+      ) {
+        addedAny = true;
       }
+    }
+
+    // Collect ephemeral 1-frame predicted pointer events (NEVER pushed to currentStrokeRef or saved to IndexedDB)
+    const predictedWorldPts: StrokePoint[] = [];
+    try {
+      if (typeof nativeEvt.getPredictedEvents === 'function') {
+        const rawPredicted = nativeEvt.getPredictedEvents() || [];
+        const lastReal = currentStrokeRef.current[currentStrokeRef.current.length - 1];
+        for (const pEvt of rawPredicted) {
+          const effType = pEvt.pointerType || e.pointerType;
+          if (isLargePalmContact({ pointerType: effType, width: pEvt.width, height: pEvt.height })) {
+            continue;
+          }
+          const rawPVis = screenToWorld(pEvt.clientX - rect.left, pEvt.clientY - rect.top, cam);
+          const rawPWorld = { x: rawPVis.x - activePageOff.dx, y: rawPVis.y - activePageOff.dy };
+          const clampedPWorld =
+            canvasMode === 'paged' && activeStrokePageRectRef.current
+              ? clampPointToRect(rawPWorld.x, rawPWorld.y, activeStrokePageRectRef.current)
+              : rawPWorld;
+          predictedWorldPts.push(
+            makePlainStrokePoint(
+              clampedPWorld.x,
+              clampedPWorld.y,
+              lastReal?.pressure ?? 0.5,
+              pEvt.timeStamp || performance.now()
+            )
+          );
+        }
+      }
+    } catch {
+      // Ignore partial Pointer Events Level 3 implementations
     }
 
     if (addedAny || predictedWorldPts.length > 0) {
@@ -2564,8 +2769,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
 
     // Track stationary hold (450ms) at end of pen stroke for geometric shape snapping
-    const latestPt = currentPointsRef.current[currentPointsRef.current.length - 1];
-    if (latestPt && currentPointsRef.current.length >= 6) {
+    const latestPt = currentStrokeRef.current[currentStrokeRef.current.length - 1];
+    if (latestPt && currentStrokeRef.current.length >= 6) {
       const currentWritingTool: StrokeTool =
         activeTool === 'ballpoint' ||
         activeTool === 'fountain' ||
@@ -2577,11 +2782,215 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   };
 
+  // Fail-safe shared commit pipeline for freehand ink & snapped shapes (invoked on pointerup, pointercancel, pointerleave & window pointerup)
+  const commitActiveInkStroke = useCallback(async () => {
+    cancelShapeHoldTimer();
+    isDrawingRef.current = false;
+    activeDrawPointerIdRef.current = null;
+    activeStrokePageRectRef.current = null;
+
+    // 1. Finalize Hold-to-Snap Geometric Shape if active
+    const activeSnappedShape = snappedShapeRef.current;
+    if (activeSnappedShape) {
+      snappedShapeRef.current = null;
+      currentStrokeRef.current = [];
+
+      const resolvedTool = snappedShapeToolRef.current;
+      const finalPoints = generateShapePoints(activeSnappedShape, strokeSize, 0.5).map((pt) =>
+        makePlainStrokePoint(pt.x, pt.y, pt.pressure, pt.t ?? Date.now(), pt.tiltX, pt.tiltY)
+      );
+      const strokeColor =
+        (resolvedTool === 'highlighter' ? highlighterColor : inkColor) || DEFAULT_INK_COLOR;
+      const newStroke: Stroke = {
+        id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        noteId,
+        points: finalPoints,
+        tool: resolvedTool,
+        color: strokeColor,
+        size: strokeSize,
+        createdAt: Date.now(),
+      };
+
+      const updatedStrokes = [...strokesRef.current, newStroke];
+      strokesRef.current = updatedStrokes;
+      // Paint onto static base canvas immediately BEFORE clearing top active layer so strokes never vanish/flicker
+      redrawAll(updatedStrokes, cameraRef.current);
+      clearActiveLayer();
+      setStrokes(updatedStrokes);
+      setHistoryUndoStack((prev) => [...prev, { type: 'add', strokes: [newStroke] }]);
+      setHistoryRedoStack([]);
+
+      try {
+        await db.strokes.put(newStroke);
+      } catch (err) {
+        console.warn('IndexedDB save failed for snapped shape, using localStorage fallback:', err);
+        saveFallbackStrokes(noteId, updatedStrokes);
+      }
+      return;
+    }
+
+    // 2. Commit accumulated plain serializable points from currentStrokeRef (never depends on pointerup pressure or coalesced events)
+    const pts = currentStrokeRef.current.map((pt) =>
+      makePlainStrokePoint(pt.x, pt.y, pt.pressure, pt.t ?? Date.now(), pt.tiltX, pt.tiltY)
+    );
+    currentStrokeRef.current = [];
+
+    if (pts.length === 0) {
+      clearActiveLayer();
+      return;
+    }
+
+    // Guarantee single-tap dots (>= 1 point) have 2 renderable points for renderSingleStroke
+    if (pts.length === 1) {
+      const p0 = pts[0];
+      pts.push(
+        makePlainStrokePoint(
+          p0.x + 0.08,
+          p0.y + 0.08,
+          p0.pressure,
+          (p0.t ?? Date.now()) + 1,
+          p0.tiltX,
+          p0.tiltY
+        )
+      );
+    }
+
+    const resolvedTool: StrokeTool =
+      activeTool === 'hidetape' ||
+      activeTool === 'laser' ||
+      activeTool === 'clipcard' ||
+      activeTool === 'lasso' ||
+      activeTool === 'eraser'
+        ? lastWritingToolRef.current
+        : activeTool;
+
+    // Optional Scribble-to-Erase: scratch back-and-forth over existing ink to erase without switching tools
+    if (
+      stylusSettingsRef.current.scribbleToErase &&
+      (resolvedTool === 'ballpoint' ||
+        resolvedTool === 'fountain' ||
+        resolvedTool === 'pencil' ||
+        resolvedTool === 'highlighter') &&
+      strokesRef.current.length > 0
+    ) {
+      try {
+        const scribble = detectScribbleToErase(pts, strokesRef.current);
+        if (scribble.isScribble && scribble.hitStrokeIds.size > 0) {
+          const erasedStrokes = strokesRef.current.filter((s) =>
+            scribble.hitStrokeIds.has(s.id)
+          );
+          const remaining = strokesRef.current.filter(
+            (s) => !scribble.hitStrokeIds.has(s.id)
+          );
+          strokesRef.current = remaining;
+          redrawAll(remaining, cameraRef.current);
+          clearActiveLayer();
+          setStrokes(remaining);
+          setHistoryUndoStack((prev) => [
+            ...prev,
+            { type: 'remove', strokes: erasedStrokes },
+          ]);
+          setHistoryRedoStack([]);
+          showCanvasToast(
+            `Scribbled out ${erasedStrokes.length} ${
+              erasedStrokes.length === 1 ? 'stroke' : 'strokes'
+            }`,
+            1400
+          );
+          try {
+            await db.strokes.bulkDelete(Array.from(scribble.hitStrokeIds));
+          } catch (err) {
+            console.warn('Failed to persist scribble-erased strokes to IndexedDB:', err);
+            saveFallbackStrokes(noteId, remaining);
+          }
+          return;
+        }
+      } catch (err) {
+        console.warn('Scribble-to-erase check skipped:', err);
+      }
+    }
+
+    // Post-stroke Handwriting Beautification (fail-safe: falls back to raw points on any error)
+    let finalPoints = pts;
+    try {
+      const beautified = beautifyCompletedStroke(pts, resolvedTool, stylusSettingsRef.current);
+      if (Array.isArray(beautified) && beautified.length >= 2) {
+        finalPoints = beautified.map((pt) =>
+          makePlainStrokePoint(pt.x, pt.y, pt.pressure, pt.t ?? Date.now(), pt.tiltX, pt.tiltY)
+        );
+      }
+    } catch (err) {
+      console.warn('Stroke beautification skipped, committing raw points:', err);
+      finalPoints = pts;
+    }
+
+    const strokeColor =
+      (resolvedTool === 'highlighter' ? highlighterColor : currentColor || inkColor) ||
+      DEFAULT_INK_COLOR;
+
+    const newStroke: Stroke = {
+      id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      noteId,
+      points: finalPoints,
+      tool: resolvedTool,
+      color: strokeColor,
+      size: strokeSize,
+      createdAt: Date.now(),
+    };
+
+    const updatedStrokes = [...strokesRef.current, newStroke];
+    strokesRef.current = updatedStrokes;
+    // Immediately re-render static base canvas with resolved dark/light paper color BEFORE clearing active layer
+    redrawAll(updatedStrokes, cameraRef.current);
+    clearActiveLayer();
+    setStrokes(updatedStrokes);
+    setHistoryUndoStack((prev) => [...prev, { type: 'add', strokes: [newStroke] }]);
+    setHistoryRedoStack([]);
+
+    try {
+      await db.strokes.put(newStroke);
+    } catch (err) {
+      console.warn('IndexedDB save failed, persisting stroke via localStorage fallback:', err);
+      saveFallbackStrokes(noteId, updatedStrokes);
+    }
+  }, [
+    activeTool,
+    cancelShapeHoldTimer,
+    clearActiveLayer,
+    currentColor,
+    highlighterColor,
+    inkColor,
+    noteId,
+    redrawAll,
+    showCanvasToast,
+    strokeSize,
+  ]);
+
+  const commitActiveInkStrokeRef = useRef(commitActiveInkStroke);
+  useEffect(() => {
+    commitActiveInkStrokeRef.current = commitActiveInkStroke;
+  }, [commitActiveInkStroke]);
+
+  // Global window pointerup safety net: if mobile browser rejected setPointerCapture and stylus lifts outside canvas, still commit
+  useEffect(() => {
+    const onWindowPointerUp = (ev: PointerEvent) => {
+      if (!isDrawingRef.current || activeDrawPointerIdRef.current !== ev.pointerId) return;
+      if (ev.target === activeCanvasRef.current) return;
+      if (ev.pointerId === activePenPointerIdRef.current) {
+        activePenPointerIdRef.current = null;
+        lastPenUpTimeRef.current = performance.now();
+      }
+      if (currentStrokeRef.current.length > 0 || snappedShapeRef.current) {
+        void commitActiveInkStrokeRef.current();
+      }
+    };
+    window.addEventListener('pointerup', onWindowPointerUp);
+    return () => window.removeEventListener('pointerup', onWindowPointerUp);
+  }, []);
+
   const handlePointerUp = async (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = activeCanvasRef.current || e.currentTarget;
-    if (canvas && canvas.hasPointerCapture(e.pointerId)) {
-      canvas.releasePointerCapture(e.pointerId);
-    }
+    safeReleasePointerCapture(canvas, e.pointerId);
 
     if (mousePanPointerIdRef.current === e.pointerId) {
       mousePanPointerIdRef.current = null;
@@ -2623,35 +3032,21 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // Strict Stylus Only Mode & Palm Contact gate on pointerup
-    if (isLargePalmContact(e) || (stylusOnlyModeRef.current && e.pointerType !== 'pen')) {
-      if (activeDrawPointerIdRef.current === e.pointerId) {
-        cancelShapeHoldTimer();
-        snappedShapeRef.current = null;
-        isDrawingRef.current = false;
-        activeDrawPointerIdRef.current = null;
-        activeStrokePageRectRef.current = null;
-        currentPointsRef.current = [];
-        tapeDragStartRef.current = null;
-        lassoPathRef.current = [];
-        lassoDragStartRef.current = null;
-        lassoDragDeltaRef.current = { dx: 0, dy: 0 };
-        eraserLastWorldRef.current = null;
-        eraserCursorRef.current = null;
-        setDraftTapeBox(null);
-        clearActiveLayer();
-      }
+    const isMatchingActiveStroke =
+      isDrawingRef.current && activeDrawPointerIdRef.current === e.pointerId;
+
+    // Only reject stray non-drawing palm/touch pointerups; NEVER discard an already-validated active drawing stroke on lift
+    if (!isMatchingActiveStroke) {
       return;
     }
 
-    if (!isDrawingRef.current || activeDrawPointerIdRef.current !== e.pointerId) return;
-    cancelShapeHoldTimer();
-    isDrawingRef.current = false;
-    activeDrawPointerIdRef.current = null;
-    activeStrokePageRectRef.current = null;
-
     // Finalize Lasso selection or move
     if (activeTool === 'lasso') {
+      cancelShapeHoldTimer();
+      isDrawingRef.current = false;
+      activeDrawPointerIdRef.current = null;
+      activeStrokePageRectRef.current = null;
+
       if (lassoDragStartRef.current) {
         const { dx, dy } = lassoDragDeltaRef.current;
         const before = lassoDragStartRef.current.initialStrokes;
@@ -2672,6 +3067,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             selIds.has(s.id) && afterMap.has(s.id) ? afterMap.get(s.id)! : s
           );
           strokesRef.current = updatedAll;
+          redrawAll(updatedAll, cameraRef.current);
           setStrokes(updatedAll);
           setHistoryUndoStack((prev) => [...prev, { type: 'replace', before, after }]);
           setHistoryRedoStack([]);
@@ -2680,6 +3076,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             await db.strokes.bulkPut(after);
           } catch (err) {
             console.warn('Failed to persist moved lasso strokes:', err);
+            saveFallbackStrokes(noteId, updatedAll);
           }
         } else {
           redrawAll(strokesRef.current, cameraRef.current);
@@ -2707,6 +3104,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     // Finalize Dual Eraser batch (Stroke Eraser & Precision Eraser) with atomic Undo/Redo support
     if (activeTool === 'eraser') {
+      cancelShapeHoldTimer();
+      isDrawingRef.current = false;
+      activeDrawPointerIdRef.current = null;
+      activeStrokePageRectRef.current = null;
       eraserLastWorldRef.current = null;
       eraserCursorRef.current = null;
       clearActiveLayer();
@@ -2740,6 +3141,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             }
           } catch (err) {
             console.warn('Failed to persist precision-erased strokes:', err);
+            saveFallbackStrokes(noteId, strokesRef.current);
           }
         }
       }
@@ -2750,6 +3152,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     // Finalize Clip Region to Flashcard box
     if (activeTool === 'clipcard' && clipDragStartRef.current) {
+      cancelShapeHoldTimer();
+      isDrawingRef.current = false;
+      activeDrawPointerIdRef.current = null;
+      activeStrokePageRectRef.current = null;
       clipDragStartRef.current = null;
       setClipCardBox((prev) => {
         if (!prev || prev.width < 16 || prev.height < 16) {
@@ -2764,6 +3170,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     // Finalize Hide Tape box
     if (activeTool === 'hidetape' && tapeDragStartRef.current) {
+      cancelShapeHoldTimer();
+      isDrawingRef.current = false;
+      activeDrawPointerIdRef.current = null;
+      activeStrokePageRectRef.current = null;
       tapeDragStartRef.current = null;
       const box = draftTapeBox;
       setDraftTapeBox(null);
@@ -2783,133 +3193,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // Finalize Hold-to-Snap Geometric Shape (commits exact geometry directly without freehand smoothing)
-    const activeSnappedShape = snappedShapeRef.current;
-    if (activeSnappedShape) {
-      snappedShapeRef.current = null;
-      currentPointsRef.current = [];
-      clearActiveLayer();
-
-      const resolvedTool = snappedShapeToolRef.current;
-      const finalPoints = generateShapePoints(activeSnappedShape, strokeSize, 0.5);
-      const newStroke: Stroke = {
-        id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        noteId,
-        points: finalPoints,
-        tool: resolvedTool,
-        color: resolvedTool === 'highlighter' ? highlighterColor : inkColor,
-        size: strokeSize,
-        createdAt: Date.now(),
-      };
-
-      const updatedStrokes = [...strokesRef.current, newStroke];
-      strokesRef.current = updatedStrokes;
-      setStrokes(updatedStrokes);
-      setHistoryUndoStack((prev) => [...prev, { type: 'add', strokes: [newStroke] }]);
-      setHistoryRedoStack([]);
-
-      try {
-        await db.strokes.add(newStroke);
-      } catch (err) {
-        console.warn('Failed to save snapped shape stroke:', err);
-      }
-      return;
-    }
-
-    const pts = [...currentPointsRef.current];
-    currentPointsRef.current = [];
-    clearActiveLayer();
-
-    if (pts.length === 0) return;
-
-    // Allow crisp single-tap dots for writing tools (ballpoint, fountain, pencil)
-    const isInkTool =
-      activeTool === 'ballpoint' || activeTool === 'fountain' || activeTool === 'pencil';
-    if (pts.length === 1) {
-      if (!isInkTool) return;
-      pts.push({ ...pts[0], x: pts[0].x + 0.08, y: pts[0].y + 0.08 });
-    }
-
-    const resolvedTool: StrokeTool =
-      activeTool === 'hidetape' || activeTool === 'laser' || activeTool === 'clipcard'
-        ? lastWritingToolRef.current
-        : activeTool;
-
-    // Optional Scribble-to-Erase: scratch back-and-forth over existing ink to erase without switching tools
-    if (
-      stylusSettingsRef.current.scribbleToErase &&
-      (resolvedTool === 'ballpoint' ||
-        resolvedTool === 'fountain' ||
-        resolvedTool === 'pencil' ||
-        resolvedTool === 'highlighter') &&
-      strokesRef.current.length > 0
-    ) {
-      const scribble = detectScribbleToErase(pts, strokesRef.current);
-      if (scribble.isScribble && scribble.hitStrokeIds.size > 0) {
-        const erasedStrokes = strokesRef.current.filter((s) =>
-          scribble.hitStrokeIds.has(s.id)
-        );
-        const remaining = strokesRef.current.filter(
-          (s) => !scribble.hitStrokeIds.has(s.id)
-        );
-        strokesRef.current = remaining;
-        setStrokes(remaining);
-        setHistoryUndoStack((prev) => [
-          ...prev,
-          { type: 'remove', strokes: erasedStrokes },
-        ]);
-        setHistoryRedoStack([]);
-        redrawAll(remaining, cameraRef.current);
-        showCanvasToast(
-          `Scribbled out ${erasedStrokes.length} ${
-            erasedStrokes.length === 1 ? 'stroke' : 'strokes'
-          }`,
-          1400
-        );
-        try {
-          await db.strokes.bulkDelete(Array.from(scribble.hitStrokeIds));
-        } catch (err) {
-          console.warn('Failed to persist scribble-erased strokes:', err);
-        }
-        return;
-      }
-    }
-
-    // Post-stroke Handwriting Beautification (Chaikin curve smoothing + entry/exit nib taper)
-    const finalPoints = beautifyCompletedStroke(
-      pts,
-      resolvedTool,
-      stylusSettingsRef.current
-    );
-
-    const newStroke: Stroke = {
-      id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      noteId,
-      points: finalPoints,
-      tool: resolvedTool,
-      color: currentColor,
-      size: strokeSize,
-      createdAt: Date.now(),
-    };
-
-    const updatedStrokes = [...strokesRef.current, newStroke];
-    strokesRef.current = updatedStrokes;
-    setStrokes(updatedStrokes);
-    setHistoryUndoStack((prev) => [...prev, { type: 'add', strokes: [newStroke] }]);
-    setHistoryRedoStack([]);
-
-    try {
-      await db.strokes.add(newStroke);
-    } catch (err) {
-      console.warn('Failed to save stroke:', err);
-    }
+    // Finalize ink stroke / snapped shape via unified fail-safe commit helper
+    await commitActiveInkStroke();
   };
 
   const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = activeCanvasRef.current || e.currentTarget;
-    if (canvas && canvas.hasPointerCapture(e.pointerId)) {
-      canvas.releasePointerCapture(e.pointerId);
-    }
+    safeReleasePointerCapture(canvas, e.pointerId);
 
     if (mousePanPointerIdRef.current === e.pointerId) {
       mousePanPointerIdRef.current = null;
@@ -2933,12 +3223,25 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       laserOverlayRef.current?.endPointer();
     }
     if (activeDrawPointerIdRef.current === e.pointerId) {
+      // Mobile browsers (Samsung Internet / Chrome) frequently fire pointercancel on S Pen lift or gesture preemption.
+      // Preserve & commit any accumulated ink/highlighter stroke (>= 1 point) or snapped shape instead of discarding it!
+      if (
+        (currentStrokeRef.current.length >= 1 || snappedShapeRef.current) &&
+        activeTool !== 'eraser' &&
+        activeTool !== 'lasso' &&
+        activeTool !== 'hidetape' &&
+        activeTool !== 'clipcard'
+      ) {
+        void commitActiveInkStroke();
+        return;
+      }
+
       cancelShapeHoldTimer();
       snappedShapeRef.current = null;
       isDrawingRef.current = false;
       activeDrawPointerIdRef.current = null;
       activeStrokePageRectRef.current = null;
-      currentPointsRef.current = [];
+      currentStrokeRef.current = [];
       tapeDragStartRef.current = null;
       lassoPathRef.current = [];
       lassoDragStartRef.current = null;
@@ -2969,7 +3272,27 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   };
 
-  const handlePointerLeave = () => {
+  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = activeCanvasRef.current || e.currentTarget;
+    // If pointer capture failed or isn't held on a mobile browser and the stylus leaves the canvas mid-stroke, commit safely
+    if (
+      isDrawingRef.current &&
+      activeDrawPointerIdRef.current === e.pointerId &&
+      !safeHasPointerCapture(canvas, e.pointerId) &&
+      (currentStrokeRef.current.length >= 1 || snappedShapeRef.current) &&
+      activeTool !== 'eraser' &&
+      activeTool !== 'lasso' &&
+      activeTool !== 'hidetape' &&
+      activeTool !== 'clipcard'
+    ) {
+      if (e.pointerId === activePenPointerIdRef.current) {
+        activePenPointerIdRef.current = null;
+        lastPenUpTimeRef.current = performance.now();
+      }
+      void commitActiveInkStroke();
+      return;
+    }
+
     if (!isDrawingRef.current && eraserCursorRef.current) {
       eraserCursorRef.current = null;
       drawActiveToolOverlay(cameraRef.current);
@@ -3495,6 +3818,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       setHistoryRedoStack([]);
       selectedStrokeIdsRef.current = new Set();
       setSelectedStrokeIds(new Set());
+      clearFallbackStrokes(noteId);
+      redrawAll([], cameraRef.current);
       try {
         await db.strokes.where('noteId').equals(noteId).delete();
         await persistHideTapeBoxes([]);
@@ -4034,16 +4359,22 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       {/* Drawing Canvas Area with touch-action: none for Stylus Ergonomics */}
       <div
         ref={canvasAreaRef}
-        className={`relative flex-1 w-full h-full overflow-hidden ${
+        className={`relative flex-1 w-full h-full overflow-hidden touch-none select-none ${
           canvasMode === 'paged' ? 'bg-zinc-950/90' : ''
         }`}
-        style={getPaperBackgroundStyle()}
+        style={{
+          ...getPaperBackgroundStyle(),
+          touchAction: 'none',
+          userSelect: 'none',
+          WebkitUserSelect: 'none',
+        }}
         onWheel={handleWheel}
       >
         {/* Static Base Canvas: paged sheets + committed saved strokes (never redrawn on pointermove) */}
         <canvas
           ref={canvasRef}
-          className="absolute inset-0 w-full h-full pointer-events-none"
+          className="absolute inset-0 w-full h-full pointer-events-none touch-none"
+          style={{ touchAction: 'none' }}
         />
 
         {/* Dedicated Top Active Canvas: low-latency desynchronized 2D context for live incremental ink */}
@@ -4054,14 +4385,18 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerCancel}
           onPointerLeave={handlePointerLeave}
-          className={`absolute inset-0 w-full h-full touch-none ${
+          className={`absolute inset-0 w-full h-full touch-none select-none ${
             activeTool === 'lasso'
               ? 'cursor-move'
               : activeTool === 'eraser'
               ? 'cursor-none'
               : 'cursor-crosshair'
           }`}
-          style={{ touchAction: 'none' }}
+          style={{
+            touchAction: 'none',
+            userSelect: 'none',
+            WebkitUserSelect: 'none',
+          }}
         />
 
         {/* Ephemeral Laser Pointer Canvas Overlay (strictly in-memory, requestAnimationFrame) */}

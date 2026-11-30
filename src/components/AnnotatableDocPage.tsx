@@ -415,8 +415,17 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     const rect = canvas.getBoundingClientRect();
     const x = (e.clientX - rect.left) / Math.max(0.1, zoom);
     const y = (e.clientY - rect.top) / Math.max(0.1, zoom);
-    const pressure = e.pointerType === 'pen' && e.pressure > 0 ? e.pressure : 0.5;
-    return { x, y, pressure, t: Date.now() };
+    const rawPressure = e.pressure;
+    const pressure =
+      e.pointerType === 'pen' && typeof rawPressure === 'number' && Number.isFinite(rawPressure) && rawPressure > 0
+        ? Math.min(1, Math.max(0.05, rawPressure))
+        : 0.5;
+    return {
+      x: Number.isFinite(x) ? x : 0,
+      y: Number.isFinite(y) ? y : 0,
+      pressure,
+      t: Date.now(),
+    };
   };
 
   const applyEraserAtPoint = (pt: StrokePoint) => {
@@ -453,7 +462,11 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     if (e.button !== 0 && e.pointerType === 'mouse') return;
 
     e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Mobile browsers (Samsung Internet / Chrome) may throw InvalidStateError/NotFoundError
+    }
     activePointerIdRef.current = e.pointerId;
     const pt = getLogicalPoint(e);
 
@@ -552,24 +565,40 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       return;
     }
 
-    const pts = currentPointsRef.current;
+    const pts = currentPointsRef.current.map((pt) => ({
+      x: Number.isFinite(pt.x) ? pt.x : 0,
+      y: Number.isFinite(pt.y) ? pt.y : 0,
+      pressure:
+        typeof pt.pressure === 'number' && Number.isFinite(pt.pressure) && pt.pressure > 0
+          ? pt.pressure
+          : 0.5,
+      t: Number.isFinite(pt.t) ? pt.t : Date.now(),
+    }));
     currentPointsRef.current = [];
     if (pts.length === 0) return;
+
+    if (pts.length === 1) {
+      pts.push({ ...pts[0], x: pts[0].x + 0.08, y: pts[0].y + 0.08, t: (pts[0].t ?? Date.now()) + 1 });
+    }
 
     const prev = strokesRef.current;
 
     // Optional Scribble-to-Erase gesture when enabled in Stylus Settings
     if (loadStylusSettings().scribbleToErase && prev.length > 0) {
-      const scribble = detectScribbleToErase(pts, prev);
-      if (scribble.isScribble && scribble.hitStrokeIds.size > 0) {
-        const next = prev.filter((s) => !scribble.hitStrokeIds.has(s.id));
-        setUndoStack((u) => [...u.slice(-24), prev]);
-        setRedoStack([]);
-        strokesRef.current = next;
-        setStrokes(next);
-        redrawInkCanvas(null);
-        void persistInk(next);
-        return;
+      try {
+        const scribble = detectScribbleToErase(pts, prev);
+        if (scribble.isScribble && scribble.hitStrokeIds.size > 0) {
+          const next = prev.filter((s) => !scribble.hitStrokeIds.has(s.id));
+          setUndoStack((u) => [...u.slice(-24), prev]);
+          setRedoStack([]);
+          strokesRef.current = next;
+          redrawInkCanvas(null);
+          setStrokes(next);
+          void persistInk(next);
+          return;
+        }
+      } catch {
+        // Ignore scribble check errors and commit stroke normally
       }
     }
 
@@ -584,11 +613,25 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     };
 
     const next = [...prev, committed];
+    strokesRef.current = next;
+    redrawInkCanvas(null);
     setUndoStack((u) => [...u.slice(-24), prev]);
     setRedoStack([]);
-    strokesRef.current = next;
     setStrokes(next);
     void persistInk(next);
+  };
+
+  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) return;
+    let captured = false;
+    try {
+      captured = e.currentTarget.hasPointerCapture(e.pointerId);
+    } catch {
+      captured = false;
+    }
+    if (!captured) {
+      handlePointerUp(e);
+    }
   };
 
   // Capture cropped PNG snapshot of the selected region (PDF canvas + stylus ink, or EPUB ink + excerpt)
@@ -753,6 +796,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
+          onPointerLeave={handlePointerLeave}
           style={{
             width: `${cssWidth}px`,
             height: `${cssHeight}px`,
@@ -760,6 +804,8 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
               activeTool === 'scroll' || (stylusOnly && activeTool !== 'clipcard')
                 ? 'pan-x pan-y'
                 : 'none',
+            userSelect: 'none',
+            WebkitUserSelect: 'none',
             pointerEvents: activeTool === 'scroll' ? 'none' : 'auto',
           }}
           className={`absolute inset-0 z-10 ${
