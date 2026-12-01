@@ -122,8 +122,13 @@ import {
 import { saveDataUrlToDevice } from '../utils/nativeBridge';
 import {
   HideTapeOverlay,
+  type DraftTapePreview,
   type HideTapeInteractionMode,
 } from '../components/HideTapeOverlay';
+import {
+  TapeToolPopover,
+  type TapeToolConfig,
+} from '../components/TapeToolPopover';
 import { ColorWheelPicker, type ColorTargetGroup } from '../components/ColorWheelPicker';
 import { PaperThemeSelector } from '../components/PaperThemeSelector';
 import {
@@ -210,6 +215,40 @@ const LS_INK_COLOR = 'studyfey_ink_color';
 const LS_HIGHLIGHTER_COLOR = 'studyfey_highlighter_color';
 const LS_INK_SWATCHES = 'studyfey_ink_swatches';
 const LS_HIGHLIGHTER_SWATCHES = 'studyfey_highlighter_swatches';
+const LS_TAPE_CONFIG = 'studyfey_tape_config';
+
+const DEFAULT_TAPE_CONFIG: TapeToolConfig = {
+  shape: 'strip',
+  pattern: 'stripes',
+  color: '#F59E0B',
+  thickness: 28,
+};
+
+function loadTapeConfig(): TapeToolConfig {
+  if (typeof localStorage === 'undefined') return DEFAULT_TAPE_CONFIG;
+  try {
+    const raw = localStorage.getItem(LS_TAPE_CONFIG);
+    if (!raw) return DEFAULT_TAPE_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<TapeToolConfig>;
+    return {
+      shape: parsed.shape === 'box' ? 'box' : 'strip',
+      pattern:
+        parsed.pattern === 'solid' ||
+        parsed.pattern === 'stripes' ||
+        parsed.pattern === 'dots' ||
+        parsed.pattern === 'grid'
+          ? parsed.pattern
+          : 'stripes',
+      color: typeof parsed.color === 'string' && parsed.color ? parsed.color : '#F59E0B',
+      thickness:
+        typeof parsed.thickness === 'number' && parsed.thickness >= 16 && parsed.thickness <= 64
+          ? parsed.thickness
+          : 28,
+    };
+  } catch {
+    return DEFAULT_TAPE_CONFIG;
+  }
+}
 
 function loadSavedSwatches(key: string, fallback: string[]): string[] {
   if (typeof localStorage === 'undefined') return fallback;
@@ -347,18 +386,22 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   onCreateFlashcard,
   jumpHighlightRef,
 }) => {
-  // Dual-layer canvas stack:
+  // 3-layer GPU canvas stack (zero CPU getImageData/putImageData readbacks):
   // 1) Bottom committed layer: static paged sheets + finished strokes (NEVER redrawn on pointermove)
-  // 2) Top live layer: low-latency desynchronized 2D context drawing ONLY incremental segments synchronously in pointermove
+  // 2) Middle live stroke layer: incremental real segments drawn synchronously in pointermove
+  // 3) Top predicted tip layer: ephemeral 1-frame lookahead tip cleared via tight dirty rect
   const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const predictedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const predictedCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const isDesynchronizedRef = useRef<boolean>(false);
   const lastDrawnIndexRef = useRef<number>(0);
-  const predictedSnapshotRef = useRef<{
+  const predictedDirtyRectRef = useRef<{
     x: number;
     y: number;
-    imageData: ImageData;
+    w: number;
+    h: number;
   } | null>(null);
   const highlighterDirtyRectRef = useRef<{
     x: number;
@@ -366,6 +409,22 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     w: number;
     h: number;
   } | null>(null);
+
+  // Local fallback paper background when parent doesn't supply onChangePageBackground (e.g., Feynman scratchpad)
+  const [localPageBg, setLocalPageBg] = useState<NotePageBackground>(pageBackground);
+  useEffect(() => {
+    setLocalPageBg(pageBackground);
+  }, [pageBackground]);
+  const effectivePageBackground: NotePageBackground = onChangePageBackground
+    ? pageBackground
+    : localPageBg;
+  const handlePaperBackgroundChange = useCallback(
+    (bg: NotePageBackground) => {
+      setLocalPageBg(bg);
+      onChangePageBackground?.(bg);
+    },
+    [onChangePageBackground]
+  );
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasAreaRef = useRef<HTMLDivElement | null>(null);
@@ -389,12 +448,16 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   const [eraserSize, setEraserSize] = useState<number>(() => loadEraserSize());
   const eraserSizeRef = useRef<number>(eraserSize);
   const [isEraserPopoverOpen, setIsEraserPopoverOpen] = useState<boolean>(false);
+  const [tapeConfig, setTapeConfig] = useState<TapeToolConfig>(() => loadTapeConfig());
+  const tapeConfigRef = useRef<TapeToolConfig>(tapeConfig);
+  const [isTapePopoverOpen, setIsTapePopoverOpen] = useState<boolean>(false);
   const lastWritingToolRef = useRef<'ballpoint' | 'fountain' | 'pencil'>('ballpoint');
 
-  // Strict Stylus-Only Mode (Palm Rejection) — enabled by default & auto-enabled on stylus detection
+  // Stylus-Only Palm Rejection: defaults to false on web/mouse/touch until user enables it
+  // OR a hardware stylus (`pointerType === 'pen'`) is automatically detected!
   const [stylusOnlyMode, setStylusOnlyMode] = useState<boolean>(() => {
-    if (typeof localStorage === 'undefined') return true;
-    return localStorage.getItem(LS_STYLUS_ONLY) !== 'false';
+    if (typeof localStorage === 'undefined') return false;
+    return localStorage.getItem(LS_STYLUS_ONLY) === 'true';
   });
   const stylusOnlyModeRef = useRef<boolean>(stylusOnlyMode);
   const lastPenUpTimeRef = useRef<number>(0);
@@ -485,12 +548,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         : null;
     return saved === 'peek' ? 'peek' : 'toggle';
   });
-  const [draftTapeBox, setDraftTapeBox] = useState<{
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  } | null>(null);
+  const [draftTapeBox, setDraftTapeBox] = useState<DraftTapePreview | null>(null);
 
   // Clip-Region-to-Flashcard selection box & jump-back highlight state
   const [clipCardBox, setClipCardBox] = useState<FlashcardBoundingBox | null>(null);
@@ -549,6 +607,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   useEffect(() => {
     stylusOnlyModeRef.current = stylusOnlyMode;
   }, [stylusOnlyMode]);
+
+  useEffect(() => {
+    tapeConfigRef.current = tapeConfig;
+  }, [tapeConfig]);
 
   const showCanvasToast = useCallback((message: string, durationMs = 1800) => {
     setAutoPageToast(message);
@@ -610,7 +672,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     };
     const syncStylusOnlySetting = () => {
       if (typeof localStorage === 'undefined') return;
-      const next = localStorage.getItem(LS_STYLUS_ONLY) !== 'false';
+      const next = localStorage.getItem(LS_STYLUS_ONLY) === 'true';
       stylusOnlyModeRef.current = next;
       setStylusOnlyMode(next);
     };
@@ -654,6 +716,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       setIsEraserPopoverOpen(false);
       eraserCursorRef.current = null;
     }
+    if (activeTool !== 'hidetape') {
+      setIsTapePopoverOpen(false);
+    }
   }, [activeTool]);
 
   // Capture any world-coordinate box (from Lasso or Clip Region tool) into a crisp PNG Flashcard draft
@@ -680,7 +745,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       let imageDataUrl: string | undefined;
 
       if (ctx) {
-        const themeDef = getPaperThemeDefinition(pageBackground);
+        const themeDef = getPaperThemeDefinition(effectivePageBackground);
         ctx.fillStyle = themeDef.fill;
         ctx.fillRect(0, 0, outW, outH);
 
@@ -703,7 +768,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         for (const s of [...highlighters, ...inks]) {
           const sBox = getStrokeBoundingBox(s);
           if (!intersectsBoundingBox(sBox, viewBox)) continue;
-          const displayColor = resolveInkColorForPaper(s.color, pageBackground, autoInvertInk, s.tool);
+          const displayColor = resolveInkColorForPaper(s.color, effectivePageBackground, autoInvertInk, s.tool);
           renderSingleStroke(
             ctx,
             displayColor === s.color ? s : { ...s, color: displayColor },
@@ -736,7 +801,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     },
     [
       onCreateFlashcard,
-      pageBackground,
+      effectivePageBackground,
       autoInvertInk,
       canvasMode,
       pageSize,
@@ -859,13 +924,23 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   const clearActiveLayer = useCallback(() => {
     canvasAreaRef.current?.classList.remove('stylus-active-drawing');
     const liveCanvas = liveCanvasRef.current;
-    const activeCtx = activeCtxRef.current;
+    const activeCtx =
+      activeCtxRef.current || (liveCanvas ? initLowLatencyContext(liveCanvas).ctx : null);
     if (liveCanvas && activeCtx) {
+      activeCtxRef.current = activeCtx;
       activeCtx.setTransform(1, 0, 0, 1, 0, 0);
       activeCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
     }
+    const predCanvas = predictedCanvasRef.current;
+    const predCtx =
+      predictedCtxRef.current || (predCanvas ? initLowLatencyContext(predCanvas).ctx : null);
+    if (predCanvas && predCtx) {
+      predictedCtxRef.current = predCtx;
+      predCtx.setTransform(1, 0, 0, 1, 0, 0);
+      predCtx.clearRect(0, 0, predCanvas.width, predCanvas.height);
+    }
     lastDrawnIndexRef.current = 0;
-    predictedSnapshotRef.current = null;
+    predictedDirtyRectRef.current = null;
     highlighterDirtyRectRef.current = null;
   }, []);
 
@@ -939,7 +1014,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         return { x: 0, y: 0, zoom: 1 };
       }
       const area = canvasAreaRef.current || containerRef.current;
-      const viewWidth = area ? area.clientWidth : 900;
+      const viewWidth = area?.clientWidth || 900;
       const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
       const padding = 48;
       const fitZoom = Math.min(1, Math.max(0.45, (viewWidth - padding) / dim.width));
@@ -1028,7 +1103,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     ) => {
       if (canvasMode !== 'paged') return;
 
-      const palette = getPaperThemeDefinition(pageBackground);
+      const palette = getPaperThemeDefinition(effectivePageBackground);
       const viewBounds = getViewportBounds(viewWidth, viewHeight, cam);
       const mode = notesNavModeRef.current;
       const indices =
@@ -1130,7 +1205,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       ctx.restore();
     },
-    [canvasMode, pageBackground, pageSize, paperType, safePageCount, notesNavMode, floatingPageIndex]
+    [canvasMode, effectivePageBackground, pageSize, paperType, safePageCount, notesNavMode, floatingPageIndex]
   );
 
   // Apply a clipping path covering all visible pages in 'paged' mode so ink NEVER bleeds outside page edges
@@ -1324,7 +1399,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         } else {
           const displayColor = resolveInkColorForPaper(
             renderTarget.color,
-            pageBackground,
+            effectivePageBackground,
             autoInvertInk,
             renderTarget.tool
           );
@@ -1361,7 +1436,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       safePageCount,
       notesNavMode,
       floatingPageIndex,
-      pageBackground,
+      effectivePageBackground,
       autoInvertInk,
       stylusSettings,
     ]
@@ -1370,10 +1445,14 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   // Render ephemeral lasso loop & dual-eraser live radius cursor ring on top live canvas without touching committed canvas
   const drawActiveToolOverlay = useCallback((cam: CameraState) => {
     const activeCanvas = liveCanvasRef.current;
-    const activeCtx = activeCtxRef.current;
-    if (!activeCanvas || !activeCtx || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
+    if (!activeCanvas || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
       return;
     }
+    if (!activeCtxRef.current) {
+      activeCtxRef.current = initLowLatencyContext(activeCanvas).ctx;
+    }
+    const activeCtx = activeCtxRef.current;
+    if (!activeCtx) return;
     const dpr = window.devicePixelRatio || 1;
     activeCtx.setTransform(1, 0, 0, 1, 0, 0);
     activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
@@ -1447,13 +1526,21 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     activeCtx.restore();
   }, []);
 
-  // Zero-trailing-gap synchronous incremental renderer on the dedicated desynchronized top live canvas.
-  // Invoked directly inside pointerdown/pointermove (NO rAF deferral, NO full-canvas clearRect mid-stroke).
+  // Zero-trailing-gap synchronous incremental renderer on the live canvas + ephemeral predicted-tip canvas.
+  // Invoked directly inside pointerdown/pointermove (NO rAF deferral, NO full-canvas clearRect, NO GPU readbacks).
   const renderIncrementalActiveStroke = useCallback(
     (cam: CameraState, predictedWorldPts: StrokePoint[] = []) => {
       const activeCanvas = liveCanvasRef.current;
+      if (!activeCanvas || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
+        return;
+      }
+      if (!activeCtxRef.current) {
+        const res = initLowLatencyContext(activeCanvas);
+        activeCtxRef.current = res.ctx;
+        isDesynchronizedRef.current = res.isDesynchronized;
+      }
       const activeCtx = activeCtxRef.current;
-      if (!activeCanvas || !activeCtx || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
+      if (!activeCtx) {
         return;
       }
 
@@ -1549,26 +1636,27 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         return;
       }
 
-      // 1. Cleanly restore ONLY the tight bounding-box pixel snapshot from the previous ephemeral/predicted tip
-      const prevSnap = predictedSnapshotRef.current;
-      if (prevSnap) {
-        activeCtx.setTransform(1, 0, 0, 1, 0, 0);
-        try {
-          activeCtx.putImageData(prevSnap.imageData, prevSnap.x, prevSnap.y);
-        } catch {
-          // Ignore if canvas resized between pointer events
-        }
-        predictedSnapshotRef.current = null;
+      // 1. Clear ONLY the tight dirty rect from the previous ephemeral predicted tip on predictedCanvasRef (zero CPU readback)
+      const predCanvas = predictedCanvasRef.current;
+      if (predCanvas && !predictedCtxRef.current) {
+        predictedCtxRef.current = initLowLatencyContext(predCanvas).ctx;
+      }
+      const predCtx = predictedCtxRef.current;
+      const prevDirty = predictedDirtyRectRef.current;
+      if (predCtx && prevDirty) {
+        predCtx.setTransform(1, 0, 0, 1, 0, 0);
+        predCtx.clearRect(prevDirty.x, prevDirty.y, prevDirty.w, prevDirty.h);
+        predictedDirtyRectRef.current = null;
       }
 
       const liveColor = resolveInkColorForPaper(
         currentColor,
-        pageBackground,
+        effectivePageBackground,
         autoInvertInk,
         tool
       );
 
-      // 2. Draw ONLY newly arrived real coalesced segment(s) in O(1) directly onto the desynchronized live canvas
+      // 2. Draw ONLY newly arrived real coalesced segment(s) in O(1) directly onto the live canvas
       if (pts.length === 1 && lastDrawnIndexRef.current === 0) {
         activeCtx.save();
         applyPagedClipIfNeeded(activeCtx, dpr, cam);
@@ -1610,9 +1698,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         }
       }
 
-      // 3. Snapshot tight bounding box around the tip & draw the final real half-segment + OS predicted lookahead
-      //    so ink stays physically glued to the stylus tip with zero doubling or thickening on next pointermove.
-      if (pts.length >= 2 || predictedWorldPts.length > 0) {
+      // 3. Draw the final real half-segment + OS predicted lookahead on the dedicated ephemeral predictedCanvasRef
+      //    so ink stays physically glued to the stylus tip with zero doubling and zero getImageData stalls.
+      if (predCanvas && predCtx && (pts.length >= 2 || predictedWorldPts.length > 0)) {
         const lastReal = pts[pts.length - 1];
         const prevReal = pts.length >= 2 ? pts[pts.length - 2] : lastReal;
         const anchorX = (prevReal.x + lastReal.x) * 0.5;
@@ -1634,32 +1722,20 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         const rx = Math.max(0, Math.floor((minX * cam.zoom + effCamX) * dpr) - padPx);
         const ry = Math.max(0, Math.floor((minY * cam.zoom + effCamY) * dpr) - padPx);
         const rx2 = Math.min(
-          activeCanvas.width,
+          predCanvas.width,
           Math.ceil((maxX * cam.zoom + effCamX) * dpr) + padPx
         );
         const ry2 = Math.min(
-          activeCanvas.height,
+          predCanvas.height,
           Math.ceil((maxY * cam.zoom + effCamY) * dpr) + padPx
         );
-        const rw = rx2 - rx;
-        const rh = ry2 - ry;
-
-        if (rw > 0 && rh > 0) {
-          activeCtx.setTransform(1, 0, 0, 1, 0, 0);
-          try {
-            predictedSnapshotRef.current = {
-              x: rx,
-              y: ry,
-              imageData: activeCtx.getImageData(rx, ry, rw, rh),
-            };
-          } catch {
-            predictedSnapshotRef.current = null;
-          }
+        if (rx2 > rx && ry2 > ry) {
+          predictedDirtyRectRef.current = { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry };
         }
 
-        activeCtx.save();
-        applyPagedClipIfNeeded(activeCtx, dpr, cam);
-        activeCtx.setTransform(
+        predCtx.save();
+        applyPagedClipIfNeeded(predCtx, dpr, cam);
+        predCtx.setTransform(
           dpr * cam.zoom,
           0,
           0,
@@ -1668,7 +1744,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           effCamY * dpr
         );
         renderPredictedStrokeTip(
-          activeCtx,
+          predCtx,
           pts,
           predictedWorldPts,
           tool,
@@ -1676,14 +1752,14 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           strokeSize,
           settings
         );
-        activeCtx.restore();
+        predCtx.restore();
       }
     },
     [
       activeTool,
       currentColor,
       strokeSize,
-      pageBackground,
+      effectivePageBackground,
       autoInvertInk,
       applyPagedClipIfNeeded,
     ]
@@ -1693,9 +1769,21 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   const renderSnappedShapePreview = useCallback(
     (shape: SnappedShape, tool: StrokeTool, cam: CameraState) => {
       const activeCanvas = liveCanvasRef.current;
-      const activeCtx = activeCtxRef.current;
-      if (!activeCanvas || !activeCtx || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
+      if (!activeCanvas || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
         return;
+      }
+      if (!activeCtxRef.current) {
+        activeCtxRef.current = initLowLatencyContext(activeCanvas).ctx;
+      }
+      const activeCtx = activeCtxRef.current;
+      if (!activeCtx) return;
+
+      const predCanvas = predictedCanvasRef.current;
+      const predCtx = predictedCtxRef.current;
+      if (predCanvas && predCtx) {
+        predCtx.setTransform(1, 0, 0, 1, 0, 0);
+        predCtx.clearRect(0, 0, predCanvas.width, predCanvas.height);
+        predictedDirtyRectRef.current = null;
       }
 
       const dpr = window.devicePixelRatio || 1;
@@ -1704,7 +1792,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       const previewPts = generateShapePoints(shape, strokeSize, 0.5);
       const rawColor = tool === 'highlighter' ? highlighterColor : inkColor;
-      const liveColor = resolveInkColorForPaper(rawColor, pageBackground, autoInvertInk, tool);
+      const liveColor = resolveInkColorForPaper(rawColor, effectivePageBackground, autoInvertInk, tool);
 
       const shapeOff = activeStrokePageOffsetRef.current;
       activeCtx.save();
@@ -1747,7 +1835,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       strokeSize,
       highlighterColor,
       inkColor,
-      pageBackground,
+      effectivePageBackground,
       autoInvertInk,
       applyPagedClipIfNeeded,
     ]
@@ -1791,7 +1879,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
         snappedShapeRef.current = detected;
         snappedShapeToolRef.current = tool;
-        predictedSnapshotRef.current = null;
+        predictedDirtyRectRef.current = null;
         highlighterDirtyRectRef.current = null;
         renderSnappedShapePreview(detected, tool, cameraRef.current);
         showCanvasToast(`Snapped: ${getShapeLabel(detected)} · Drag to adjust`, 2100);
@@ -1800,10 +1888,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     [renderSnappedShapePreview, showCanvasToast]
   );
 
-  // Adjust both bottom committed canvas and dedicated low-latency top live canvas sizes to container
+  // Adjust committed, live, and predicted-tip canvas sizes to container
   const resizeCanvas = useCallback(() => {
     const canvas = committedCanvasRef.current;
     const activeCanvas = liveCanvasRef.current;
+    const predCanvas = predictedCanvasRef.current;
     const area = canvasAreaRef.current || containerRef.current;
     if (!canvas || !area) return;
 
@@ -1839,6 +1928,24 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       }
     }
 
+    if (predCanvas) {
+      const predChanged = predCanvas.width !== pixelW || predCanvas.height !== pixelH;
+      if (predChanged) {
+        predCanvas.style.width = `${rect.width}px`;
+        predCanvas.style.height = `${rect.height}px`;
+        predCanvas.width = pixelW;
+        predCanvas.height = pixelH;
+      }
+      if (!predictedCtxRef.current) {
+        predictedCtxRef.current = initLowLatencyContext(predCanvas).ctx;
+      }
+      if (predChanged && !isDrawingRef.current) {
+        predictedCtxRef.current?.setTransform(1, 0, 0, 1, 0, 0);
+        predictedCtxRef.current?.clearRect(0, 0, predCanvas.width, predCanvas.height);
+        predictedDirtyRectRef.current = null;
+      }
+    }
+
     if (centerLockZoomRef.current && !(canvasMode === 'paged' && notesNavModeRef.current === 'horizontal')) {
       const pageWidth = getReferencePageWidth(canvasMode, pageSize, rect.width);
       const recentered = applyCenterLockToCamera(cameraRef.current, {
@@ -1849,7 +1956,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       cameraRef.current = recentered;
       setCamera(recentered);
       redrawAll(strokesRef.current, recentered);
-    } else if (baseChanged || strokesRef.current.length > 0) {
+    } else if (baseChanged || canvasMode === 'paged' || strokesRef.current.length > 0) {
       redrawAll(strokesRef.current, cameraRef.current);
     }
   }, [canvasMode, pageSize, redrawAll, clearActiveLayer]);
@@ -2264,9 +2371,12 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       activePenPointerIdRef.current = e.pointerId;
     }
 
-    // Close eraser popover automatically when beginning to draw or erase on canvas
+    // Close eraser or tape popovers automatically when beginning to draw or erase on canvas
     if (isEraserPopoverOpen) {
       setIsEraserPopoverOpen(false);
+    }
+    if (isTapePopoverOpen) {
+      setIsTapePopoverOpen(false);
     }
 
     const rect = canvas.getBoundingClientRect();
@@ -2376,12 +2486,25 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // 9. Hide Tape Box Drag
+    // 9. Starnote-Style Masking Tape Strip / Box Drag
     if (activeTool === 'hidetape') {
       isDrawingRef.current = true;
       activeDrawPointerIdRef.current = e.pointerId;
       tapeDragStartRef.current = { x: world.x, y: world.y };
-      setDraftTapeBox({ x: world.x, y: world.y, width: 0, height: 0 });
+      const cfg = tapeConfigRef.current;
+      setDraftTapeBox({
+        shape: cfg.shape,
+        x: world.x,
+        y: world.y,
+        width: 0,
+        height: 0,
+        startX: world.x,
+        startY: world.y,
+        endX: world.x,
+        endY: world.y,
+        thickness: cfg.thickness,
+        pattern: cfg.pattern,
+      });
       return;
     }
 
@@ -2617,7 +2740,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // Hide Tape drag preview (clamped inside active page when paged)
+    // Starnote-Style Masking Tape drag preview (auto-straightens strips within ±12° of horizontal/vertical)
     if (activeTool === 'hidetape' && tapeDragStartRef.current) {
       const rawVis = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
       const rawWorld = { x: rawVis.x - activePageOff.dx, y: rawVis.y - activePageOff.dy };
@@ -2626,12 +2749,47 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           ? clampPointToRect(rawWorld.x, rawWorld.y, activeStrokePageRectRef.current)
           : rawWorld;
       const start = tapeDragStartRef.current;
-      setDraftTapeBox({
-        x: Math.min(start.x, world.x),
-        y: Math.min(start.y, world.y),
-        width: Math.abs(world.x - start.x),
-        height: Math.abs(world.y - start.y),
-      });
+      const cfg = tapeConfigRef.current;
+
+      if (cfg.shape === 'strip') {
+        let endX = world.x;
+        let endY = world.y;
+        const dx = endX - start.x;
+        const dy = endY - start.y;
+        const len = Math.hypot(dx, dy);
+        if (len > 10) {
+          const angle = Math.abs(Math.atan2(dy, dx));
+          const snapRad = (12 * Math.PI) / 180;
+          if (angle < snapRad || Math.abs(angle - Math.PI) < snapRad) {
+            endY = start.y;
+          } else if (Math.abs(angle - Math.PI / 2) < snapRad) {
+            endX = start.x;
+          }
+        }
+        const halfT = cfg.thickness / 2;
+        setDraftTapeBox({
+          shape: 'strip',
+          x: Math.min(start.x, endX) - halfT,
+          y: Math.min(start.y, endY) - halfT,
+          width: Math.abs(endX - start.x) + cfg.thickness,
+          height: Math.abs(endY - start.y) + cfg.thickness,
+          startX: start.x,
+          startY: start.y,
+          endX,
+          endY,
+          thickness: cfg.thickness,
+          pattern: cfg.pattern,
+        });
+      } else {
+        setDraftTapeBox({
+          shape: 'box',
+          x: Math.min(start.x, world.x),
+          y: Math.min(start.y, world.y),
+          width: Math.abs(world.x - start.x),
+          height: Math.abs(world.y - start.y),
+          pattern: cfg.pattern,
+        });
+      }
       return;
     }
 
@@ -3222,27 +3380,59 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // Finalize Hide Tape box
+    // Finalize Starnote-style Masking Tape strip or box
     if (activeTool === 'hidetape' && tapeDragStartRef.current) {
       cancelShapeHoldTimer();
       isDrawingRef.current = false;
       activeDrawPointerIdRef.current = null;
       activeStrokePageRectRef.current = null;
       tapeDragStartRef.current = null;
-      const box = draftTapeBox;
+      const draft = draftTapeBox;
       setDraftTapeBox(null);
+      const cfg = tapeConfigRef.current;
 
-      if (box && box.width >= 12 && box.height >= 12) {
-        const newBox: HideTapeRegion = {
-          id: `tape-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          x: Math.round(box.x),
-          y: Math.round(box.y),
-          width: Math.round(box.width),
-          height: Math.round(box.height),
-          color: inkColor,
-          revealed: false,
-        };
-        await persistHideTapeBoxes([...hideTapeBoxes, newBox]);
+      if (draft) {
+        if (
+          draft.shape === 'strip' &&
+          typeof draft.startX === 'number' &&
+          typeof draft.startY === 'number' &&
+          typeof draft.endX === 'number' &&
+          typeof draft.endY === 'number'
+        ) {
+          const stripLen = Math.hypot(draft.endX - draft.startX, draft.endY - draft.startY);
+          if (stripLen >= 16) {
+            const newStrip: HideTapeRegion = {
+              id: `tape-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              shape: 'strip',
+              x: Math.round(draft.x),
+              y: Math.round(draft.y),
+              width: Math.round(Math.max(draft.width, cfg.thickness)),
+              height: Math.round(Math.max(draft.height, cfg.thickness)),
+              startX: Math.round(draft.startX),
+              startY: Math.round(draft.startY),
+              endX: Math.round(draft.endX),
+              endY: Math.round(draft.endY),
+              thickness: cfg.thickness,
+              pattern: cfg.pattern,
+              color: cfg.color,
+              revealed: false,
+            };
+            await persistHideTapeBoxes([...hideTapeBoxes, newStrip]);
+          }
+        } else if (draft.width >= 12 && draft.height >= 12) {
+          const newBox: HideTapeRegion = {
+            id: `tape-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            shape: 'box',
+            x: Math.round(draft.x),
+            y: Math.round(draft.y),
+            width: Math.round(draft.width),
+            height: Math.round(draft.height),
+            pattern: cfg.pattern,
+            color: cfg.color,
+            revealed: false,
+          };
+          await persistHideTapeBoxes([...hideTapeBoxes, newBox]);
+        }
       }
       return;
     }
@@ -3569,6 +3759,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     if (tool !== 'eraser') {
       setIsEraserPopoverOpen(false);
     }
+    if (tool !== 'hidetape') {
+      setIsTapePopoverOpen(false);
+    }
     if (tool !== 'lasso' && selectedStrokeIdsRef.current.size > 0) {
       selectedStrokeIdsRef.current = new Set();
       setSelectedStrokeIds(new Set());
@@ -3585,6 +3778,30 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       selectTool('eraser');
       setIsEraserPopoverOpen(false);
     }
+  };
+
+  const handleTapeButtonClick = () => {
+    if (activeTool === 'hidetape') {
+      setIsTapePopoverOpen((prev) => !prev);
+    } else {
+      selectTool('hidetape');
+      setIsTapePopoverOpen(true);
+    }
+  };
+
+  const handleUpdateTapeConfig = (patch: Partial<TapeToolConfig>) => {
+    setTapeConfig((prev) => {
+      const next = { ...prev, ...patch };
+      tapeConfigRef.current = next;
+      if (typeof localStorage !== 'undefined') {
+        try {
+          localStorage.setItem(LS_TAPE_CONFIG, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+      }
+      return next;
+    });
   };
 
   const handleSelectEraserMode = (mode: DualEraserMode) => {
@@ -3886,10 +4103,73 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   };
 
   const handleExportPNG = () => {
-    const canvas = committedCanvasRef.current;
-    if (!canvas) return;
-    const url = canvas.toDataURL('image/png');
-    void saveDataUrlToDevice(url, `studyfey-note-${noteId}.png`);
+    const committed = committedCanvasRef.current;
+    if (!committed || committed.width <= 0 || committed.height <= 0) return;
+
+    const out = document.createElement('canvas');
+    out.width = committed.width;
+    out.height = committed.height;
+    const ctx = out.getContext('2d');
+    if (!ctx) return;
+
+    const theme = getPaperThemeDefinition(effectivePageBackground);
+    ctx.fillStyle = canvasMode === 'paged' ? '#09090b' : theme.fill;
+    ctx.fillRect(0, 0, out.width, out.height);
+
+    // Paint infinite-canvas paper ruling so PNG matches screen appearance
+    if (canvasMode !== 'paged' && paperType !== 'blank') {
+      const dpr = window.devicePixelRatio || 1;
+      const cam = cameraRef.current;
+      ctx.save();
+      ctx.strokeStyle = theme.line;
+      ctx.fillStyle = theme.dot;
+      ctx.lineWidth = Math.max(1, dpr);
+      if (paperType === 'grid') {
+        const step = Math.max(8, 24 * cam.zoom * dpr);
+        const offX = ((cam.x * dpr) % step + step) % step;
+        const offY = ((cam.y * dpr) % step + step) % step;
+        ctx.beginPath();
+        for (let x = offX; x < out.width; x += step) {
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, out.height);
+        }
+        for (let y = offY; y < out.height; y += step) {
+          ctx.moveTo(0, y);
+          ctx.lineTo(out.width, y);
+        }
+        ctx.stroke();
+      } else if (paperType === 'lined') {
+        const step = Math.max(10, 28 * cam.zoom * dpr);
+        const offY = ((cam.y * dpr) % step + step) % step;
+        ctx.beginPath();
+        for (let y = offY; y < out.height; y += step) {
+          ctx.moveTo(0, y);
+          ctx.lineTo(out.width, y);
+        }
+        ctx.stroke();
+      } else if (paperType === 'dotted') {
+        const step = Math.max(10, 24 * cam.zoom * dpr);
+        const offX = ((cam.x * dpr) % step + step) % step;
+        const offY = ((cam.y * dpr) % step + step) % step;
+        for (let y = offY; y < out.height; y += step) {
+          for (let x = offX; x < out.width; x += step) {
+            ctx.beginPath();
+            ctx.arc(x, y, 1.3 * dpr, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    ctx.drawImage(committed, 0, 0);
+    const url = out.toDataURL('image/png');
+    const safeName = (noteTitle || `studyfey-note-${noteId}`)
+      .trim()
+      .replace(/[^a-z0-9_\-\s]/gi, '')
+      .replace(/\s+/g, '_')
+      .toLowerCase();
+    void saveDataUrlToDevice(url, `${safeName || `studyfey-note-${noteId}`}.png`);
   };
 
   // Hide Tape box actions
@@ -3920,13 +4200,25 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     persistHideTapeBoxes(next);
   };
 
-  const handleToggleHideTapeMode = () => {
-    const nextMode: HideTapeInteractionMode =
-      hideTapeMode === 'peek' ? 'toggle' : 'peek';
+  const handleHideAllTapes = () => {
+    if (hideTapeBoxes.length === 0) return;
+    persistHideTapeBoxes(hideTapeBoxes.map((b) => ({ ...b, revealed: false })));
+  };
+
+  const handleRevealAllTapes = () => {
+    if (hideTapeBoxes.length === 0) return;
+    persistHideTapeBoxes(hideTapeBoxes.map((b) => ({ ...b, revealed: true })));
+  };
+
+  const handleSetHideTapeMode = (nextMode: HideTapeInteractionMode) => {
     setHideTapeMode(nextMode);
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('studyfey_hidetape_mode', nextMode);
     }
+  };
+
+  const handleToggleHideTapeMode = () => {
+    handleSetHideTapeMode(hideTapeMode === 'peek' ? 'toggle' : 'peek');
   };
 
   // Dynamic paper background aligned with camera pan & zoom (Infinite mode uses independent per-note paper theme)
@@ -3934,7 +4226,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     if (canvasMode === 'paged') {
       return {};
     }
-    const theme = getPaperThemeDefinition(pageBackground);
+    const theme = getPaperThemeDefinition(effectivePageBackground);
     const baseStyle: React.CSSProperties = {
       backgroundColor: theme.fill,
     };
@@ -3975,14 +4267,14 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
   return (
     <div className="flex flex-col h-full w-full select-none" ref={containerRef}>
-      {/* Stylus Toolbar (solid surface, no backdrop-blur recompositing penalty) */}
-      <div className="flex flex-wrap items-center justify-between gap-2 p-2 bg-oled-card border-b border-oled-border z-20">
-        {/* 4 Distinct Writing Tools + Eraser + Hide Tape + Stylus Only Mode */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border">
+      {/* Stylus Toolbar: horizontally scrollable pill strip on compact phones (< 640px), multi-group wrapping on tablets/desktops */}
+      <div className="flex flex-nowrap sm:flex-wrap items-center justify-start sm:justify-between gap-1.5 sm:gap-2 p-1.5 sm:p-2 bg-oled-card border-b border-oled-border z-20 overflow-x-auto sm:overflow-visible no-scrollbar">
+        {/* 4 Distinct Writing Tools + Eraser + Tape + Stylus Only Mode */}
+        <div className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border shrink-0">
             <button
               onClick={() => selectTool('ballpoint')}
-              className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
+              className={`flex items-center justify-center gap-1 px-2 py-1.5 min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 rounded-lg text-xs font-medium transition ${
                 activeTool === 'ballpoint'
                   ? 'bg-brand-500 text-white shadow'
                   : 'text-oled-muted hover:text-white'
@@ -3995,7 +4287,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             </button>
             <button
               onClick={() => selectTool('fountain')}
-              className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
+              className={`flex items-center justify-center gap-1 px-2 py-1.5 min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 rounded-lg text-xs font-medium transition ${
                 activeTool === 'fountain'
                   ? 'bg-brand-500 text-white shadow'
                   : 'text-oled-muted hover:text-white'
@@ -4008,7 +4300,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             </button>
             <button
               onClick={() => selectTool('pencil')}
-              className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
+              className={`flex items-center justify-center gap-1 px-2 py-1.5 min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 rounded-lg text-xs font-medium transition ${
                 activeTool === 'pencil'
                   ? 'bg-zinc-200 text-zinc-950 shadow'
                   : 'text-oled-muted hover:text-white'
@@ -4021,7 +4313,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             </button>
             <button
               onClick={() => selectTool('highlighter')}
-              className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
+              className={`flex items-center justify-center gap-1 px-2 py-1.5 min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 rounded-lg text-xs font-medium transition ${
                 activeTool === 'highlighter'
                   ? 'bg-amber-500 text-zinc-950 shadow'
                   : 'text-oled-muted hover:text-white'
@@ -4040,7 +4332,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
                 data-eraser-toggle="true"
                 onClick={handleEraserButtonClick}
                 aria-expanded={activeTool === 'eraser' && isEraserPopoverOpen}
-                className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
+                className={`flex items-center justify-center gap-1 px-2 py-1.5 min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 rounded-lg text-xs font-medium transition ${
                   activeTool === 'eraser'
                     ? eraserMode === 'stroke'
                       ? 'bg-rose-500 text-white shadow'
@@ -4126,18 +4418,40 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
               <span className="hidden xl:inline">Laser</span>
             </button>
 
-            <button
-              onClick={() => selectTool('hidetape')}
-              className={`p-1.5 rounded-lg transition ${
-                activeTool === 'hidetape'
-                  ? 'bg-accent-500 text-white shadow'
-                  : 'text-oled-muted hover:text-white'
-              }`}
-              title="Hide Tape (Draw Occlusion Box)"
-              aria-label="Hide Tape"
-            >
-              <EyeOff className="w-4 h-4" />
-            </button>
+            {/* Starnote-Style Masking Tape Tool + Settings Popover */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={handleTapeButtonClick}
+                aria-expanded={activeTool === 'hidetape' && isTapePopoverOpen}
+                className={`flex items-center gap-1 px-2 py-1.5 min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 justify-center rounded-lg text-xs font-medium transition ${
+                  activeTool === 'hidetape'
+                    ? 'bg-amber-500 text-zinc-950 font-semibold shadow'
+                    : 'text-oled-muted hover:text-white'
+                }`}
+                title="Masking Tape Tool (Swipe to cover answers like Starnote — tap again for patterns, colors & width)"
+                aria-label="Masking Tape Tool"
+              >
+                <EyeOff className="w-4 h-4" />
+                <span className="hidden lg:inline">Tape</span>
+                {activeTool === 'hidetape' && (
+                  <ChevronDown className="w-3 h-3 opacity-80" />
+                )}
+              </button>
+
+              {activeTool === 'hidetape' && isTapePopoverOpen && (
+                <TapeToolPopover
+                  config={tapeConfig}
+                  interactionMode={hideTapeMode}
+                  tapeCount={hideTapeBoxes.length}
+                  onChangeConfig={handleUpdateTapeConfig}
+                  onChangeInteractionMode={handleSetHideTapeMode}
+                  onHideAll={handleHideAllTapes}
+                  onRevealAll={handleRevealAllTapes}
+                  onClose={() => setIsTapePopoverOpen(false)}
+                />
+              )}
+            </div>
           </div>
 
           {/* Ephemeral Laser Pointer Tail & Fade Timer Controls */}
@@ -4274,14 +4588,14 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         </div>
 
         {/* Per-Note Paper Theme Selector (Dark #14161A / Light #FFFFFF / Sepia #F4ECD8 + Auto-Invert Ink) */}
-        {onChangePageBackground && (
+        <div className="shrink-0">
           <PaperThemeSelector
-            pageBackground={pageBackground}
-            onChangePageBackground={onChangePageBackground}
+            pageBackground={effectivePageBackground}
+            onChangePageBackground={handlePaperBackgroundChange}
             autoInvertInk={autoInvertInk}
             onToggleAutoInvertInk={handleToggleAutoInvertInk}
           />
-        )}
+        </div>
 
         {/* Canvas Mode Switcher (Pages vs Infinite) + New Note Button */}
         {(onChangeCanvasMode || onRequestNewNote) && (
@@ -4444,9 +4758,21 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           style={{ touchAction: 'none', pointerEvents: 'none' }}
         />
 
-        {/* Top Live Stroke Layer: desynchronized 2D context rendering ONLY the active in-progress stroke via rAF */}
+        {/* Middle Live Stroke Layer: incremental real segments drawn synchronously in pointermove */}
         <canvas
           ref={liveCanvasRef}
+          className="absolute inset-0 w-full h-full pointer-events-none touch-none select-none"
+          style={{
+            touchAction: 'none',
+            pointerEvents: 'none',
+            userSelect: 'none',
+            WebkitUserSelect: 'none',
+          }}
+        />
+
+        {/* Top Ephemeral Predicted-Tip Layer: 1-frame lookahead tip cleared via tight dirty rect (zero GPU readback) */}
+        <canvas
+          ref={predictedCanvasRef}
           className="absolute inset-0 w-full h-full pointer-events-none touch-none select-none"
           style={{
             touchAction: 'none',
@@ -4463,13 +4789,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           cameraRef={cameraRef}
         />
 
-        {/* Hide Tape Occlusion Boxes Overlay */}
+        {/* Starnote-Style Masking Tape & Occlusion Overlay */}
         <HideTapeOverlay
           boxes={hideTapeBoxes}
           draftBox={draftTapeBox}
           camera={camera}
           interactionMode={hideTapeMode}
-          activeColor={inkColor}
+          activeColor={tapeConfig.color}
           isHideTapeToolActive={activeTool === 'hidetape'}
           onToggleBox={handleToggleBox}
           onUpdateLabel={handleUpdateTapeLabel}
@@ -4629,7 +4955,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           <div
             onPointerDown={(e) => e.stopPropagation()}
             className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full border shadow-sm text-xs ${
-              normalizePaperTheme(pageBackground) === 'dark'
+              normalizePaperTheme(effectivePageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
                 : 'floating-nav-bar-dark'
             }`}
@@ -4664,7 +4990,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           <div
             onPointerDown={(e) => e.stopPropagation()}
             className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1 rounded-full border shadow-sm text-[11px] font-semibold pointer-events-none ${
-              normalizePaperTheme(pageBackground) === 'dark'
+              normalizePaperTheme(effectivePageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
                 : 'floating-nav-bar-dark'
             }`}
@@ -4687,7 +5013,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           <div
             onPointerDown={(e) => e.stopPropagation()}
             className={`absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-2xl border shadow-sm text-xs ${
-              normalizePaperTheme(pageBackground) === 'dark'
+              normalizePaperTheme(effectivePageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
                 : 'floating-nav-bar-dark'
             }`}
@@ -4798,30 +5124,26 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
               </>
             )}
 
-            {onChangePageBackground && (
-              <>
-                <div className="h-4 w-[1px] border-l nav-bar-divider hidden md:block" />
-                <div className="hidden md:flex items-center gap-1.5" title="Paper Theme">
-                  {PAPER_THEME_LIST.map((theme) => {
-                    const isActive = normalizePaperTheme(pageBackground) === theme.id;
-                    return (
-                      <button
-                        key={theme.id}
-                        type="button"
-                        onClick={() => onChangePageBackground(theme.storedValue)}
-                        title={`${theme.label} (${theme.fill})`}
-                        style={{ backgroundColor: theme.fill }}
-                        className={`w-4 h-4 rounded-full border transition ${
-                          isActive
-                            ? 'ring-2 ring-brand-400 border-brand-400 scale-110'
-                            : 'border-zinc-500 opacity-75 hover:opacity-100'
-                        }`}
-                      />
-                    );
-                  })}
-                </div>
-              </>
-            )}
+            <div className="h-4 w-[1px] border-l nav-bar-divider hidden md:block" />
+            <div className="hidden md:flex items-center gap-1.5" title="Paper Theme">
+              {PAPER_THEME_LIST.map((theme) => {
+                const isActive = normalizePaperTheme(effectivePageBackground) === theme.id;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    onClick={() => handlePaperBackgroundChange(theme.storedValue)}
+                    title={`${theme.label} (${theme.fill})`}
+                    style={{ backgroundColor: theme.fill }}
+                    className={`w-4 h-4 rounded-full border transition ${
+                      isActive
+                        ? 'ring-2 ring-brand-400 border-brand-400 scale-110'
+                        : 'border-zinc-500 opacity-75 hover:opacity-100'
+                    }`}
+                  />
+                );
+              })}
+            </div>
           </div>
         )}
       </div>

@@ -362,7 +362,7 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in duration-150">
-      <div className="w-full max-w-2xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden text-oled-text flex flex-col max-h-[90vh]">
+      <div className="w-full max-w-2xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden text-oled-text flex flex-col max-h-[90dvh]">
         {/* Modal Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-oled-border bg-oled-card/70">
           <div className="flex items-center gap-2.5 min-w-0">

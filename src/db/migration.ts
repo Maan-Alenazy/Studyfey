@@ -5,7 +5,7 @@ import { loadNoteDefaults, saveNoteDefaults } from '../utils/noteDefaults';
 import { isAndroidNativeBridgeAvailable, saveBlobToDevice } from '../utils/nativeBridge';
 import type { Book, FeynmanSession, Flashcard, MindNode, Note, Task } from '../types';
 
-export const APP_SCHEMA_VERSION = 3;
+export const APP_SCHEMA_VERSION = 4;
 export const SCHEMA_VERSION_KEY = 'app_schema_version';
 
 export interface StartupMigrationReport {

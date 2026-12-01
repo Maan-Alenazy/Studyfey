@@ -44,7 +44,7 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
 
   return (
     <aside
-      className="flex flex-col items-center justify-start w-[64px] sm:w-[72px] h-full bg-oled-panel border-r border-oled-border py-3 z-20 select-none shrink-0 overflow-y-auto"
+      className="hidden sm:flex flex-col items-center justify-start w-[64px] sm:w-[72px] h-full bg-oled-panel border-r border-oled-border py-3 z-20 select-none shrink-0 overflow-y-auto"
       aria-label="Activity Rail"
     >
       {/* Top: Geometric SF Logo Badge & File Vault Sidebar Toggle */}
@@ -148,5 +148,77 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
         </div>
       </div>
     </aside>
+  );
+};
+
+interface MobileBottomNavProps {
+  currentTab: WorkspaceTab;
+  onSelectTab: (tab: WorkspaceTab) => void;
+  onOpenSettings: () => void;
+}
+
+export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
+  currentTab,
+  onSelectTab,
+  onOpenSettings,
+}) => {
+  const items: Array<{ id: WorkspaceTab; label: string; icon: React.FC<{ className?: string }> }> = [
+    { id: 'files', label: 'Files', icon: FolderKanban },
+    { id: 'mind', label: 'Mind', icon: Brain },
+    { id: 'books', label: 'Books', icon: BookOpen },
+    { id: 'cards', label: 'Cards', icon: Layers },
+    { id: 'tasks', label: 'Tasks', icon: CheckSquare },
+    { id: 'feynman', label: 'Feynman', icon: Sparkles },
+  ];
+
+  return (
+    <nav
+      className="flex sm:hidden items-center justify-around bg-oled-panel border-t border-oled-border px-1 pt-1 pb-safe z-30 shrink-0 select-none overflow-x-auto no-scrollbar"
+      aria-label="Mobile Navigation Bar"
+    >
+      {items.map((item) => {
+        const Icon = item.icon;
+        const isActive = currentTab === item.id;
+        return (
+          <button
+            key={`mobile-nav-${item.id}`}
+            type="button"
+            onClick={() => onSelectTab(item.id)}
+            className={`relative flex flex-col items-center justify-center min-w-[48px] min-h-[48px] flex-1 px-1 py-1 rounded-xl transition ${
+              isActive
+                ? 'text-brand-400 bg-brand-500/10 font-semibold'
+                : 'text-oled-muted active:bg-oled-hover'
+            }`}
+            aria-label={item.label}
+            aria-current={isActive ? 'page' : undefined}
+          >
+            {isActive && (
+              <span className="absolute top-0 left-1/2 -translate-x-1/2 w-6 h-0.5 rounded-b-full bg-brand-400" />
+            )}
+            <Icon className="w-5 h-5" />
+            <span className="text-[10px] mt-0.5 leading-none truncate max-w-full">
+              {item.label}
+            </span>
+          </button>
+        );
+      })}
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        className={`relative flex flex-col items-center justify-center min-w-[48px] min-h-[48px] flex-1 px-1 py-1 rounded-xl transition ${
+          currentTab === 'settings'
+            ? 'text-brand-400 bg-brand-500/10 font-semibold'
+            : 'text-oled-muted active:bg-oled-hover'
+        }`}
+        aria-label="Settings"
+        aria-current={currentTab === 'settings' ? 'page' : undefined}
+      >
+        {currentTab === 'settings' && (
+          <span className="absolute top-0 left-1/2 -translate-x-1/2 w-6 h-0.5 rounded-b-full bg-brand-400" />
+        )}
+        <Settings className="w-5 h-5" />
+        <span className="text-[10px] mt-0.5 leading-none truncate max-w-full">Settings</span>
+      </button>
+    </nav>
   );
 };

@@ -1,5 +1,5 @@
 {
-  "appId": "com.studyfey.app",
+  "appId": "com.feycorp.studyfey",
   "appName": "StudyFey",
   "webDir": "dist",
   "bundledWebRuntime": false,

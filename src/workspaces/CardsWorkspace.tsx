@@ -14,8 +14,11 @@ import {
   FileText,
   Sliders,
   Upload,
+  Download,
   CalendarDays,
   Image as ImageIcon,
+  PanelLeftOpen,
+  PanelLeftClose,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { db } from '../db';
@@ -39,7 +42,12 @@ import {
   type FsrsGrade,
   type FsrsSettings,
 } from '../utils/fsrs';
-import { IMPORT_FILE_ACCEPT } from '../utils/fileExport';
+import {
+  exportFlashcardsAsCsv,
+  exportFlashcardsAsJson,
+  exportFlashcardsAsTsv,
+  IMPORT_FILE_ACCEPT,
+} from '../utils/fileExport';
 import {
   isAndroidNativeBridgeAvailable,
   openNativeFilePicker,
@@ -83,6 +91,11 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
   const [selectedDeck, setSelectedDeck] = useState<Deck | null>(null);
   const [fsrsSettings, setFsrsSettings] = useState<FsrsSettings>(() => loadFsrsSettings());
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isDecksSidebarOpen, setIsDecksSidebarOpen] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 640
+  );
+  const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
+  const [exportToast, setExportToast] = useState<string | null>(null);
 
   // Deck creation state
   const [isCreatingDeck, setIsCreatingDeck] = useState(false);
@@ -592,8 +605,42 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isStudying, studyFinished, activeStudyCard, isFlipped, handleRateCard]);
 
+  const handleExportFlashcards = async (
+    format: 'tsv' | 'csv' | 'json',
+    deckOnly: boolean
+  ) => {
+    setIsExportMenuOpen(false);
+    try {
+      const targetCards = deckOnly && selectedDeck ? currentDeckCards : cards;
+      const targetDecks = deckOnly && selectedDeck ? [selectedDeck] : decks;
+      const exportName =
+        deckOnly && selectedDeck ? selectedDeck.title : 'studyfey_all_flashcards';
+      const res =
+        format === 'tsv'
+          ? await exportFlashcardsAsTsv(targetCards, exportName)
+          : format === 'csv'
+          ? await exportFlashcardsAsCsv(targetCards, targetDecks, exportName)
+          : await exportFlashcardsAsJson(targetCards, targetDecks, exportName);
+      if (!res.cancelled) {
+        setExportToast(
+          `Exported ${res.count} flashcard${res.count === 1 ? '' : 's'} (.${format}).`
+        );
+        window.setTimeout(() => setExportToast(null), 3200);
+      }
+    } catch (err) {
+      setExportToast(`Export failed: ${(err as Error).message}`);
+      window.setTimeout(() => setExportToast(null), 3800);
+    }
+  };
+
   return (
-    <div className="flex h-full w-full bg-oled-bg text-oled-text overflow-hidden select-none">
+    <div className="flex h-full w-full bg-oled-bg text-oled-text overflow-hidden select-none relative">
+      {exportToast && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl bg-emerald-950/95 border border-emerald-500/40 text-emerald-200 text-xs font-semibold shadow-2xl max-w-[90vw] truncate">
+          {exportToast}
+        </div>
+      )}
+
       {/* Hidden deck file import input */}
       <input
         ref={deckImportInputRef}
@@ -603,8 +650,15 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
         className="sr-only"
       />
 
-      {/* Decks Left Sidebar */}
-      <aside className="w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full flex-shrink-0">
+      {/* Decks Left Sidebar (slide-over drawer on phones < 640px, docked on sm:+) */}
+      {isDecksSidebarOpen && (
+      <>
+      <div
+        className="fixed inset-0 bg-black/60 backdrop-blur-[1px] z-30 sm:hidden"
+        onClick={() => setIsDecksSidebarOpen(false)}
+        aria-hidden="true"
+      />
+      <aside className="fixed inset-y-0 left-0 z-40 sm:static sm:z-auto w-[82vw] max-w-[300px] sm:w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full flex-shrink-0 shadow-2xl sm:shadow-none">
         <div className="p-4 border-b border-oled-border flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <Layers className="w-5 h-5 text-accent-400 flex-shrink-0" />
@@ -707,6 +761,9 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                 onClick={() => {
                   setSelectedDeck(deck);
                   setIsStudying(false);
+                  if (typeof window !== 'undefined' && window.innerWidth < 640) {
+                    setIsDecksSidebarOpen(false);
+                  }
                 }}
                 className={`group p-3 rounded-2xl border cursor-pointer transition ${
                   isSelected
@@ -782,6 +839,8 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
           )}
         </div>
       </aside>
+      </>
+      )}
 
       {/* Main Deck View or Active FSRS Study Mode */}
       {selectedDeck ? (
@@ -852,11 +911,11 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
 
               {/* Card Container */}
               {!studyFinished && activeStudyCard ? (
-                <div className="flex-1 flex flex-col items-center justify-center my-4">
+                <div className="flex-1 flex flex-col items-center justify-center my-3 sm:my-4">
                   {/* Interactive Flip Card */}
                   <div
                     onClick={() => setIsFlipped((prev) => !prev)}
-                    className="w-full min-h-[300px] bg-oled-panel border border-oled-border rounded-3xl p-6 sm:p-8 shadow-2xl flex flex-col items-center justify-center text-center cursor-pointer transition-all duration-300 hover:border-brand-500/50 relative"
+                    className="w-full min-h-[240px] sm:min-h-[300px] bg-oled-panel border border-oled-border rounded-3xl p-5 sm:p-8 shadow-2xl flex flex-col items-center justify-center text-center cursor-pointer transition-all duration-300 hover:border-brand-500/50 relative"
                   >
                     <span className="absolute top-4 left-4 text-[10px] uppercase font-bold tracking-wider px-2.5 py-0.5 rounded-full bg-zinc-800 text-zinc-400">
                       {isFlipped ? 'Answer (Tap to Flip)' : 'Prompt (Tap to Flip)'}
@@ -953,11 +1012,11 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                           Pre-Exam Cram Mode active — ratings advance cards without altering saved FSRS scheduling.
                         </p>
                       )}
-                      <div className="grid grid-cols-4 gap-2 w-full">
+                      <div className="grid grid-cols-4 gap-1.5 sm:gap-2 w-full">
                         <button
                           type="button"
                           onClick={() => void handleRateCard(Rating.Again)}
-                          className="py-3 px-2 rounded-2xl bg-red-500/15 border border-red-500/25 hover:bg-red-500/25 text-red-300 font-bold text-xs flex flex-col items-center gap-1 transition"
+                          className="min-h-[48px] py-3 px-1.5 sm:px-2 rounded-2xl bg-red-500/15 border border-red-500/25 hover:bg-red-500/25 text-red-300 font-bold text-xs flex flex-col items-center justify-center gap-1 transition"
                         >
                           <span className="text-[11px] text-red-300 font-mono font-semibold">
                             {cramMode ? 'Frozen' : ratingPreviews[Rating.Again].intervalLabel}
@@ -967,7 +1026,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleRateCard(Rating.Hard)}
-                          className="py-3 px-2 rounded-2xl bg-amber-500/15 border border-amber-500/25 hover:bg-amber-500/25 text-amber-300 font-bold text-xs flex flex-col items-center gap-1 transition"
+                          className="min-h-[48px] py-3 px-1.5 sm:px-2 rounded-2xl bg-amber-500/15 border border-amber-500/25 hover:bg-amber-500/25 text-amber-300 font-bold text-xs flex flex-col items-center justify-center gap-1 transition"
                         >
                           <span className="text-[11px] text-amber-300 font-mono font-semibold">
                             {cramMode ? 'Frozen' : ratingPreviews[Rating.Hard].intervalLabel}
@@ -977,7 +1036,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleRateCard(Rating.Good)}
-                          className="py-3 px-2 rounded-2xl bg-brand-500/15 border border-brand-500/25 hover:bg-brand-500/25 text-brand-300 font-bold text-xs flex flex-col items-center gap-1 transition"
+                          className="min-h-[48px] py-3 px-1.5 sm:px-2 rounded-2xl bg-brand-500/15 border border-brand-500/25 hover:bg-brand-500/25 text-brand-300 font-bold text-xs flex flex-col items-center justify-center gap-1 transition"
                         >
                           <span className="text-[11px] text-brand-300 font-mono font-semibold">
                             {cramMode ? 'Frozen' : ratingPreviews[Rating.Good].intervalLabel}
@@ -987,7 +1046,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleRateCard(Rating.Easy)}
-                          className="py-3 px-2 rounded-2xl bg-emerald-500/15 border border-emerald-500/25 hover:bg-emerald-500/25 text-emerald-300 font-bold text-xs flex flex-col items-center gap-1 transition"
+                          className="min-h-[48px] py-3 px-1.5 sm:px-2 rounded-2xl bg-emerald-500/15 border border-emerald-500/25 hover:bg-emerald-500/25 text-emerald-300 font-bold text-xs flex flex-col items-center justify-center gap-1 transition"
                         >
                           <span className="text-[11px] text-emerald-300 font-mono font-semibold">
                             {cramMode ? 'Frozen' : ratingPreviews[Rating.Easy].intervalLabel}
@@ -1028,12 +1087,27 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
             /* Deck Overview, FSRS Dashboard & Cards Management */
             <div className="flex-1 flex flex-col overflow-hidden">
               {/* Deck Top Header */}
-              <header className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 bg-oled-panel border-b border-oled-border">
-                <div className="min-w-0">
-                  <h3 className="text-base font-bold text-white truncate">{selectedDeck.title}</h3>
-                  <p className="text-xs text-oled-muted truncate">
-                    {selectedDeck.description || 'FSRS adaptive spaced repetition deck'}
-                  </p>
+              <header className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 px-4 sm:px-6 py-3 sm:py-4 bg-oled-panel border-b border-oled-border">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setIsDecksSidebarOpen((v) => !v)}
+                    className="p-2 rounded-xl bg-oled-card border border-oled-border text-oled-muted hover:text-white transition flex-shrink-0"
+                    title={isDecksSidebarOpen ? 'Hide Decks Sidebar' : 'Show Decks Sidebar'}
+                    aria-label="Toggle Decks Sidebar"
+                  >
+                    {isDecksSidebarOpen ? (
+                      <PanelLeftClose className="w-4 h-4" />
+                    ) : (
+                      <PanelLeftOpen className="w-4 h-4 text-brand-400" />
+                    )}
+                  </button>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-bold text-white truncate">{selectedDeck.title}</h3>
+                    <p className="text-xs text-oled-muted truncate">
+                      {selectedDeck.description || 'FSRS adaptive spaced repetition deck'}
+                    </p>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -1110,6 +1184,74 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                   >
                     <RotateCcw className="w-4 h-4" />
                   </button>
+
+                  {/* Export Flashcards Dropdown (.tsv / .csv / .json) */}
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setIsExportMenuOpen((v) => !v)}
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition ${
+                        isExportMenuOpen
+                          ? 'bg-brand-500/20 border-brand-500 text-brand-300'
+                          : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
+                      }`}
+                      title="Export Flashcards (.tsv, .csv, .json)"
+                    >
+                      <Download className="w-3.5 h-3.5 text-brand-400" />
+                      <span className="hidden md:inline">Export</span>
+                    </button>
+                    {isExportMenuOpen && (
+                      <div className="absolute right-0 top-10 w-56 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs">
+                        <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-oled-muted border-b border-oled-border mb-1">
+                          Export Current Deck
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportFlashcards('tsv', true)}
+                          className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:bg-oled-hover transition text-left"
+                        >
+                          <span>Anki / Flashcard TSV</span>
+                          <span className="text-[10px] font-mono text-oled-muted">.tsv</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportFlashcards('csv', true)}
+                          className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:bg-oled-hover transition text-left"
+                        >
+                          <span>Spreadsheet CSV</span>
+                          <span className="text-[10px] font-mono text-oled-muted">.csv</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportFlashcards('json', true)}
+                          className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:bg-oled-hover transition text-left"
+                        >
+                          <span>FSRS Backup JSON</span>
+                          <span className="text-[10px] font-mono text-oled-muted">.json</span>
+                        </button>
+                        <div className="my-1 border-t border-oled-border" />
+                        <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-oled-muted">
+                          All Decks
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportFlashcards('tsv', false)}
+                          className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-brand-300 hover:bg-oled-hover transition text-left"
+                        >
+                          <span>All Decks TSV</span>
+                          <span className="text-[10px] font-mono text-oled-muted">.tsv</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportFlashcards('json', false)}
+                          className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-brand-300 hover:bg-oled-hover transition text-left"
+                        >
+                          <span>All Decks FSRS JSON</span>
+                          <span className="text-[10px] font-mono text-oled-muted">.json</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </header>
 
@@ -1388,8 +1530,8 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
 
       {/* "Generate Cards from Note" Modal */}
       {isGenerateModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="w-full max-w-xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="w-full max-w-xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">
             <div className="flex items-center justify-between px-6 py-4 border-b border-oled-border">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-accent-400" />

@@ -324,7 +324,7 @@ export const QuickFlashcardModal: React.FC<QuickFlashcardModalProps> = ({
       <form
         onSubmit={handleSave}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden text-oled-text flex flex-col max-h-[92vh]"
+        className="w-full max-w-xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden text-oled-text flex flex-col max-h-[90dvh]"
       >
         <input
           ref={frontFileRef}

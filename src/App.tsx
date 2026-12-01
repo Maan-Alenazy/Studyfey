@@ -11,7 +11,7 @@ import {
   exportEmergencyAndResetDatabase,
   runStartupMigration,
 } from './db/migration';
-import { NavigationRail } from './components/NavigationRail';
+import { NavigationRail, MobileBottomNav } from './components/NavigationRail';
 import { PomodoroTimer } from './components/PomodoroTimer';
 import { GlobalSearchPalette } from './components/GlobalSearchPalette';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
@@ -119,7 +119,9 @@ export const App: React.FC = () => {
 
   // Collapsible File Vault Panel (far-left Activity Rail stays permanently pinned)
   const [isFileVaultCollapsed, setIsFileVaultCollapsed] = useState<boolean>(() => {
-    return localStorage.getItem('studyfey_files_sidebar_collapsed') === 'true';
+    const saved = localStorage.getItem('studyfey_files_sidebar_collapsed');
+    if (saved !== null) return saved === 'true';
+    return typeof window !== 'undefined' && window.innerWidth < 640;
   });
 
   useEffect(() => {
@@ -640,7 +642,7 @@ export const App: React.FC = () => {
 
   if (bootState === 'booting') {
     return (
-      <div className="h-screen w-screen bg-oled-bg text-oled-text flex flex-col items-center justify-center p-6 select-none">
+      <div className="h-[100dvh] w-screen bg-oled-bg text-oled-text flex flex-col items-center justify-center p-6 select-none">
         <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-brand-500 via-accent-500 to-cyan-400 p-[1.5px] shadow-lg shadow-brand-500/20 mb-4">
           <div className="w-full h-full bg-oled-bg rounded-[14px] flex items-center justify-center">
             <span className="font-extrabold text-base tracking-tight bg-gradient-to-r from-brand-300 to-accent-300 bg-clip-text text-transparent">
@@ -656,7 +658,7 @@ export const App: React.FC = () => {
 
   if (bootState === 'error') {
     return (
-      <div className="h-screen w-screen bg-oled-bg text-oled-text flex items-center justify-center p-6">
+      <div className="h-[100dvh] w-screen bg-oled-bg text-oled-text flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-oled-panel border border-oled-border rounded-2xl p-6 shadow-2xl space-y-4">
           <div className="flex items-center gap-3">
             <div className="w-11 h-11 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 flex-shrink-0">
@@ -719,8 +721,8 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="safe-area-shell flex h-full w-full overflow-hidden bg-oled-bg text-oled-text font-sans antialiased">
-      {/* Permanently Pinned Far-Left Activity Rail (Collapse toggle controls File Vault only) */}
+    <div className="safe-area-shell flex flex-col sm:flex-row h-[100dvh] w-full overflow-hidden bg-oled-bg text-oled-text font-sans antialiased">
+      {/* Permanently Pinned Far-Left Activity Rail on Tablet/Desktop (hidden below sm) */}
       <NavigationRail
         currentTab={currentTab}
         onSelectTab={handleSelectTab}
@@ -731,9 +733,9 @@ export const App: React.FC = () => {
       />
 
       {/* Main Workspace Frame */}
-      <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden relative">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden relative">
         {/* Persistent Global Top Dock with Search Bar, Workspace Recorder, Focus Timer & Mascot */}
-        <header className="h-12 border-b border-oled-border bg-oled-panel flex items-center justify-between gap-2 px-4 z-30 flex-shrink-0 select-none">
+        <header className="h-12 border-b border-oled-border bg-oled-panel flex items-center justify-between gap-2 px-2.5 sm:px-4 z-30 flex-shrink-0 select-none">
           {/* File Vault Collapse Toggle + Breadcrumb / Title */}
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -902,7 +904,7 @@ export const App: React.FC = () => {
         {/* Dynamic Workspace Container (Strictly captured by WorkspaceRecorderControl) */}
         <main
           ref={workspaceContainerRef}
-          className="flex-1 h-[calc(100vh-3rem)] overflow-hidden relative"
+          className="flex-1 min-h-0 overflow-hidden relative"
         >
           {isAutoImportingFlashcards && (
             <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 px-4 py-2 rounded-xl border bg-oled-panel/95 border-brand-500/40 text-brand-200 shadow-2xl text-xs font-semibold max-w-[90vw]">
@@ -1048,6 +1050,13 @@ export const App: React.FC = () => {
           )}
         </main>
       </div>
+
+      {/* Compact Phone Bottom Navigation Bar (< 640px only) */}
+      <MobileBottomNav
+        currentTab={currentTab}
+        onSelectTab={handleSelectTab}
+        onOpenSettings={() => handleSelectTab('settings')}
+      />
 
       {/* Instant Global Vault Search Modal (Ctrl+K / Cmd+K) */}
       <GlobalSearchPalette

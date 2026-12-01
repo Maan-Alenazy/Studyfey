@@ -263,7 +263,7 @@ export const MindWorkspace: React.FC<MindWorkspaceProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onDoubleClick={handleDoubleClick}
-      className="relative w-full h-screen bg-oled-bg overflow-hidden select-none cursor-grab active:cursor-grabbing"
+      className="relative w-full h-full bg-oled-bg overflow-hidden select-none cursor-grab active:cursor-grabbing"
       style={{ touchAction: 'none' }}
     >
       {/* Background Subtle Grid Pattern */}

@@ -50,7 +50,15 @@ import {
   type NoteCreationDefaults,
 } from '../utils/noteDefaults';
 import {
+  exportAllBooksAsZip,
+  exportAllNotesAsZip,
+  exportFlashcardsAsCsv,
+  exportFlashcardsAsJson,
+  exportFlashcardsAsTsv,
   exportFullVaultAsZip,
+  exportTasksAsCsv,
+  exportTasksAsJson,
+  exportTasksAsMarkdown,
   getFileExtension,
   IMPORT_FILE_ACCEPT,
   importExternalStudyFile,
@@ -137,8 +145,8 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     loadNoteDefaults()
   );
   const [stylusOnly, setStylusOnly] = useState<boolean>(() => {
-    if (typeof localStorage === 'undefined') return true;
-    return localStorage.getItem(LS_STYLUS_ONLY) !== 'false';
+    if (typeof localStorage === 'undefined') return false;
+    return localStorage.getItem(LS_STYLUS_ONLY) === 'true';
   });
   const [centerLockZoom, setCenterLockZoom] = useState<boolean>(() => loadCenterLockZoom());
   const [autoInvertInk, setAutoInvertInk] = useState<boolean>(() => loadAutoInvertInk());
@@ -150,7 +158,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
     const onNavChanged = () => setBookNavSettings(loadBookNavSettings());
     const onStylusOnlyChanged = () => {
       if (typeof localStorage === 'undefined') return;
-      setStylusOnly(localStorage.getItem(LS_STYLUS_ONLY) !== 'false');
+      setStylusOnly(localStorage.getItem(LS_STYLUS_ONLY) === 'true');
     };
     window.addEventListener(BOOK_NAV_SETTINGS_EVENT, onNavChanged);
     window.addEventListener(STYLUS_ONLY_MODE_EVENT, onStylusOnlyChanged);
@@ -335,6 +343,26 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
       return;
     }
     docImportInputRef.current?.click();
+  };
+
+  const runCategoryExport = async (
+    label: string,
+    fn: () => Promise<{ saved: boolean; cancelled?: boolean; count?: number }>
+  ) => {
+    try {
+      const res = await fn();
+      if (!res.cancelled) {
+        setStatusMessage({
+          text: `Exported ${label}${typeof res.count === 'number' ? ` (${res.count} items)` : ''} successfully.`,
+          type: 'success',
+        });
+      }
+    } catch (err) {
+      setStatusMessage({
+        text: `Failed to export ${label}: ${(err as Error).message}`,
+        type: 'error',
+      });
+    }
   };
 
   const handleExportVaultZip = async () => {
@@ -1406,6 +1434,111 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               <Upload className="w-4 h-4 text-brand-400" />
               <span>Restore Vault (.fey / .json)</span>
             </button>
+          </div>
+
+          {/* Individual Data Exports: Notes (Typed + Written), Tasks, Flashcards, and Books */}
+          <div className="pt-4 border-t border-oled-border space-y-3">
+            <div>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-oled-muted">
+                Export Individual Study Data
+              </h3>
+              <p className="text-[11px] text-oled-muted mt-0.5">
+                Export typed &amp; handwritten notes, tasks, FSRS flashcards, or books with highlights directly to your device.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              {/* Notes (Typed + Written) */}
+              <div className="p-3 rounded-xl bg-oled-card border border-oled-border space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                  <FileText className="w-3.5 h-3.5 text-brand-400" />
+                  <span>Notes (Typed + Ink)</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void runCategoryExport('All Notes Archive (.zip)', () => exportAllNotesAsZip())}
+                  className="w-full px-3 py-2 rounded-lg bg-brand-500/15 hover:bg-brand-500/25 border border-brand-500/30 text-brand-300 text-xs font-semibold transition"
+                >
+                  Export All Notes (.zip)
+                </button>
+              </div>
+
+              {/* Tasks */}
+              <div className="p-3 rounded-xl bg-oled-card border border-oled-border space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Tasks</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void runCategoryExport('Tasks (.json)', () => exportTasksAsJson())}
+                    className="px-2 py-2 rounded-lg bg-oled-panel hover:bg-oled-hover border border-oled-border text-zinc-200 text-[11px] font-semibold transition"
+                  >
+                    .json
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runCategoryExport('Tasks (.csv)', () => exportTasksAsCsv())}
+                    className="px-2 py-2 rounded-lg bg-oled-panel hover:bg-oled-hover border border-oled-border text-zinc-200 text-[11px] font-semibold transition"
+                  >
+                    .csv
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runCategoryExport('Tasks (.md)', () => exportTasksAsMarkdown())}
+                    className="px-2 py-2 rounded-lg bg-oled-panel hover:bg-oled-hover border border-oled-border text-zinc-200 text-[11px] font-semibold transition"
+                  >
+                    .md
+                  </button>
+                </div>
+              </div>
+
+              {/* Flashcards */}
+              <div className="p-3 rounded-xl bg-oled-card border border-oled-border space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                  <Layers className="w-3.5 h-3.5 text-accent-400" />
+                  <span>Flashcards</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void runCategoryExport('Flashcards (.tsv)', () => exportFlashcardsAsTsv())}
+                    className="px-2 py-2 rounded-lg bg-oled-panel hover:bg-oled-hover border border-oled-border text-zinc-200 text-[11px] font-semibold transition"
+                  >
+                    .tsv
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runCategoryExport('Flashcards (.csv)', () => exportFlashcardsAsCsv())}
+                    className="px-2 py-2 rounded-lg bg-oled-panel hover:bg-oled-hover border border-oled-border text-zinc-200 text-[11px] font-semibold transition"
+                  >
+                    .csv
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runCategoryExport('Flashcards (.json)', () => exportFlashcardsAsJson())}
+                    className="px-2 py-2 rounded-lg bg-oled-panel hover:bg-oled-hover border border-oled-border text-zinc-200 text-[11px] font-semibold transition"
+                  >
+                    .json
+                  </button>
+                </div>
+              </div>
+
+              {/* Books */}
+              <div className="p-3 rounded-xl bg-oled-card border border-oled-border space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                  <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Books &amp; Highlights</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void runCategoryExport('All Books & Highlights (.zip)', () => exportAllBooksAsZip())}
+                  className="w-full px-3 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs font-semibold transition"
+                >
+                  Export All Books (.zip)
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 

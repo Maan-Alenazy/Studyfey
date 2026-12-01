@@ -17,10 +17,12 @@
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior: none;
     height: 100%;
+    height: 100dvh;
     width: 100%;
   }
 
-  body {
+  body,
+  #root {
     background-color: #09090b;
     color: #fafafa;
     user-select: none;
@@ -28,17 +30,31 @@
     touch-action: manipulation;
     overscroll-behavior: none;
     height: 100%;
+    height: 100dvh;
     width: 100%;
     margin: 0;
     padding: 0;
   }
 
-  /* Edge-to-edge safe-area protection against tablet rounded corners, cutouts, and transient OS bars */
+  /* Edge-to-edge safe-area protection against tablet/phone rounded corners, cutouts, and transient OS bars */
   .safe-area-shell {
     padding-top: env(safe-area-inset-top, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     padding-left: env(safe-area-inset-left, 0px);
     padding-right: env(safe-area-inset-right, 0px);
+  }
+
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
   }
 
   /* Suppress filters/animations/transitions on canvas sibling overlays during active stylus drawing */

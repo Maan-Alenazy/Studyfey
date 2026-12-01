@@ -55,11 +55,13 @@ import {
   serializeNotebookToFey,
 } from '../utils/feyBackup';
 import {
+  exportAllNotesAsZip,
   exportNoteAsEpub,
   exportNoteAsHtml,
   exportNoteAsMarkdown,
   exportNoteAsPdf,
   exportNoteAsText,
+  exportNoteCanvasAsPng,
   IMPORT_FILE_ACCEPT,
   importExternalStudyFile,
   validateImportFile,
@@ -451,6 +453,9 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     } else {
       setEditorMode((prev) => (prev === 'annotate' ? 'split' : prev));
     }
+    if (typeof window !== 'undefined' && window.innerWidth < 640) {
+      setIsSidebarCollapsed(true);
+    }
   };
 
   // Debounced auto-save note
@@ -622,13 +627,22 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     };
   };
 
-  // Export note in multiple formats (.pdf, .epub, .md, .txt, .html)
-  const handleExportFormat = async (format: 'pdf' | 'epub' | 'md' | 'txt' | 'html') => {
-    const snapshot = buildCurrentNoteSnapshot();
-    if (!snapshot) return;
+  // Export note in multiple formats (.pdf, .epub, .md, .txt, .html, .png, or all notes .zip)
+  const handleExportFormat = async (
+    format: 'pdf' | 'epub' | 'md' | 'txt' | 'html' | 'png' | 'all-zip'
+  ) => {
     setIsExportMenuOpen(false);
     setIsNotebookMenuOpen(false);
     try {
+      if (format === 'all-zip') {
+        const res = await exportAllNotesAsZip();
+        if (!res.cancelled) {
+          showFeyNotice(`Exported all ${res.count} typed & written notes (.zip).`, 'success');
+        }
+        return;
+      }
+      const snapshot = buildCurrentNoteSnapshot();
+      if (!snapshot) return;
       let res: { saved: boolean; cancelled?: boolean } = { saved: true };
       if (format === 'md') {
         res = await exportNoteAsMarkdown(snapshot);
@@ -640,12 +654,14 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
         res = await exportNoteAsPdf(snapshot);
       } else if (format === 'epub') {
         res = await exportNoteAsEpub(snapshot);
+      } else if (format === 'png') {
+        res = await exportNoteCanvasAsPng(snapshot);
       }
       if (!res.cancelled) {
         showFeyNotice(`Exported "${snapshot.title || 'note'}.${format}" successfully.`, 'success');
       }
     } catch (err) {
-      showFeyNotice(`Export to .${format} failed: ${(err as Error).message}`, 'error');
+      showFeyNotice(`Export failed: ${(err as Error).message}`, 'error');
     }
   };
 
@@ -862,9 +878,15 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
         className="sr-only"
       />
 
-      {/* Collapsible File Vault Left Sidebar (never affects pinned Activity Rail) */}
+      {/* Collapsible File Vault Left Sidebar (slide-over drawer on phones < 640px, docked pane on sm:+) */}
       {!isSidebarCollapsed && (
-      <aside className="w-64 sm:w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full shrink-0 select-none">
+      <>
+      <div
+        className="fixed inset-0 bg-black/60 backdrop-blur-[1px] z-30 sm:hidden"
+        onClick={() => setIsSidebarCollapsed(true)}
+        aria-hidden="true"
+      />
+      <aside className="fixed inset-y-0 left-0 z-40 sm:static sm:z-auto w-[82vw] max-w-[300px] sm:w-64 md:w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full shrink-0 select-none shadow-2xl sm:shadow-none">
         {/* Search & Actions Header */}
         <div className="p-3 border-b border-oled-border space-y-2">
           <div className="relative">
@@ -1080,6 +1102,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           )}
         </div>
       </aside>
+      </>
       )}
 
       {/* Main Studio Area */}
@@ -1266,6 +1289,17 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                       </span>
                       <span className="text-[10px] font-mono text-oled-muted">.html</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportFormat('png')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:text-white hover:bg-oled-hover transition text-left"
+                    >
+                      <span className="flex items-center gap-2">
+                        <PenTool className="w-3.5 h-3.5 text-accent-400" />
+                        <span>Written Canvas</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-oled-muted">.png</span>
+                    </button>
                     <div className="my-1 border-t border-oled-border" />
                     <button
                       type="button"
@@ -1277,6 +1311,17 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                         <span>StudyFey Bundle</span>
                       </span>
                       <span className="text-[10px] font-mono text-oled-muted">.fey</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportFormat('all-zip')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-emerald-300 hover:text-white hover:bg-oled-hover transition text-left font-medium"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Archive className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>All Notes (Typed + Ink)</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-oled-muted">.zip</span>
                     </button>
                   </div>
                 )}
@@ -1521,7 +1566,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           )}
 
           {/* Editor / Canvas / Document Annotator Content Container */}
-          <div className="flex-1 overflow-hidden relative">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden relative">
             {editorMode === 'annotate' &&
             selectedNote.sourceBlobId &&
             (selectedNote.sourceFileType === 'pdf' ||

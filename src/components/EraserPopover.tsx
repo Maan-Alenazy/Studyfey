@@ -53,7 +53,7 @@ export const EraserPopover: React.FC<EraserPopoverProps> = ({
     <div
       ref={panelRef}
       onPointerDown={(e) => e.stopPropagation()}
-      className="absolute left-0 top-full mt-2 z-50 w-64 rounded-2xl bg-oled-panel/98 backdrop-blur-xl border border-oled-border shadow-2xl p-3 space-y-3 text-xs animate-in fade-in zoom-in-95 duration-150"
+      className="fixed sm:absolute left-3 right-3 sm:left-0 sm:right-auto top-[108px] sm:top-full sm:mt-2 z-50 sm:w-64 rounded-2xl bg-oled-panel/98 backdrop-blur-xl border border-oled-border shadow-2xl p-3 space-y-3 text-xs animate-in fade-in zoom-in-95 duration-150"
     >
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-300">

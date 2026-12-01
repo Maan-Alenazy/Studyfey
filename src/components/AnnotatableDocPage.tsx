@@ -170,11 +170,14 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const predictedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const predictedCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const lastDrawnIndexRef = useRef<number>(0);
-  const predictedSnapshotRef = useRef<{
+  const predictedDirtyRectRef = useRef<{
     x: number;
     y: number;
-    imageData: ImageData;
+    w: number;
+    h: number;
   } | null>(null);
   const highlighterDirtyRectRef = useRef<{
     x: number;
@@ -398,14 +401,23 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   const clearLiveLayer = useCallback(() => {
     inkLayerContainerRef.current?.parentElement?.classList.remove('stylus-active-drawing');
     lastDrawnIndexRef.current = 0;
-    predictedSnapshotRef.current = null;
+    predictedDirtyRectRef.current = null;
     highlighterDirtyRectRef.current = null;
 
     const liveCanvas = liveCanvasRef.current;
-    const liveCtx = liveCtxRef.current;
+    const liveCtx = liveCtxRef.current || (liveCanvas ? initLowLatencyContext(liveCanvas).ctx : null);
     if (liveCanvas && liveCtx) {
+      liveCtxRef.current = liveCtx;
       liveCtx.setTransform(1, 0, 0, 1, 0, 0);
       liveCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+    }
+
+    const predCanvas = predictedCanvasRef.current;
+    const predCtx = predictedCtxRef.current || (predCanvas ? initLowLatencyContext(predCanvas).ctx : null);
+    if (predCanvas && predCtx) {
+      predictedCtxRef.current = predCtx;
+      predCtx.setTransform(1, 0, 0, 1, 0, 0);
+      predCtx.clearRect(0, 0, predCanvas.width, predCanvas.height);
     }
   }, []);
 
@@ -413,6 +425,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   const redrawCommittedCanvas = useCallback(() => {
     const committedCanvas = committedCanvasRef.current;
     const liveCanvas = liveCanvasRef.current;
+    const predCanvas = predictedCanvasRef.current;
     if (!committedCanvas) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -433,6 +446,16 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       }
       if (!liveCtxRef.current) {
         liveCtxRef.current = initLowLatencyContext(liveCanvas).ctx;
+      }
+    }
+
+    if (predCanvas) {
+      if (predCanvas.width !== pixelW || predCanvas.height !== pixelH) {
+        predCanvas.width = pixelW;
+        predCanvas.height = pixelH;
+      }
+      if (!predictedCtxRef.current) {
+        predictedCtxRef.current = initLowLatencyContext(predCanvas).ctx;
       }
     }
 
@@ -528,19 +551,20 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
         return;
       }
 
-      // 1. Cleanly restore ONLY the tight bounding-box snapshot from the previous ephemeral/predicted tip
-      const prevSnap = predictedSnapshotRef.current;
-      if (prevSnap) {
-        liveCtx.setTransform(1, 0, 0, 1, 0, 0);
-        try {
-          liveCtx.putImageData(prevSnap.imageData, prevSnap.x, prevSnap.y);
-        } catch {
-          // Ignore if canvas resized between pointer events
-        }
-        predictedSnapshotRef.current = null;
+      // 1. Clear ONLY the previous ephemeral tip dirty rect on predictedCanvasRef (zero GPU readbacks)
+      const predCanvas = predictedCanvasRef.current;
+      if (predCanvas && !predictedCtxRef.current) {
+        predictedCtxRef.current = initLowLatencyContext(predCanvas).ctx;
+      }
+      const predCtx = predictedCtxRef.current;
+      const prevDirty = predictedDirtyRectRef.current;
+      if (predCtx && prevDirty) {
+        predCtx.setTransform(1, 0, 0, 1, 0, 0);
+        predCtx.clearRect(prevDirty.x, prevDirty.y, prevDirty.w, prevDirty.h);
+        predictedDirtyRectRef.current = null;
       }
 
-      // 2. Draw ONLY newly arrived real coalesced segments directly onto the desynchronized live canvas
+      // 2. Draw ONLY newly arrived real coalesced segments directly onto the live canvas
       if (pts.length === 1 && lastDrawnIndexRef.current === 0) {
         liveCtx.save();
         liveCtx.setTransform(scale, 0, 0, scale, 0, 0);
@@ -558,8 +582,8 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
         }
       }
 
-      // 3. Snapshot tight bounding box around tip & draw final real half-segment + OS predicted lookahead
-      if (pts.length >= 2 || predicted.length > 0) {
+      // 3. Render final real half-segment + OS predicted lookahead on ephemeral predictedCanvasRef
+      if (predCanvas && predCtx && (pts.length >= 2 || predicted.length > 0)) {
         const lastReal = pts[pts.length - 1];
         const prevReal = pts.length >= 2 ? pts[pts.length - 2] : lastReal;
         const anchorX = (prevReal.x + lastReal.x) * 0.5;
@@ -580,28 +604,16 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
         const padPx = Math.ceil((size * 3.5 + 14) * scale);
         const rx = Math.max(0, Math.floor(minX * scale) - padPx);
         const ry = Math.max(0, Math.floor(minY * scale) - padPx);
-        const rx2 = Math.min(liveCanvas.width, Math.ceil(maxX * scale) + padPx);
-        const ry2 = Math.min(liveCanvas.height, Math.ceil(maxY * scale) + padPx);
-        const rw = rx2 - rx;
-        const rh = ry2 - ry;
-
-        if (rw > 0 && rh > 0) {
-          liveCtx.setTransform(1, 0, 0, 1, 0, 0);
-          try {
-            predictedSnapshotRef.current = {
-              x: rx,
-              y: ry,
-              imageData: liveCtx.getImageData(rx, ry, rw, rh),
-            };
-          } catch {
-            predictedSnapshotRef.current = null;
-          }
+        const rx2 = Math.min(predCanvas.width, Math.ceil(maxX * scale) + padPx);
+        const ry2 = Math.min(predCanvas.height, Math.ceil(maxY * scale) + padPx);
+        if (rx2 > rx && ry2 > ry) {
+          predictedDirtyRectRef.current = { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry };
         }
 
-        liveCtx.save();
-        liveCtx.setTransform(scale, 0, 0, scale, 0, 0);
-        renderPredictedStrokeTip(liveCtx, pts, predicted, tool, color, size, settings);
-        liveCtx.restore();
+        predCtx.save();
+        predCtx.setTransform(scale, 0, 0, scale, 0, 0);
+        renderPredictedStrokeTip(predCtx, pts, predicted, tool, color, size, settings);
+        predCtx.restore();
       }
     },
     [activeTool, highlighterColor, penColor, strokeSize, zoom]
@@ -1073,6 +1085,15 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
           />
           <canvas
             ref={liveCanvasRef}
+            style={{
+              width: `${cssWidth}px`,
+              height: `${cssHeight}px`,
+              pointerEvents: 'none',
+            }}
+            className="absolute inset-0 pointer-events-none"
+          />
+          <canvas
+            ref={predictedCanvasRef}
             style={{
               width: `${cssWidth}px`,
               height: `${cssHeight}px`,

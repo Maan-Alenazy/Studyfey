@@ -83,7 +83,7 @@ export const CommandGuideModal: React.FC<CommandGuideModalProps> = ({ isOpen, on
       data-testid="command_guide_modal"
     >
       <div
-        className="w-full max-w-3xl max-h-[86vh] flex flex-col rounded-2xl border border-oled-border bg-oled-panel shadow-2xl overflow-hidden"
+        className="w-full max-w-3xl max-h-[86dvh] flex flex-col rounded-2xl border border-oled-border bg-oled-panel shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

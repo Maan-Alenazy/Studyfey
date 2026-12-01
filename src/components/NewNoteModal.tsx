@@ -168,7 +168,7 @@ export const NewNoteModal: React.FC<NewNoteModalProps> = ({
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden text-oled-text flex flex-col max-h-[92vh]"
+        className="w-full max-w-2xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden text-oled-text flex flex-col max-h-[90dvh]"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-oled-border">

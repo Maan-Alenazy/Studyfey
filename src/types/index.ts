@@ -5,6 +5,9 @@ export interface Folder {
   createdAt: number;
 }
 
+export type TapePattern = 'solid' | 'stripes' | 'dots' | 'grid';
+export type TapeShape = 'strip' | 'box';
+
 export interface HideTapeRegion {
   id: string;
   x: number;
@@ -14,6 +17,13 @@ export interface HideTapeRegion {
   color?: string;
   label?: string;
   revealed?: boolean;
+  shape?: TapeShape;
+  startX?: number;
+  startY?: number;
+  endX?: number;
+  endY?: number;
+  thickness?: number;
+  pattern?: TapePattern;
 }
 
 export interface NoteAttachment {

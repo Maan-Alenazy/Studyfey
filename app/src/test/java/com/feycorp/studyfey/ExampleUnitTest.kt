@@ -1,4 +1,4 @@
-package com.example
+package com.feycorp.studyfey
 
 import org.junit.Assert.*
 import org.junit.Test

@@ -25,6 +25,9 @@ import {
   ArrowLeftRight,
   ArrowUpDown,
   PanelTop,
+  PanelLeftOpen,
+  PanelLeftClose,
+  Archive,
 } from 'lucide-react';
 import { db } from '../db';
 import { hasUserClearedSamples } from '../db/seed';
@@ -39,6 +42,7 @@ import {
 } from '../components/PdfReaderView';
 import { extractTextToc, formatPlainTextParagraphs } from '../utils/textReaderUtils';
 import {
+  exportAllBooksAsZip,
   exportBookFile,
   exportBookHighlights,
   IMPORT_FILE_ACCEPT,
@@ -257,8 +261,14 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
   const [pdfOutline, setPdfOutline] = useState<PdfTocEntry[]>([]);
 
   // Reader UI controls
+  const [isLibraryOpen, setIsLibraryOpen] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 640
+  );
   const [isTocOpen, setIsTocOpen] = useState(false);
-  const [isDrawerOpen, setIsDrawerOpen] = useState(true);
+  const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 1024
+  );
+  const [isBookExportOpen, setIsBookExportOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'card' | 'note' | 'highlights'>('card');
 
   const [readerTheme, setReaderTheme] = useState<ReaderTheme>(() => {
@@ -1154,7 +1164,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
       : 'reader-dark';
 
   return (
-    <div className="flex h-screen w-full bg-oled-bg text-oled-text overflow-hidden select-none relative">
+    <div className="flex h-full w-full bg-oled-bg text-oled-text overflow-hidden select-none relative">
       {/* Study / Import Notification Toast (visible even when no book is open) */}
       {studyToast && (
         <div
@@ -1212,23 +1222,40 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
         className="sr-only"
       />
 
-      {/* Books Left Sidebar */}
-      <aside className="w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full flex-shrink-0">
+      {/* Books Left Sidebar (slide-over drawer on phones < 640px, docked on sm:+) */}
+      {isLibraryOpen && (
+      <>
+      <div
+        className="fixed inset-0 bg-black/60 backdrop-blur-[1px] z-30 sm:hidden"
+        onClick={() => setIsLibraryOpen(false)}
+        aria-hidden="true"
+      />
+      <aside className="fixed inset-y-0 left-0 z-40 sm:static sm:z-auto w-[82vw] max-w-[300px] sm:w-72 bg-oled-panel border-r border-oled-border flex flex-col h-full flex-shrink-0 shadow-2xl sm:shadow-none">
         <div className="p-4 border-b border-oled-border flex items-center justify-between">
           <div className="flex items-center gap-2">
             <BookOpen className="w-5 h-5 text-brand-400" />
             <h2 className="text-sm font-bold text-white">Digital Reader Hub</h2>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void triggerBookImport()}
-            className="p-1.5 rounded-xl bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 cursor-pointer transition"
-            title="Import PDF, EPUB, TXT, or MD book"
-            aria-label="Import PDF, EPUB, TXT, or MD book"
-          >
-            <Upload className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void triggerBookImport()}
+              className="p-1.5 rounded-xl bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 cursor-pointer transition"
+              title="Import PDF, EPUB, TXT, or MD book"
+              aria-label="Import PDF, EPUB, TXT, or MD book"
+            >
+              <Upload className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsLibraryOpen(false)}
+              className="sm:hidden p-1.5 rounded-xl text-oled-muted hover:text-white hover:bg-oled-hover transition"
+              aria-label="Close Library Drawer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Supported formats hint */}
@@ -1247,6 +1274,9 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                 onClick={() => {
                   scrollRestorePendingRef.current = true;
                   setSelectedBook(b);
+                  if (typeof window !== 'undefined' && window.innerWidth < 640) {
+                    setIsLibraryOpen(false);
+                  }
                 }}
                 className={`group p-3 rounded-2xl border cursor-pointer transition ${
                   isSelected
@@ -1316,13 +1346,34 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
           })}
         </div>
       </aside>
+      </>
+      )}
 
       {/* Main Reading View */}
       {selectedBook ? (
         <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-oled-bg relative">
           {/* Top Reader Controls Header */}
-          <header className="flex flex-wrap items-center justify-between gap-2 px-4 md:px-6 py-2.5 bg-oled-panel border-b border-oled-border z-20">
-            <div className="flex items-center gap-2.5 min-w-0">
+          <header className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 md:px-6 py-2.5 bg-oled-panel border-b border-oled-border z-20">
+            <div className="flex items-center gap-2 min-w-0">
+              {/* Library Sidebar Toggle */}
+              <button
+                type="button"
+                onClick={() => setIsLibraryOpen((prev) => !prev)}
+                className={`p-1.5 rounded-xl border transition flex-shrink-0 ${
+                  isLibraryOpen
+                    ? 'bg-brand-500/20 border-brand-500 text-brand-300'
+                    : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
+                }`}
+                title={isLibraryOpen ? 'Hide Library' : 'Show Library'}
+                aria-label="Toggle Library Drawer"
+              >
+                {isLibraryOpen ? (
+                  <PanelLeftClose className="w-4 h-4" />
+                ) : (
+                  <PanelLeftOpen className="w-4 h-4 text-brand-400" />
+                )}
+              </button>
+
               {/* TOC Toggle */}
               <button
                 type="button"
@@ -1474,19 +1525,75 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                 </span>
               </button>
 
-              {/* Export Original Book File */}
-              <button
-                type="button"
-                onClick={() => {
-                  exportBookFile(selectedBook);
-                  showToast('highlight', `Exported "${selectedBook.title}.${selectedBook.type}".`);
-                }}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-oled-card border border-oled-border hover:bg-oled-hover text-zinc-200 hover:text-white text-xs font-medium transition"
-                title={`Export book as .${selectedBook.type}`}
-              >
-                <Download className="w-3.5 h-3.5 text-brand-400" />
-                <span className="hidden lg:inline uppercase">.{selectedBook.type}</span>
-              </button>
+              {/* Export Book, Highlights, or All Books Dropdown */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setIsBookExportOpen((prev) => !prev)}
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition ${
+                    isBookExportOpen
+                      ? 'bg-brand-500/20 border-brand-500 text-brand-300'
+                      : 'bg-oled-card border-oled-border hover:bg-oled-hover text-zinc-200 hover:text-white'
+                  }`}
+                  title="Export book file, highlights, or full library"
+                >
+                  <Download className="w-3.5 h-3.5 text-brand-400" />
+                  <span className="hidden lg:inline">Export</span>
+                </button>
+                {isBookExportOpen && (
+                  <div className="absolute right-0 top-10 w-56 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs">
+                    <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-oled-muted border-b border-oled-border mb-1">
+                      Export Books
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsBookExportOpen(false);
+                        void exportBookFile(selectedBook);
+                        showToast('highlight', `Exported "${selectedBook.title}.${selectedBook.type}".`);
+                      }}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:bg-oled-hover transition text-left"
+                    >
+                      <span>Current Book File</span>
+                      <span className="text-[10px] font-mono text-oled-muted uppercase">.{selectedBook.type}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsBookExportOpen(false);
+                        void exportBookHighlights(selectedBook, 'md');
+                        showToast('highlight', 'Exported highlights & bookmarks (.md).');
+                      }}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:bg-oled-hover transition text-left"
+                    >
+                      <span>Highlights &amp; Marks</span>
+                      <span className="text-[10px] font-mono text-oled-muted">.md</span>
+                    </button>
+                    <div className="my-1 border-t border-oled-border" />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setIsBookExportOpen(false);
+                        try {
+                          const res = await exportAllBooksAsZip();
+                          if (!res.cancelled) {
+                            showToast('highlight', `Exported all ${res.count} books & highlights (.zip).`);
+                          }
+                        } catch (err) {
+                          showToast('error', `Export failed: ${(err as Error).message}`);
+                        }
+                      }}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-amber-300 hover:bg-oled-hover transition text-left font-medium"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Archive className="w-3.5 h-3.5 text-amber-400" />
+                        <span>All Books Library</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-oled-muted">.zip</span>
+                    </button>
+                  </div>
+                )}
+              </div>
 
               {/* Side capture drawer trigger */}
               <button
@@ -1508,7 +1615,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
           <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden relative">
             {/* Table of Contents Slide-In Drawer */}
             {isTocOpen && (
-              <aside className="w-64 bg-oled-panel border-r border-oled-border flex flex-col h-full z-20 flex-shrink-0 animate-in slide-in-from-left duration-150">
+              <aside className="absolute inset-y-0 left-0 sm:static w-[78vw] max-w-[270px] sm:w-64 bg-oled-panel border-r border-oled-border flex flex-col h-full z-30 flex-shrink-0 shadow-2xl sm:shadow-none animate-in slide-in-from-left duration-150">
                 <div className="px-4 py-3 border-b border-oled-border flex items-center justify-between">
                   <span className="text-xs font-bold uppercase tracking-wider text-oled-muted flex items-center gap-1.5">
                     <List className="w-3.5 h-3.5 text-brand-400" />
@@ -2041,7 +2148,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                                 if (el) textSectionRefs.current.set(idx, el);
                                 else textSectionRefs.current.delete(idx);
                               }}
-                              className="w-full flex-shrink-0 snap-center px-2 sm:px-6 max-h-[calc(100vh-14rem)] overflow-y-auto"
+                              className="w-full flex-shrink-0 snap-center px-2 sm:px-6 max-h-[calc(100dvh-14rem)] overflow-y-auto"
                             >
                               <div className="max-w-3xl mx-auto">
                                 {selectedBook.type === 'md' ? (
@@ -2141,9 +2248,9 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
               </div>
             )}
 
-            {/* Side-by-Side Quick Note / Flashcard Capture Drawer */}
+            {/* Side-by-Side Quick Note / Flashcard Capture Drawer (slide-over on mobile/narrow tablets) */}
             {isDrawerOpen && (
-              <aside className="w-80 md:w-96 bg-oled-panel border-l border-oled-border flex flex-col h-full z-20 shadow-2xl animate-in slide-in-from-right duration-200 select-none">
+              <aside className="absolute inset-y-0 right-0 lg:static w-[88vw] max-w-[360px] lg:w-80 xl:w-96 bg-oled-panel border-l border-oled-border flex flex-col h-full z-30 shadow-2xl animate-in slide-in-from-right duration-200 select-none">
                 {/* Tabs */}
                 <div className="flex border-b border-oled-border bg-oled-card">
                   <button
@@ -2404,12 +2511,19 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
           </div>
         </main>
       ) : (
-        <main className="flex-1 flex flex-col items-center justify-center text-center p-8 text-oled-muted">
-          <BookOpen className="w-12 h-12 text-zinc-700 mb-3" />
+        <main className="flex-1 flex flex-col items-center justify-center text-center p-8 text-oled-muted gap-3">
+          <BookOpen className="w-12 h-12 text-zinc-700" />
           <h3 className="text-base font-semibold text-zinc-400">No Book Selected</h3>
-          <p className="text-xs text-zinc-500 mt-1 max-w-xs">
+          <p className="text-xs text-zinc-500 max-w-xs">
             Import a .pdf, .epub, .md, or .txt file or choose one from your offline library to begin reading.
           </p>
+          <button
+            type="button"
+            onClick={() => setIsLibraryOpen(true)}
+            className="sm:hidden px-4 py-2 rounded-xl bg-brand-500 text-white text-xs font-semibold"
+          >
+            Open Library
+          </button>
         </main>
       )}
     </div>

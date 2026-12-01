@@ -20,7 +20,13 @@ import {
   CheckCircle2,
   PanelLeftClose,
   PanelLeftOpen,
+  Download,
 } from 'lucide-react';
+import {
+  exportTasksAsCsv,
+  exportTasksAsJson,
+  exportTasksAsMarkdown,
+} from '../utils/fileExport';
 import { db } from '../db';
 import type {
   Deck,
@@ -122,7 +128,11 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
   const [statusFilter, setStatusFilter] = useState<'All' | TaskFourStatus>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [hideFinished, setHideFinished] = useState(false);
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 640
+  );
+  const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
+  const [exportToast, setExportToast] = useState<string | null>(null);
 
   // Collapsed state per task group (default expanded)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -932,11 +942,49 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
     );
   };
 
+  const handleExportTasks = async (format: 'json' | 'csv' | 'md') => {
+    setIsExportMenuOpen(false);
+    try {
+      const res =
+        format === 'json'
+          ? await exportTasksAsJson()
+          : format === 'csv'
+          ? await exportTasksAsCsv()
+          : await exportTasksAsMarkdown();
+      if (!res.cancelled) {
+        setExportToast(`Exported ${res.count} tasks (.${format}).`);
+        window.setTimeout(() => setExportToast(null), 3200);
+      }
+    } catch (err) {
+      setExportToast(`Export failed: ${(err as Error).message}`);
+      window.setTimeout(() => setExportToast(null), 3800);
+    }
+  };
+
+  const selectFolderAndCloseMobile = (folder: FolderFilter) => {
+    setSelectedFolder(folder);
+    if (typeof window !== 'undefined' && window.innerWidth < 640) {
+      setIsSidebarOpen(false);
+    }
+  };
+
   return (
-    <div className="flex h-full w-full bg-oled-bg text-oled-text overflow-hidden select-none">
-      {/* Left Task Folders Sidebar */}
+    <div className="flex h-full w-full bg-oled-bg text-oled-text overflow-hidden select-none relative">
+      {exportToast && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl bg-emerald-950/95 border border-emerald-500/40 text-emerald-200 text-xs font-semibold shadow-2xl max-w-[90vw] truncate">
+          {exportToast}
+        </div>
+      )}
+
+      {/* Left Task Folders Sidebar (slide-over drawer on phones < 640px, docked on sm:+) */}
       {isSidebarOpen && (
-        <aside className="w-60 md:w-64 flex-shrink-0 bg-oled-panel border-r border-oled-border flex flex-col h-full">
+        <>
+        <div
+          className="fixed inset-0 bg-black/60 backdrop-blur-[1px] z-30 sm:hidden"
+          onClick={() => setIsSidebarOpen(false)}
+          aria-hidden="true"
+        />
+        <aside className="fixed inset-y-0 left-0 z-40 sm:static sm:z-auto w-[80vw] max-w-[280px] sm:w-60 md:w-64 flex-shrink-0 bg-oled-panel border-r border-oled-border flex flex-col h-full shadow-2xl sm:shadow-none">
           <div className="px-4 py-3.5 border-b border-oled-border flex items-center justify-between">
             <div className="flex items-center gap-2">
               <FolderIcon className="w-4 h-4 text-brand-400" />
@@ -1010,7 +1058,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
             {/* All Tasks */}
             <button
               type="button"
-              onClick={() => setSelectedFolder('all')}
+              onClick={() => selectFolderAndCloseMobile('all')}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition ${
                 selectedFolder === 'all'
                   ? 'bg-brand-500/20 text-white border border-brand-500/40'
@@ -1029,7 +1077,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
             {/* Unfiled */}
             <button
               type="button"
-              onClick={() => setSelectedFolder('unfiled')}
+              onClick={() => selectFolderAndCloseMobile('unfiled')}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition ${
                 selectedFolder === 'unfiled'
                   ? 'bg-brand-500/20 text-white border border-brand-500/40'
@@ -1083,7 +1131,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
                     <>
                       <button
                         type="button"
-                        onClick={() => setSelectedFolder(folder.id)}
+                        onClick={() => selectFolderAndCloseMobile(folder.id)}
                         className="flex-1 flex items-center gap-2 min-w-0 text-left py-0.5 text-xs font-medium"
                       >
                         <span
@@ -1124,6 +1172,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
             })}
           </div>
         </aside>
+        </>
       )}
 
       {/* Main Content Area */}
@@ -1175,6 +1224,52 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
                 <FolderKanban className="w-3.5 h-3.5" />
                 <span>New Task Group</span>
               </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setIsExportMenuOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold transition ${
+                    isExportMenuOpen
+                      ? 'bg-brand-500/20 border-brand-500 text-brand-300'
+                      : 'bg-oled-card hover:bg-oled-hover border-oled-border text-zinc-200'
+                  }`}
+                  title="Export Tasks (.json, .csv, .md)"
+                >
+                  <Download className="w-3.5 h-3.5 text-brand-400" />
+                  <span>Export</span>
+                </button>
+                {isExportMenuOpen && (
+                  <div className="absolute right-0 top-10 w-48 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs">
+                    <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-oled-muted border-b border-oled-border mb-1">
+                      Export Tasks
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportTasks('md')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:bg-oled-hover transition text-left"
+                    >
+                      <span>Markdown Checklist</span>
+                      <span className="text-[10px] font-mono text-oled-muted">.md</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportTasks('csv')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:bg-oled-hover transition text-left"
+                    >
+                      <span>Spreadsheet</span>
+                      <span className="text-[10px] font-mono text-oled-muted">.csv</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportTasks('json')}
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-zinc-200 hover:bg-oled-hover transition text-left"
+                    >
+                      <span>Full Backup</span>
+                      <span className="text-[10px] font-mono text-oled-muted">.json</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1378,8 +1473,8 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
 
       {/* Create / Edit Task or Task Group Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="w-full max-w-lg bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="w-full max-w-lg bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">
             <div className="flex items-center justify-between px-6 py-4 border-b border-oled-border">
               <h3 className="font-bold text-sm text-white">
                 {editingTaskId
@@ -1510,7 +1605,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="text-[11px] uppercase font-bold text-oled-muted block mb-1">
                     Subject

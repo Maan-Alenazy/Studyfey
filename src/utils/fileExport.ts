@@ -3,6 +3,8 @@ import { db } from '../db';
 import { getFileBlob, saveFileBlob } from '../db/mediaAndTemplatesDb';
 import type {
   Book,
+  Deck,
+  Flashcard,
   FlashcardImportSummary,
   ImportDestinationChoice,
   Note,
@@ -11,6 +13,8 @@ import type {
   NotePaperType,
   NoteSourceFileType,
   Stroke,
+  Task,
+  TaskFolder,
 } from '../types';
 import { restoreNotebookFromFey, serializeVaultToFeyBundle } from './feyBackup';
 import { parseEpubFromBlob, parseEpubFromDataUrl } from './epubParser';
@@ -1203,3 +1207,363 @@ export async function exportFullVaultAsZip() {
   const stamp = new Date().toISOString().slice(0, 10);
   return await triggerBlobDownload(blob, `studyfey-vault-${stamp}.zip`);
 }
+
+function escapeCsvCell(val: unknown): string {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (/[",\n\r]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+/**
+ * Exports a written Stylus note's canvas (paper background + ruling + strokes) directly as PNG
+ * (or a ZIP of page PNGs if multi-page with >1 pages). Works even when called from Markdown or Split view.
+ */
+export async function exportNoteCanvasAsPng(note: Note, strokes?: Stroke[]) {
+  const noteStrokes =
+    strokes ?? (await db.strokes.where('noteId').equals(note.id).toArray());
+  const baseName = sanitizeFilename(note.title, 'written_note');
+
+  let canvases = renderStylusPagesToCanvases(note, noteStrokes);
+
+  // If infinite canvas has 0 strokes yet, render a clean blank sheet with the note's paper theme
+  if (canvases.length === 0) {
+    const fallbackCanvas = document.createElement('canvas');
+    fallbackCanvas.width = 1200;
+    fallbackCanvas.height = 900;
+    const ctx = fallbackCanvas.getContext('2d');
+    if (ctx) {
+      drawPaperPatternOnCanvas(
+        ctx,
+        fallbackCanvas.width,
+        fallbackCanvas.height,
+        note.paperType || 'grid',
+        note.pageBackground || 'dark'
+      );
+      canvases = [fallbackCanvas];
+    }
+  }
+
+  if (canvases.length === 1) {
+    const bytes = dataUrlToUint8Array(canvases[0].toDataURL('image/png'));
+    const blob = new Blob([bytes as BlobPart], { type: 'image/png' });
+    return await triggerBlobDownload(blob, `${baseName}_canvas.png`);
+  }
+
+  const zip = new JSZip();
+  canvases.forEach((canvas, idx) => {
+    const bytes = dataUrlToUint8Array(canvas.toDataURL('image/png'));
+    zip.file(`${baseName}_page_${idx + 1}.png`, bytes);
+  });
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/zip',
+    compression: 'DEFLATE',
+  });
+  return await triggerBlobDownload(blob, `${baseName}_pages.zip`);
+}
+
+/**
+ * Exports all Notes (typed Markdown + written canvas PNGs + lossless .json metadata/strokes) as a single .zip archive.
+ */
+export async function exportAllNotesAsZip() {
+  const [notes, folders, strokes] = await Promise.all([
+    db.notes.toArray(),
+    db.folders.toArray(),
+    db.strokes.toArray(),
+  ]);
+  const zip = new JSZip();
+  const strokesByNote = new Map<string, Stroke[]>();
+  for (const s of strokes) {
+    const list = strokesByNote.get(s.noteId) || [];
+    list.push(s);
+    strokesByNote.set(s.noteId, list);
+  }
+
+  zip.file(
+    'notes-backup.json',
+    JSON.stringify({ exportedAt: new Date().toISOString(), folders, notes, strokes }, null, 2)
+  );
+
+  const usedNames = new Set<string>();
+  for (const note of notes) {
+    const base = sanitizeFilename(note.title, 'note');
+    let slug = base;
+    let n = 2;
+    while (usedNames.has(slug)) {
+      slug = `${base}_${n++}`;
+    }
+    usedNames.add(slug);
+
+    zip.file(`typed/${slug}.md`, note.content || `# ${note.title || 'Untitled Note'}\n`);
+
+    const noteStrokes = strokesByNote.get(note.id) || [];
+    if (noteStrokes.length > 0 || note.canvasMode === 'paged') {
+      const canvases = renderStylusPagesToCanvases(note, noteStrokes);
+      canvases.forEach((c, idx) => {
+        const suffix = canvases.length > 1 ? `_p${idx + 1}` : '';
+        zip.file(`written/${slug}${suffix}.png`, dataUrlToUint8Array(c.toDataURL('image/png')));
+      });
+    }
+  }
+
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/zip',
+    compression: 'DEFLATE',
+  });
+  const stamp = new Date().toISOString().slice(0, 10);
+  const res = await triggerBlobDownload(blob, `studyfey-notes-${stamp}.zip`);
+  return { ...res, count: notes.length };
+}
+
+/**
+ * Exports Tasks (with folders & subtasks) as JSON, CSV, or Markdown checklist.
+ */
+export async function exportTasksAsJson(tasks?: Task[], folders?: TaskFolder[]) {
+  const [allTasks, allFolders] = await Promise.all([
+    tasks ? Promise.resolve(tasks) : db.tasks.toArray(),
+    folders ? Promise.resolve(folders) : db.taskFolders.toArray(),
+  ]);
+  const payload = {
+    format: 'studyfey.tasks',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    folders: allFolders,
+    tasks: allTasks,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  });
+  const stamp = new Date().toISOString().slice(0, 10);
+  const res = await triggerBlobDownload(blob, `studyfey-tasks-${stamp}.json`);
+  return { ...res, count: allTasks.length };
+}
+
+export async function exportTasksAsCsv(tasks?: Task[], folders?: TaskFolder[]) {
+  const [allTasks, allFolders] = await Promise.all([
+    tasks ? Promise.resolve(tasks) : db.tasks.toArray(),
+    folders ? Promise.resolve(folders) : db.taskFolders.toArray(),
+  ]);
+  const folderNameById = new Map(allFolders.map((f) => [f.id, f.name]));
+  const header = [
+    'Title',
+    'Status',
+    'Priority',
+    'Horizon',
+    'Folder',
+    'Subject',
+    'Due Date',
+    'Description',
+    'Subtasks',
+  ];
+  const rows = [header.map(escapeCsvCell).join(',')];
+  for (const t of allTasks) {
+    const subtasksText = (t.subtasks || [])
+      .map((st) => `[${st.status}] ${st.title}`)
+      .join(' | ');
+    rows.push(
+      [
+        t.title,
+        t.status,
+        t.priority,
+        t.horizon || 'general',
+        t.folderId ? folderNameById.get(t.folderId) || '' : '',
+        t.subject || '',
+        t.dueDate || '',
+        t.description || '',
+        subtasksText,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+  const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const stamp = new Date().toISOString().slice(0, 10);
+  const res = await triggerBlobDownload(blob, `studyfey-tasks-${stamp}.csv`);
+  return { ...res, count: allTasks.length };
+}
+
+export async function exportTasksAsMarkdown(tasks?: Task[], folders?: TaskFolder[]) {
+  const [allTasks, allFolders] = await Promise.all([
+    tasks ? Promise.resolve(tasks) : db.tasks.toArray(),
+    folders ? Promise.resolve(folders) : db.taskFolders.toArray(),
+  ]);
+  const folderNameById = new Map(allFolders.map((f) => [f.id, f.name]));
+  const lines: string[] = [
+    `# StudyFey Tasks Export`,
+    '',
+    `*Exported ${new Date().toLocaleString()} · ${allTasks.length} tasks*`,
+    '',
+  ];
+  for (const t of allTasks) {
+    const checked = t.status === 'Finished' || t.status === 'Mastered' ? 'x' : ' ';
+    const meta: string[] = [t.status, `${t.priority} priority`];
+    if (t.folderId && folderNameById.get(t.folderId)) {
+      meta.push(`Folder: ${folderNameById.get(t.folderId)}`);
+    }
+    if (t.subject) meta.push(t.subject);
+    if (t.dueDate) meta.push(`Due ${t.dueDate}`);
+    lines.push(`- [${checked}] **${t.title}** _(${meta.join(' · ')})_`);
+    if (t.description?.trim()) {
+      lines.push(`  - ${t.description.trim().replace(/\n+/g, ' ')}`);
+    }
+    for (const st of t.subtasks || []) {
+      const subChecked = st.status === 'Finished' ? 'x' : ' ';
+      lines.push(`  - [${subChecked}] ${st.title} _(${st.status})_`);
+    }
+  }
+  const blob = new Blob([lines.join('\n') + '\n'], {
+    type: 'text/markdown;charset=utf-8',
+  });
+  const stamp = new Date().toISOString().slice(0, 10);
+  const res = await triggerBlobDownload(blob, `studyfey-tasks-${stamp}.md`);
+  return { ...res, count: allTasks.length };
+}
+
+/**
+ * Exports Flashcards (single deck or all decks) as Anki-compatible TSV, CSV, or full FSRS JSON.
+ */
+export async function exportFlashcardsAsTsv(
+  cards?: Flashcard[],
+  deckTitle = 'all_flashcards'
+) {
+  const allCards = cards ?? (await db.cards.toArray());
+  const sanitizeTab = (s: string) =>
+    (s || '').replace(/\r?\n/g, '<br>').replace(/\t/g, ' ').trim();
+  const lines = allCards.map((c) => `${sanitizeTab(c.front)}\t${sanitizeTab(c.back)}`);
+  const blob = new Blob([lines.join('\n') + '\n'], {
+    type: 'text/tab-separated-values;charset=utf-8',
+  });
+  const res = await triggerBlobDownload(
+    blob,
+    `${sanitizeFilename(deckTitle, 'flashcards')}.tsv`
+  );
+  return { ...res, count: allCards.length };
+}
+
+export async function exportFlashcardsAsCsv(
+  cards?: Flashcard[],
+  decks?: Deck[],
+  deckTitle = 'all_flashcards'
+) {
+  const [allCards, allDecks] = await Promise.all([
+    cards ? Promise.resolve(cards) : db.cards.toArray(),
+    decks ? Promise.resolve(decks) : db.decks.toArray(),
+  ]);
+  const deckMap = new Map(allDecks.map((d) => [d.id, d.title]));
+  const rows = [
+    ['Deck', 'Front', 'Back', 'Interval Days', 'Reps', 'Due Date'].map(escapeCsvCell).join(','),
+  ];
+  for (const c of allCards) {
+    rows.push(
+      [
+        deckMap.get(c.deckId) || '',
+        c.front,
+        c.back,
+        c.fsrs?.scheduled_days ?? c.interval ?? 0,
+        c.fsrs?.reps ?? c.repetition ?? 0,
+        c.dueDate ? new Date(c.dueDate).toISOString() : '',
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+  const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const res = await triggerBlobDownload(
+    blob,
+    `${sanitizeFilename(deckTitle, 'flashcards')}.csv`
+  );
+  return { ...res, count: allCards.length };
+}
+
+export async function exportFlashcardsAsJson(
+  cards?: Flashcard[],
+  decks?: Deck[],
+  deckTitle = 'all_flashcards'
+) {
+  const [allCards, allDecks] = await Promise.all([
+    cards ? Promise.resolve(cards) : db.cards.toArray(),
+    decks ? Promise.resolve(decks) : db.decks.toArray(),
+  ]);
+  const payload = {
+    format: 'studyfey.flashcards',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    decks: allDecks,
+    cards: allCards,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  });
+  const res = await triggerBlobDownload(
+    blob,
+    `${sanitizeFilename(deckTitle, 'flashcards')}.json`
+  );
+  return { ...res, count: allCards.length };
+}
+
+/**
+ * Exports all Books in the library (original PDF/EPUB/MD/TXT files + highlights/bookmarks Markdown) as a .zip archive.
+ */
+export async function exportAllBooksAsZip() {
+  const books = await db.books.toArray();
+  const zip = new JSZip();
+  const used = new Set<string>();
+
+  for (const book of books) {
+    const base = sanitizeFilename(book.title, 'book');
+    let slug = base;
+    let n = 2;
+    while (used.has(slug)) {
+      slug = `${base}_${n++}`;
+    }
+    used.add(slug);
+
+    if (book.type === 'pdf' || book.type === 'epub') {
+      try {
+        if (book.blobId) {
+          const stored = await getFileBlob(book.blobId);
+          if (stored?.blob) {
+            zip.file(`books/${slug}.${book.type}`, stored.blob);
+          }
+        } else if (book.contentOrData) {
+          zip.file(`books/${slug}.${book.type}`, dataUrlToUint8Array(book.contentOrData));
+        }
+      } catch {
+        // skip corrupted binary
+      }
+    } else {
+      zip.file(`books/${slug}.${book.type}`, book.contentOrData || '');
+    }
+
+    if ((book.highlights && book.highlights.length > 0) || (book.bookmarks && book.bookmarks.length > 0)) {
+      const hlLines: string[] = [`# ${book.title} — Highlights & Bookmarks`, ''];
+      if (book.bookmarks?.length) {
+        hlLines.push(`## Bookmarks`, book.bookmarks.map((p) => `- Page ${p}`).join('\n'), '');
+      }
+      if (book.highlights?.length) {
+        hlLines.push(`## Highlights (${book.highlights.length})`, '');
+        for (const hl of book.highlights) {
+          hlLines.push(`> ${hl.text}`);
+          if (hl.note || hl.page) {
+            hlLines.push(`> — *${hl.page ? `p.${hl.page}` : ''}${hl.page && hl.note ? ' · ' : ''}${hl.note || ''}*`);
+          }
+          hlLines.push('');
+        }
+      }
+      zip.file(`highlights/${slug}_highlights.md`, hlLines.join('\n'));
+    }
+  }
+
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/zip',
+    compression: 'DEFLATE',
+  });
+  const stamp = new Date().toISOString().slice(0, 10);
+  const res = await triggerBlobDownload(blob, `studyfey-books-${stamp}.zip`);
+  return { ...res, count: books.length };
+}
+
