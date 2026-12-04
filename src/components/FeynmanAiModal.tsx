@@ -23,6 +23,7 @@ import {
 import {
   buildFeynmanPrompt,
   fetchOllamaModels,
+  FEYNMAN_PROMPT_PRESETS,
   getByokProviderLabel,
   loadFeynmanAiPreferences,
   OLLAMA_PRESET_MODELS,
@@ -33,6 +34,7 @@ import {
   type FeynmanAiPreferences,
   type FeynmanByokProvider,
   type FeynmanPromptContext,
+  type FeynmanPromptTask,
 } from '../utils/feynmanAi';
 
 interface FeynmanAiModalProps {
@@ -108,9 +110,7 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
   const [keySavedNotice, setKeySavedNotice] = useState(false);
 
   // External AI prompt preset & copy feedback
-  const [promptTask, setPromptTask] = useState<
-    'full_check' | 'socratic_questions' | 'gap_check'
-  >('full_check');
+  const [promptTask, setPromptTask] = useState<FeynmanPromptTask>('teach');
   const [copiedNotice, setCopiedNotice] = useState(false);
   const [launchedApp, setLaunchedApp] = useState<string | null>(null);
 
@@ -250,7 +250,7 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
   };
 
   const runInAppAiPrompt = async (
-    taskOrFollowUp: 'full_check' | 'socratic_questions' | 'gap_check' | { custom: string }
+    taskOrFollowUp: FeynmanPromptTask | { custom: string }
   ) => {
     setAiError(null);
     setIsGenerating(true);
@@ -265,13 +265,16 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
       return;
     }
 
+    const conceptLabel = context.conceptName.trim() || 'Current Concept';
     const displayUserLabel =
       typeof taskOrFollowUp === 'string'
-        ? taskOrFollowUp === 'gap_check'
-          ? `Run Gap Check on "${context.conceptName || 'Current Concept'}"`
-          : taskOrFollowUp === 'socratic_questions'
-          ? `Ask Socratic Questions on "${context.conceptName || 'Current Concept'}"`
-          : `Full Feynman Review on "${context.conceptName || 'Current Concept'}"`
+        ? taskOrFollowUp === 'teach'
+          ? `Teach & Analogize "${conceptLabel}"`
+          : taskOrFollowUp === 'gaps'
+          ? `Strict Blind-Spot Audit on "${conceptLabel}"`
+          : taskOrFollowUp === 'convert'
+          ? `Generate Flashcards for "${conceptLabel}"`
+          : `Socratic Stress-Test Quiz on "${conceptLabel}"`
         : userText;
 
     const nextTurns: ChatTurn[] = [
@@ -393,7 +396,10 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
                   : 'Jump to External AI Apps'}
               </h2>
               <p className="text-[11px] text-oled-muted truncate">
-                Concept: <span className="text-zinc-300 font-medium">{context.conceptName || 'New Concept'}</span>
+                Concept:{' '}
+                <span className="text-zinc-300 font-medium">
+                  {context.conceptName.trim() || 'Untitled Concept'}
+                </span>
               </p>
             </div>
           </div>
@@ -806,25 +812,20 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
           {view === 'external' && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1 bg-oled-card p-1 rounded-xl border border-oled-border">
-                  {(
-                    [
-                      { id: 'full_check', label: 'Full Review' },
-                      { id: 'gap_check', label: 'Gap Check' },
-                      { id: 'socratic_questions', label: 'Socratic Qs' },
-                    ] as const
-                  ).map((preset) => (
+                <div className="flex flex-wrap items-center gap-1 bg-oled-card p-1 rounded-xl border border-oled-border">
+                  {FEYNMAN_PROMPT_PRESETS.map((preset) => (
                     <button
                       key={preset.id}
                       type="button"
                       onClick={() => setPromptTask(preset.id)}
+                      title={preset.description}
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition ${
                         promptTask === preset.id
                           ? 'bg-accent-500 text-white'
                           : 'text-oled-muted hover:text-white'
                       }`}
                     >
-                      {preset.label}
+                      {preset.shortLabel}
                     </button>
                   ))}
                 </div>
@@ -970,29 +971,38 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
           <button
             type="button"
             disabled={isGenerating}
-            onClick={() => runInAppAiPrompt('gap_check')}
-            className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-300 hover:bg-amber-500/25 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 transition"
-          >
-            <SearchCheck className="w-3.5 h-3.5" />
-            <span>Check Gaps</span>
-          </button>
-          <button
-            type="button"
-            disabled={isGenerating}
-            onClick={() => runInAppAiPrompt('socratic_questions')}
-            className="px-3 py-1.5 rounded-xl bg-brand-500/15 border border-brand-500/35 text-brand-300 hover:bg-brand-500/25 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 transition"
-          >
-            <HelpCircle className="w-3.5 h-3.5" />
-            <span>Feynman Questions</span>
-          </button>
-          <button
-            type="button"
-            disabled={isGenerating}
-            onClick={() => runInAppAiPrompt('full_check')}
+            onClick={() => runInAppAiPrompt('teach')}
             className="px-3 py-1.5 rounded-xl bg-accent-500/15 border border-accent-500/35 text-accent-300 hover:bg-accent-500/25 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 transition"
           >
             <BookOpenCheck className="w-3.5 h-3.5" />
-            <span>Full Coach Review</span>
+            <span>Teach</span>
+          </button>
+          <button
+            type="button"
+            disabled={isGenerating}
+            onClick={() => runInAppAiPrompt('gaps')}
+            className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-300 hover:bg-amber-500/25 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 transition"
+          >
+            <SearchCheck className="w-3.5 h-3.5" />
+            <span>Gaps Audit</span>
+          </button>
+          <button
+            type="button"
+            disabled={isGenerating}
+            onClick={() => runInAppAiPrompt('convert')}
+            className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 transition"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Convert Cards</span>
+          </button>
+          <button
+            type="button"
+            disabled={isGenerating}
+            onClick={() => runInAppAiPrompt('quiz')}
+            className="px-3 py-1.5 rounded-xl bg-brand-500/15 border border-brand-500/35 text-brand-300 hover:bg-brand-500/25 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 transition"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span>Socratic Quiz</span>
           </button>
         </div>
 

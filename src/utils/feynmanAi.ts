@@ -95,74 +95,163 @@ export function saveFeynmanAiPreferences(
   return next;
 }
 
+export type FeynmanPromptTask = 'teach' | 'gaps' | 'convert' | 'quiz';
+
+export interface FeynmanPromptPresetMeta {
+  id: FeynmanPromptTask;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const FEYNMAN_PROMPT_PRESETS: FeynmanPromptPresetMeta[] = [
+  {
+    id: 'teach',
+    label: 'Teach (Simplify & Analogize)',
+    shortLabel: 'Teach',
+    description: 'Critique clarity for a 12-year-old + 1 concrete everyday analogy.',
+  },
+  {
+    id: 'gaps',
+    label: 'Gaps (Blind-Spot Audit)',
+    shortLabel: 'Gaps',
+    description: 'Find circular reasoning, skipped causal steps, and missing edge cases.',
+  },
+  {
+    id: 'convert',
+    label: 'Convert (Flashcard Generator)',
+    shortLabel: 'Convert',
+    description: 'Turn gaps & weak spots into paste-ready Q&A and Cloze flashcards.',
+  },
+  {
+    id: 'quiz',
+    label: 'Quiz (Socratic Stress-Test)',
+    shortLabel: 'Quiz',
+    description: 'Ask 3 progressively harder why/how questions one at a time.',
+  },
+];
+
+/**
+ * Truncates long reference note text cleanly on a word/line boundary (never cutting a word mid-token).
+ */
+export function truncateAtWordBoundary(text: string, maxChars = 1600): string {
+  const cleaned = text.trim();
+  if (cleaned.length <= maxChars) return cleaned;
+
+  const slice = cleaned.slice(0, maxChars);
+  const lastNewline = slice.lastIndexOf('\n');
+  const lastSpace = slice.lastIndexOf(' ');
+  const cutIndex =
+    lastNewline > maxChars * 0.72
+      ? lastNewline
+      : lastSpace > maxChars * 0.6
+      ? lastSpace
+      : maxChars;
+
+  return `${slice.slice(0, cutIndex).trimEnd()}…`;
+}
+
 export function buildFeynmanPrompt(
   ctx: FeynmanPromptContext,
-  task: 'full_check' | 'socratic_questions' | 'gap_check' = 'full_check'
+  task: FeynmanPromptTask = 'teach'
 ): string {
-  const topic = ctx.conceptName.trim() || 'Untitled Concept';
-  const explanationText =
-    ctx.explanation.trim() || '(User has not written an explanation yet.)';
+  const topic = ctx.conceptName.trim() || '(Concept not named yet)';
+  const explanationText = ctx.explanation.trim();
   const noteSnippet = ctx.linkedNoteContent?.trim()
-    ? ctx.linkedNoteContent.trim().slice(0, 1500)
+    ? truncateAtWordBoundary(ctx.linkedNoteContent, 1600)
     : '';
+  const allGaps = [...ctx.confusionPoints, ...ctx.gapNotes]
+    .map((g) => g.trim())
+    .filter(Boolean);
+  const summaryText = ctx.simplifiedSummary.trim();
 
-  const lines: string[] = [
-    `You are a Feynman Technique study coach. Evaluate my understanding and help me eliminate blind spots without giving a wall of jargon.`,
-    ``,
-    `### Concept`,
-    topic,
-  ];
+  const contextBlock: string[] = [`Concept: ${topic}`];
 
   if (ctx.linkedNoteTitle || noteSnippet) {
-    lines.push(``);
-    lines.push(
-      `### Reference Note Context${ctx.linkedNoteTitle ? ` (${ctx.linkedNoteTitle})` : ''}`
-    );
-    lines.push(noteSnippet || '(Linked note has no typed text yet.)');
-  }
-
-  lines.push(``);
-  lines.push(`### My Plain-Language Explanation`);
-  lines.push(explanationText);
-
-  if (ctx.confusionPoints.length > 0 || ctx.gapNotes.length > 0) {
-    lines.push(``);
-    lines.push(`### Gaps / Confusion Points I Already Noticed`);
-    for (const pt of [...ctx.confusionPoints, ...ctx.gapNotes]) {
-      lines.push(`- ${pt}`);
-    }
-  }
-
-  if (ctx.simplifiedSummary.trim()) {
-    lines.push(``);
-    lines.push(`### My Simplified Summary`);
-    lines.push(ctx.simplifiedSummary.trim());
-  }
-
-  lines.push(``);
-  if (task === 'socratic_questions') {
-    lines.push(
-      `### Task`,
-      `Ask me 3 targeted, progressively deeper Socratic questions that expose hidden assumptions or edge cases in my explanation above. Wait for my answers or guide me briefly on what a strong answer must cover.`
-    );
-  } else if (task === 'gap_check') {
-    lines.push(
-      `### Task`,
-      `Perform a strict Feynman Gap Check on my explanation above:`,
-      `1. List any circular reasoning, undefined jargon, or hand-wavy steps as concise bullet points.`,
-      `2. Point out what critical mechanism or boundary condition is missing.`,
-      `3. Suggest 1 concrete, everyday physical analogy to make it click.`
-    );
-  } else {
-    lines.push(
-      `### Task`,
-      `Please help me master this concept using the Feynman Technique:`,
-      `1. **Gap Check**: Identify where my explanation relies on jargon, hand-waving, or skips causal steps.`,
-      `2. **Feynman Questions**: Ask 3 sharp "why / how" questions to stress-test my mental model.`,
-      `3. **Plain Analogy**: Suggest a crisp, intuitive analogy suitable for explaining this to a beginner.`
+    contextBlock.push(
+      ``,
+      `Reference Note${ctx.linkedNoteTitle ? ` (${ctx.linkedNoteTitle})` : ''}:`,
+      noteSnippet || '(Linked note has no text yet.)'
     );
   }
 
+  if (task === 'teach') {
+    const lines = [
+      `Act as a clarity coach using the Feynman Technique.`,
+      ``,
+      ...contextBlock,
+      ``,
+      `My Explanation:`,
+      explanationText || '(I have not drafted my explanation yet — start by helping me frame the core idea in plain words.)',
+      ...(summaryText ? [``, `My Current Summary:`, summaryText] : []),
+      ``,
+      `Instructions:`,
+      `1. Grade how easily a curious 12-year-old could follow my explanation (highlight any jargon or vague wording).`,
+      `2. Rewrite only the unclear parts in crisp, everyday language without losing accuracy.`,
+      `3. Give me 1 concrete, memorable everyday analogy that captures the core mechanism.`,
+    ];
+    return lines.join('\n');
+  }
+
+  if (task === 'gaps') {
+    const lines = [
+      `Act as a strict Feynman Blind-Spot Auditor. Be direct and analytical—skip praise.`,
+      ``,
+      ...contextBlock,
+      ``,
+      `My Explanation to Audit:`,
+      explanationText || '(No explanation written yet — list the top 4 misconceptions learners typically make on this concept.)',
+      ...(allGaps.length > 0
+        ? [``, `Gaps I Already Suspect:`, ...allGaps.map((g) => `- ${g}`)]
+        : []),
+      ``,
+      `Instructions:`,
+      `1. Flag any circular reasoning (defining a term using itself) or unstated assumptions.`,
+      `2. Pinpoint skipped causal steps ("A causes C" without explaining B).`,
+      `3. List critical edge cases, exceptions, or boundary conditions missing from my explanation.`,
+      `4. Output a short bullet list of exact knowledge gaps I should paste back into my study log.`,
+    ];
+    return lines.join('\n');
+  }
+
+  if (task === 'convert') {
+    const lines = [
+      `Convert my Feynman gaps and weak spots into high-yield active-recall flashcards for StudyFey.`,
+      ``,
+      ...contextBlock,
+      ...(explanationText ? [``, `My Explanation:`, explanationText] : []),
+      ...(allGaps.length > 0
+        ? [``, `Priority Gaps & Weak Spots to Target:`, ...allGaps.map((g) => `- ${g}`)]
+        : [``, `Priority Gaps: Derive flashcards from the weakest/most testable parts of the concept and reference note above.`]),
+      ...(summaryText ? [``, `Simplified Summary:`, summaryText] : []),
+      ``,
+      `Instructions:`,
+      `1. Create 6–8 concise flashcards targeting my gaps (mix Q&A cards and Cloze deletion cards using {{c1::key term}} syntax).`,
+      `2. Keep each card atomic (one idea per card, no walls of text).`,
+      `3. Format EVERY card cleanly using this exact paste-ready format so I can import it directly into StudyFey:`,
+      `Q: <question or sentence with {{c1::missing term}}>`,
+      `A: <concise answer or explanation>`,
+      ``,
+      `Return ONLY the Q:/A: cards with no extra intro or outro text.`,
+    ];
+    return lines.join('\n');
+  }
+
+  // task === 'quiz' (Socratic Stress-Test)
+  const lines = [
+    `Act as a Socratic tutor stress-testing my mental model of "${topic}".`,
+    ``,
+    ...contextBlock,
+    ...(explanationText ? [``, `My Current Explanation:`, explanationText] : []),
+    ...(allGaps.length > 0
+      ? [``, `Weak Spots to Probe:`, ...allGaps.map((g) => `- ${g}`)]
+      : []),
+    ``,
+    `Rules (IMPORTANT):`,
+    `1. Ask me 3 progressively harder "why" or "how" questions (Level 1: intuition, Level 2: mechanism, Level 3: edge case / transfer).`,
+    `2. Ask ONLY Question 1 right now and STOP. Wait for my reply before judging my answer or revealing Question 2.`,
+    `3. After I reply to each question, briefly critique my reasoning, give a hint if I missed something, and then ask the next question.`,
+  ];
   return lines.join('\n');
 }
 

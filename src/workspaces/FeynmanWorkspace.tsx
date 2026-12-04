@@ -21,6 +21,12 @@ import {
   PanelLeftOpen,
   PanelLeftClose,
   X,
+  Copy,
+  Eye,
+  EyeOff,
+  GitCompare,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { db } from '../db';
@@ -28,10 +34,17 @@ import type { FeynmanMasteryTag, FeynmanSession, Note, MindNode, Deck, Flashcard
 import { StylusCanvas } from './StylusCanvas';
 import { playChimeSuccess, playTick } from '../utils/sound';
 import { FeynmanAiModal } from '../components/FeynmanAiModal';
+import { FeynmanVoiceRecorder } from '../components/FeynmanVoiceRecorder';
+import { RichNoteRenderer } from '../components/RichNoteRenderer';
 import {
+  buildFeynmanPrompt,
+  FEYNMAN_PROMPT_PRESETS,
   FEYNMAN_PREFS_EVENT,
   loadFeynmanAiPreferences,
+  truncateAtWordBoundary,
   type FeynmanAiPreferences,
+  type FeynmanPromptContext,
+  type FeynmanPromptTask,
 } from '../utils/feynmanAi';
 
 interface FeynmanWorkspaceProps {
@@ -85,6 +98,70 @@ function countWords(text: string): number {
   return trimmed.split(/\s+/).length;
 }
 
+/**
+ * Extracts key terms from a linked reference note (bolded terms, headings, backtick terms)
+ * so Blank-Page Recall Mode can highlight what the user recalled vs missed.
+ */
+function extractKeyTermsFromNote(markdown: string): string[] {
+  if (!markdown.trim()) return [];
+  const terms = new Set<string>();
+
+  const boldMatches = markdown.matchAll(/\*\*([^*\n]{2,64})\*\*/g);
+  for (const m of boldMatches) {
+    const clean = m[1].replace(/[`*_~[\]]/g, '').trim();
+    if (clean.length >= 2) terms.add(clean);
+  }
+
+  const headingMatches = markdown.matchAll(/^#{1,3}\s+([^\n]{2,64})$/gm);
+  for (const m of headingMatches) {
+    const clean = m[1].replace(/[#`*_~[\]]/g, '').trim();
+    if (clean.length >= 3) terms.add(clean);
+  }
+
+  const highlightMatches = markdown.matchAll(/==(?:[a-z]+:)?([^=\n]{2,64})==/gi);
+  for (const m of highlightMatches) {
+    const clean = m[1].trim();
+    if (clean.length >= 2) terms.add(clean);
+  }
+
+  // Fallback: if note has no bold/heading markers, pick top distinct capitalized/long words
+  if (terms.size === 0) {
+    const words = markdown
+      .replace(/[#*_`[\]()]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 6);
+    for (const w of words.slice(0, 10)) {
+      terms.add(w.replace(/[.,;:!?]+$/, ''));
+    }
+  }
+
+  return Array.from(terms).slice(0, 18);
+}
+
+async function copyPromptClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export const FeynmanWorkspace: React.FC<FeynmanWorkspaceProps> = ({
   initialNoteId,
   initialSessionId,
@@ -120,23 +197,37 @@ export const FeynmanWorkspace: React.FC<FeynmanWorkspaceProps> = ({
   const [newConfusionInput, setNewConfusionInput] = useState('');
   const [simplifiedSummary, setSimplifiedSummary] = useState('');
 
-  // Conversion feedback messages
+  // Conversion & toast feedback messages
   const [exportNoteMsg, setExportNoteMsg] = useState(false);
   const [exportCardsMsg, setExportCardsMsg] = useState(false);
   const [exportTaskMsg, setExportTaskMsg] = useState(false);
   const [turnIntoCardMsg, setTurnIntoCardMsg] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  // Copy-Ready Distinct Feynman Prompt Bar state
+  const [activePromptTask, setActivePromptTask] = useState<FeynmanPromptTask>('teach');
+  const [copiedPromptTask, setCopiedPromptTask] = useState<FeynmanPromptTask | null>(null);
+  const [showPromptPreview, setShowPromptPreview] = useState(false);
+
+  // Blank-Page Active Recall Mode state (Step 2)
+  const [recallModeActive, setRecallModeActive] = useState(false);
+  const [recallRevealed, setRecallRevealed] = useState(false);
 
   // Feynman AI Assistant & Entry Choice Modal state
   const [aiPrefs, setAiPrefs] = useState<FeynmanAiPreferences>(() =>
     loadFeynmanAiPreferences()
   );
-  const [isAiModalOpen, setIsAiModalOpen] = useState<boolean>(() => {
-    const initial = loadFeynmanAiPreferences();
-    return initial.aiEnabled && initial.preferredMode === null;
-  });
+  const [isAiModalOpen, setIsAiModalOpen] = useState(false);
   const [aiModalInitialView, setAiModalInitialView] = useState<
     'choose' | 'ollama' | 'byok' | 'external'
   >('choose');
+
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    window.setTimeout(() => {
+      setToastMsg((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  };
 
   useEffect(() => {
     loadData();
@@ -211,11 +302,11 @@ export const FeynmanWorkspace: React.FC<FeynmanWorkspaceProps> = ({
     }
   };
 
-  // Create new session
+  // Create new session (clean empty inputs — no hardcoded placeholder concept names)
   const handleNewSession = async (defaultTitle?: string, noteId?: string) => {
     const newSession: FeynmanSession = {
       id: `feynman-${Date.now()}`,
-      conceptName: defaultTitle || 'New Concept',
+      conceptName: defaultTitle?.trim() || '',
       linkedNoteId: noteId,
       explanation: '',
       gapNotes: [],
@@ -229,14 +320,9 @@ export const FeynmanWorkspace: React.FC<FeynmanWorkspaceProps> = ({
 
     await db.feynmanSessions.add(newSession);
     setSessions((prev) => [newSession, ...prev]);
+    setRecallModeActive(false);
+    setRecallRevealed(false);
     loadSessionIntoState(newSession);
-
-    const latestPrefs = loadFeynmanAiPreferences();
-    setAiPrefs(latestPrefs);
-    if (latestPrefs.aiEnabled && latestPrefs.preferredMode === null) {
-      setAiModalInitialView('choose');
-      setIsAiModalOpen(true);
-    }
   };
 
   const handleOpenAiAssistant = () => {
@@ -506,6 +592,55 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
   const explanationWords = countWords(explanation);
   const summaryWords = countWords(simplifiedSummary);
 
+  const linkedNote = notesList.find((n) => n.id === linkedNoteId) || null;
+  const feynmanPromptContext: FeynmanPromptContext = {
+    conceptName: conceptName.trim(),
+    explanation,
+    gapNotes,
+    confusionPoints,
+    simplifiedSummary,
+    linkedNoteTitle: linkedNote?.title,
+    linkedNoteContent: linkedNote?.content,
+  };
+
+  const activePromptPreviewText = buildFeynmanPrompt(
+    feynmanPromptContext,
+    activePromptTask
+  );
+
+  const handleCopyDistinctPrompt = async (task: FeynmanPromptTask) => {
+    setActivePromptTask(task);
+    const promptText = buildFeynmanPrompt(feynmanPromptContext, task);
+    const ok = await copyPromptClipboard(promptText);
+    if (ok) {
+      setCopiedPromptTask(task);
+      const preset = FEYNMAN_PROMPT_PRESETS.find((p) => p.id === task);
+      showToast(`Copied "${preset?.label || task}" prompt to clipboard!`);
+      window.setTimeout(() => {
+        setCopiedPromptTask((curr) => (curr === task ? null : curr));
+      }, 2200);
+    } else {
+      showToast('Could not access clipboard — expand preview to copy manually.');
+      setShowPromptPreview(true);
+    }
+  };
+
+  const recallAnalysis = React.useMemo(() => {
+    if (!linkedNote?.content) return { recalled: [] as string[], missed: [] as string[] };
+    const terms = extractKeyTermsFromNote(linkedNote.content);
+    const lowerRecall = explanation.toLowerCase();
+    const recalled: string[] = [];
+    const missed: string[] = [];
+    for (const term of terms) {
+      if (lowerRecall.includes(term.toLowerCase())) {
+        recalled.push(term);
+      } else {
+        missed.push(term);
+      }
+    }
+    return { recalled, missed };
+  }, [linkedNote?.content, explanation]);
+
   return (
     <div className="flex h-full w-full bg-oled-bg text-oled-text overflow-hidden select-none relative">
       {/* Sessions Left Sidebar (slide-over drawer on phones < 640px, docked on sm:+) */}
@@ -581,8 +716,11 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                 }`}
               >
                 <div className="flex items-start justify-between">
-                  <h4 className="text-xs font-bold text-white truncate max-w-[170px]">
-                    {sess.conceptName}
+                  <h4
+                    dir="auto"
+                    className="text-xs font-bold text-white truncate max-w-[170px]"
+                  >
+                    {sess.conceptName.trim() || 'Untitled Concept'}
                   </h4>
                   <button
                     onClick={(e) => handleDeleteSession(sess.id, e)}
@@ -669,9 +807,14 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                     <PanelLeftOpen className="w-4 h-4 text-brand-400" />
                   )}
                 </button>
-                <h3 className="text-base font-bold text-white flex items-center gap-2 truncate">
+                <h3
+                  dir="auto"
+                  className="text-base font-bold text-white flex items-center gap-2 truncate"
+                >
                   <Sparkles className="w-4 h-4 text-brand-400 flex-shrink-0" />
-                  <span className="truncate">{conceptName}</span>
+                  <span className="truncate">
+                    {conceptName.trim() || 'Untitled Concept'}
+                  </span>
                 </h3>
                 {/* Active Node 3-State Mastery Tag */}
                 <div className="flex items-center gap-1 bg-oled-card p-0.5 rounded-full border border-oled-border">
@@ -788,7 +931,102 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
           </header>
 
           {/* Stepper Body Content */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-6 md:p-8 max-w-4xl mx-auto w-full">
+          <div className="flex-1 overflow-y-auto p-4 sm:p-6 md:p-8 max-w-4xl mx-auto w-full space-y-5">
+            {toastMsg && (
+              <div className="px-4 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center justify-between gap-2">
+                <span>{toastMsg}</span>
+                <button
+                  type="button"
+                  onClick={() => setToastMsg(null)}
+                  className="p-0.5 hover:opacity-75"
+                  aria-label="Dismiss notification"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Distinct Copy-Ready Feynman Prompt Bar (Teach / Gaps / Convert / Quiz) */}
+            <div className="bg-oled-panel border border-oled-border rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-brand-400">
+                    Copy-Ready Feynman Prompts
+                  </div>
+                  <p className="text-[11px] text-oled-muted">
+                    Each button generates a distinct, focused prompt from your current concept, linked note, explanation, and gaps.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPromptPreview((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-oled-card border border-oled-border text-[11px] font-medium text-oled-muted hover:text-oled-text transition"
+                >
+                  {showPromptPreview ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  <span>{showPromptPreview ? 'Hide Prompt' : 'Preview Prompt'}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {FEYNMAN_PROMPT_PRESETS.map((preset) => {
+                  const isCopied = copiedPromptTask === preset.id;
+                  const isSelected = activePromptTask === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => void handleCopyDistinctPrompt(preset.id)}
+                      title={preset.description}
+                      className={`px-3 py-2 rounded-xl border text-left transition flex flex-col gap-0.5 min-h-[54px] ${
+                        isSelected
+                          ? 'bg-brand-500/15 border-brand-500/50 text-oled-text'
+                          : 'bg-oled-card border-oled-border hover:border-brand-500/40 text-oled-text'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold">{preset.shortLabel}</span>
+                        {isCopied ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                        ) : (
+                          <Copy className="w-3 h-3 text-oled-muted shrink-0" />
+                        )}
+                      </div>
+                      <span className="text-[10px] text-oled-muted leading-tight line-clamp-2">
+                        {preset.description}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {showPromptPreview && (
+                <div className="space-y-2 pt-1">
+                  <div className="flex items-center justify-between text-[11px] text-oled-muted">
+                    <span>
+                      Active prompt:{' '}
+                      <strong className="text-oled-text">
+                        {FEYNMAN_PROMPT_PRESETS.find((p) => p.id === activePromptTask)?.label}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDistinctPrompt(activePromptTask)}
+                      className="inline-flex items-center gap-1 text-brand-400 hover:underline font-semibold"
+                    >
+                      <Copy className="w-3 h-3" />
+                      Copy Again
+                    </button>
+                  </div>
+                  <pre
+                    dir="auto"
+                    className="p-3 rounded-xl bg-oled-bg border border-oled-border text-xs font-mono text-oled-text whitespace-pre-wrap max-h-56 overflow-y-auto leading-relaxed select-text"
+                  >
+                    {activePromptPreviewText}
+                  </pre>
+                </div>
+              )}
+            </div>
+
             {/* Step 1: Select Concept & Link Source */}
             {currentStep === 1 && (
               <div className="space-y-6 animate-in fade-in duration-200">
@@ -806,33 +1044,41 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                     </label>
                     <input
                       type="text"
+                      dir="auto"
                       value={conceptName}
                       onChange={(e) => {
                         setConceptName(e.target.value);
                         saveSession({ conceptName: e.target.value });
                       }}
-                      placeholder="e.g. Entropy & The Second Law of Thermodynamics"
-                      className="w-full bg-oled-card border border-oled-border rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-brand-500 font-semibold"
+                      placeholder="Type the concept you want to master (e.g. Osmosis, Bayes' Theorem, Supply & Demand)..."
+                      className="w-full bg-oled-card border border-oled-border rounded-xl px-4 py-2.5 text-sm text-oled-text placeholder:text-oled-muted focus:outline-none focus:border-brand-500 font-semibold"
                     />
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
                     <div>
                       <label className="text-[11px] uppercase font-bold text-oled-muted block mb-1">
-                        Link to Note in Vault (Optional)
+                        Link to Note in Vault (Dynamic Reference Context)
                       </label>
                       <select
                         value={linkedNoteId}
                         onChange={(e) => {
-                          setLinkedNoteId(e.target.value);
-                          saveSession({ linkedNoteId: e.target.value || undefined });
+                          const nextId = e.target.value;
+                          setLinkedNoteId(nextId);
+                          const chosen = notesList.find((n) => n.id === nextId);
+                          if (chosen && !conceptName.trim()) {
+                            setConceptName(chosen.title);
+                            saveSession({ linkedNoteId: nextId || undefined, conceptName: chosen.title });
+                          } else {
+                            saveSession({ linkedNoteId: nextId || undefined });
+                          }
                         }}
-                        className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+                        className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-oled-text focus:outline-none focus:border-brand-500"
                       >
-                        <option value="">(None)</option>
+                        <option value="">(None — freeform concept)</option>
                         {notesList.map((n) => (
                           <option key={n.id} value={n.id}>
-                            {n.title}
+                            {n.title || 'Untitled Note'}
                           </option>
                         ))}
                       </select>
@@ -848,7 +1094,7 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                           setLinkedNodeId(e.target.value);
                           saveSession({ linkedNodeId: e.target.value || undefined });
                         }}
-                        className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+                        className="w-full bg-oled-card border border-oled-border rounded-xl px-3 py-2 text-xs text-oled-text focus:outline-none focus:border-brand-500"
                       >
                         <option value="">(None)</option>
                         {nodesList.map((n) => (
@@ -859,6 +1105,35 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                       </select>
                     </div>
                   </div>
+
+                  {/* Dynamic Reference Note Preview (Word-boundary safe, never hardcoded) */}
+                  {linkedNote && (
+                    <div className="p-3.5 rounded-xl bg-oled-card border border-oled-border space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-brand-400 flex items-center gap-1.5">
+                          <BookOpen className="w-3.5 h-3.5" />
+                          Reference Note Context: {linkedNote.title}
+                        </span>
+                        {onNavigateToNotes && (
+                          <button
+                            type="button"
+                            onClick={() => onNavigateToNotes(linkedNote.id)}
+                            className="text-[11px] text-brand-400 hover:underline font-medium"
+                          >
+                            Open Note
+                          </button>
+                        )}
+                      </div>
+                      <p
+                        dir="auto"
+                        className="text-xs text-oled-muted whitespace-pre-wrap leading-relaxed"
+                      >
+                        {linkedNote.content.trim()
+                          ? truncateAtWordBoundary(linkedNote.content, 420)
+                          : 'This linked note does not have text yet.'}
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex justify-end">
@@ -873,36 +1148,185 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
               </div>
             )}
 
-            {/* Step 2: Teach It Simply + Stylus Scratchpad */}
+            {/* Step 2: Teach It Simply + Voice Dictation + Blank-Page Recall Mode + Stylus Scratchpad */}
             {currentStep === 2 && (
               <div className="space-y-6 animate-in fade-in duration-200">
-                <div className="bg-oled-panel border border-oled-border rounded-2xl p-6 space-y-4">
-                  <h4 className="text-sm font-bold text-white uppercase tracking-wider text-accent-300">
-                    2. Teach It in Plain Everyday Words
-                  </h4>
-                  <p className="text-xs text-oled-muted leading-relaxed">
-                    Write out your explanation as if speaking to a 10-year-old child or someone outside your discipline. Whenever you reach for a complicated formula or technical term, force yourself to replace it with a physical analogy.
-                  </p>
-
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] uppercase font-bold text-oled-muted">
-                        Plain-Language Explanation
-                      </span>
-                      <span className="text-[11px] font-mono text-zinc-500">
-                        {explanationWords} {explanationWords === 1 ? 'word' : 'words'}
-                      </span>
+                <div className="bg-oled-panel border border-oled-border rounded-2xl p-5 sm:p-6 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-bold uppercase tracking-wider text-accent-300">
+                        2. Teach It in Plain Everyday Words
+                      </h4>
+                      <p className="text-xs text-oled-muted leading-relaxed mt-1">
+                        Explain as if teaching a 12-year-old. Use voice dictation (EN / عربي), type, or toggle Blank-Page Recall to test your memory against your linked note.
+                      </p>
                     </div>
-                    <textarea
-                      value={explanation}
-                      onChange={(e) => {
-                        setExplanation(e.target.value);
-                        saveSession({ explanation: e.target.value });
-                      }}
-                      placeholder="Imagine a crowd of people in a room... The reason waves bundle up is..."
-                      rows={8}
-                      className="w-full bg-oled-card border border-oled-border rounded-xl p-4 text-sm text-white focus:outline-none focus:border-brand-500 resize-none font-sans leading-relaxed"
-                    />
+
+                    {/* Blank-Page Recall Mode Toggle */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecallModeActive((prev) => {
+                            const next = !prev;
+                            if (next) setRecallRevealed(false);
+                            return next;
+                          });
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition min-h-[36px] ${
+                          recallModeActive
+                            ? 'bg-accent-500/20 border-accent-500 text-accent-300'
+                            : 'bg-oled-card border-oled-border text-oled-text hover:border-accent-500/50'
+                        }`}
+                      >
+                        {recallModeActive ? <EyeOff className="w-3.5 h-3.5" /> : <Brain className="w-3.5 h-3.5 text-accent-400" />}
+                        <span>{recallModeActive ? 'Recall Mode ON' : 'Test My Recall'}</span>
+                      </button>
+
+                      {recallModeActive && (
+                        <button
+                          type="button"
+                          onClick={() => setRecallRevealed((v) => !v)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition min-h-[36px]"
+                        >
+                          {recallRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <GitCompare className="w-3.5 h-3.5" />}
+                          <span>{recallRevealed ? 'Hide Original' : 'Reveal & Compare'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Working EN / AR Voice Recorder */}
+                  <FeynmanVoiceRecorder
+                    onTranscriptChunk={(chunk) => {
+                      setExplanation((prev) => {
+                        const spacer = prev.trim().length > 0 ? (prev.endsWith(' ') || prev.endsWith('\n') ? '' : ' ') : '';
+                        const updated = `${prev}${spacer}${chunk}`;
+                        saveSession({ explanation: updated });
+                        return updated;
+                      });
+                    }}
+                    onStatusMessage={(msg) => showToast(msg)}
+                  />
+
+                  {/* Recall Mode Banner */}
+                  {recallModeActive && !recallRevealed && (
+                    <div className="px-3.5 py-2.5 rounded-xl bg-accent-500/10 border border-accent-500/30 text-xs text-oled-text flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        <strong>Blank-Page Recall Active:</strong> Your reference note is hidden. Explain from memory below, then click <strong>Reveal &amp; Compare</strong>.
+                      </span>
+                      {!linkedNote && (
+                        <span className="text-[11px] text-oled-muted">
+                          (Tip: link a note in Step 1 for automatic missing-term comparison.)
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Main Explanation Box (+ Side-by-Side Original Note Comparison when Revealed) */}
+                  <div
+                    className={`grid gap-4 ${
+                      recallModeActive && recallRevealed && linkedNote
+                        ? 'grid-cols-1 lg:grid-cols-2'
+                        : 'grid-cols-1'
+                    }`}
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] uppercase font-bold text-oled-muted">
+                          {recallModeActive ? 'Your Memory Recall' : 'Plain-Language Explanation'}
+                        </span>
+                        <span className="text-[11px] font-mono text-oled-muted">
+                          {explanationWords} {explanationWords === 1 ? 'word' : 'words'}
+                        </span>
+                      </div>
+                      <textarea
+                        dir="auto"
+                        value={explanation}
+                        onChange={(e) => {
+                          setExplanation(e.target.value);
+                          saveSession({ explanation: e.target.value });
+                        }}
+                        placeholder="Write or dictate your plain-language explanation from memory..."
+                        rows={8}
+                        className="w-full bg-oled-card border border-oled-border rounded-xl p-4 text-sm text-oled-text placeholder:text-oled-muted focus:outline-none focus:border-brand-500 resize-y font-sans leading-relaxed"
+                      />
+                    </div>
+
+                    {recallModeActive && recallRevealed && linkedNote && (
+                      <div className="space-y-2.5 bg-oled-card/60 border border-oled-border rounded-xl p-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] uppercase font-bold text-emerald-500 flex items-center gap-1.5">
+                            <Eye className="w-3.5 h-3.5" />
+                            Original Note: {linkedNote.title}
+                          </span>
+                          <span className="text-[10px] font-semibold text-oled-muted">
+                            {recallAnalysis.recalled.length}/
+                            {recallAnalysis.recalled.length + recallAnalysis.missed.length} key terms hit
+                          </span>
+                        </div>
+
+                        {/* Missing vs Recalled Key Terms Comparison */}
+                        {(recallAnalysis.missed.length > 0 || recallAnalysis.recalled.length > 0) && (
+                          <div className="space-y-2 pb-2 border-b border-oled-border">
+                            {recallAnalysis.missed.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[10px] font-bold uppercase text-amber-900 dark:text-amber-300">
+                                    Missed Key Terms ({recallAnalysis.missed.length})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const additions = recallAnalysis.missed
+                                        .map((t) => `Missed in recall: ${t}`)
+                                        .filter((t) => !confusionPoints.includes(t));
+                                      if (additions.length === 0) return;
+                                      const updated = [...confusionPoints, ...additions];
+                                      setConfusionPoints(updated);
+                                      saveSession({ confusionPoints: updated });
+                                      showToast(`Added ${additions.length} missed terms to Step 3 Gaps!`);
+                                    }}
+                                    className="text-[10px] font-semibold text-brand-400 hover:underline"
+                                  >
+                                    + Log Missed as Gaps
+                                  </button>
+                                </div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {recallAnalysis.missed.map((term) => (
+                                    <span
+                                      key={term}
+                                      dir="auto"
+                                      className="px-2 py-0.5 rounded-lg text-[11px] font-medium bg-amber-100 border border-amber-300 text-amber-950 dark:bg-amber-950/60 dark:border-amber-500/35 dark:text-amber-200"
+                                    >
+                                      {term}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {recallAnalysis.recalled.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {recallAnalysis.recalled.map((term) => (
+                                  <span
+                                    key={term}
+                                    dir="auto"
+                                    className="px-2 py-0.5 rounded-lg text-[11px] font-medium bg-emerald-100 border border-emerald-300 text-emerald-950 dark:bg-emerald-950/50 dark:border-emerald-500/35 dark:text-emerald-200"
+                                  >
+                                    ✓ {term}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="max-h-56 overflow-y-auto pr-1 text-xs">
+                          <RichNoteRenderer content={linkedNote.content} />
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Freehand Stylus Scratchpad Box */}
@@ -912,7 +1336,7 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                         <PenTool className="w-3.5 h-3.5 text-brand-400" />
                         Stylus Visual Diagram Scratchpad
                       </span>
-                      <span className="text-[10px] text-zinc-500">
+                      <span className="text-[10px] text-oled-muted">
                         Sketch analogies, arrows, and physical models
                       </span>
                     </div>
@@ -957,20 +1381,22 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                     Where did your explanation stutter? Which details did you gloss over or wave your hands at? Document each precise confusion point below.
                   </p>
 
-                  {/* Add Confusion Point */}
+                  {/* Add Confusion Point (High-Contrast in Both Light & Dark Mode) */}
                   <div className="space-y-3">
                     <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                       <input
                         type="text"
+                        dir="auto"
                         value={newConfusionInput}
                         onChange={(e) => setNewConfusionInput(e.target.value)}
                         onKeyDown={(e) => e.key === 'Enter' && handleAddConfusion()}
-                        placeholder="Log a specific confusion point (e.g. Why does frequency shift differently for moving source vs moving observer?)"
-                        className="flex-1 bg-oled-card border border-oled-border rounded-xl px-4 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+                        placeholder="Log a specific knowledge gap or blind spot you noticed..."
+                        className="flex-1 bg-amber-50/90 dark:bg-oled-card border border-amber-300 dark:border-oled-border rounded-xl px-4 py-2.5 text-xs text-amber-950 dark:text-white placeholder:text-amber-800/60 dark:placeholder:text-oled-muted focus:outline-none focus:border-amber-500"
                       />
                       <button
+                        type="button"
                         onClick={handleAddConfusion}
-                        className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-medium transition shrink-0"
+                        className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold transition shrink-0"
                       >
                         Add Gap
                       </button>
@@ -980,19 +1406,22 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                       {confusionPoints.map((pt, idx) => (
                         <div
                           key={idx}
-                          className="flex items-center justify-between p-3 rounded-xl bg-oled-card border border-amber-500/20 text-xs text-amber-200"
+                          dir="auto"
+                          className="flex items-center justify-between gap-2 p-3 rounded-xl bg-amber-100 border border-amber-300 text-amber-950 dark:bg-amber-950/60 dark:border-amber-500/35 dark:text-amber-200 text-xs font-medium"
                         >
-                          <div className="flex items-start gap-2">
-                            <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
-                            <span>{pt}</span>
+                          <div className="flex items-start gap-2 min-w-0">
+                            <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 flex-shrink-0 mt-0.5" />
+                            <span className="break-words">{pt}</span>
                           </div>
                           <button
+                            type="button"
                             onClick={() => {
                               const updated = confusionPoints.filter((_, i) => i !== idx);
                               setConfusionPoints(updated);
                               saveSession({ confusionPoints: updated });
                             }}
-                            className="p-1 text-zinc-500 hover:text-red-400"
+                            aria-label="Remove gap"
+                            className="p-1 text-amber-800/70 hover:text-red-600 dark:text-amber-300/70 dark:hover:text-red-400 shrink-0"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1000,8 +1429,8 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                       ))}
 
                       {confusionPoints.length === 0 && (
-                        <p className="text-xs text-zinc-500 italic p-2">
-                          No gaps logged yet. Click "Add Gap" above.
+                        <p className="text-xs text-oled-muted italic p-2">
+                          No gaps logged yet. Add a blind spot above or run the "Gaps" prompt.
                         </p>
                       )}
                     </div>
@@ -1048,14 +1477,15 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
                       </span>
                     </div>
                     <textarea
+                      dir="auto"
                       value={simplifiedSummary}
                       onChange={(e) => {
                         setSimplifiedSummary(e.target.value);
                         saveSession({ simplifiedSummary: e.target.value });
                       }}
-                      placeholder="The crystal-clear one-paragraph rule or intuition..."
+                      placeholder="Write your crystal-clear, one-paragraph rule or analogy..."
                       rows={4}
-                      className="w-full bg-oled-card border border-oled-border rounded-xl p-3 text-xs text-white focus:outline-none focus:border-brand-500 resize-none font-sans leading-relaxed"
+                      className="w-full bg-oled-card border border-oled-border rounded-xl p-3 text-xs text-oled-text placeholder:text-oled-muted focus:outline-none focus:border-brand-500 resize-none font-sans leading-relaxed"
                     />
                   </div>
 
@@ -1182,15 +1612,7 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
           initialView={aiModalInitialView}
           prefs={aiPrefs}
           onPrefsChange={setAiPrefs}
-          context={{
-            conceptName: conceptName || selectedSession?.conceptName || 'New Concept',
-            explanation,
-            gapNotes,
-            confusionPoints,
-            simplifiedSummary,
-            linkedNoteTitle: notesList.find((n) => n.id === linkedNoteId)?.title,
-            linkedNoteContent: notesList.find((n) => n.id === linkedNoteId)?.content,
-          }}
+          context={feynmanPromptContext}
           onAddGapFromAi={(gapText) => {
             if (!selectedSession) return;
             const updated = [...confusionPoints, gapText];

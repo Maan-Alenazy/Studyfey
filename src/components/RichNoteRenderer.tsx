@@ -847,6 +847,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
           return (
             <h3
               key={idx}
+              dir="auto"
               id={`heading-${currentNote.id}-${slugifyHeading(hText)}`}
               className={`text-base font-bold mt-4 mb-1.5 ${
                 isLightPaper ? 'text-indigo-900' : 'text-brand-300'
@@ -861,6 +862,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
           return (
             <h2
               key={idx}
+              dir="auto"
               id={`heading-${currentNote.id}-${slugifyHeading(hText)}`}
               className={`text-lg font-bold mt-5 mb-2 border-b pb-1 ${borderSubtle} ${
                 isLightPaper ? 'text-zinc-900' : 'text-accent-300'
@@ -875,6 +877,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
           return (
             <h1
               key={idx}
+              dir="auto"
               id={`heading-${currentNote.id}-${slugifyHeading(hText)}`}
               className={`text-2xl font-extrabold mt-5 mb-2.5 ${textPrimary}`}
             >
@@ -893,7 +896,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
         if (todoMatch) {
           const checked = todoMatch[2].toLowerCase() === 'x';
           return (
-            <div key={idx} className="flex items-start gap-2 my-1 pl-1">
+            <div key={idx} dir="auto" className="flex items-start gap-2 my-1 pl-1">
               <button
                 type="button"
                 onClick={() => handleToggleTodoLine(blk.lineIndex)}
@@ -909,7 +912,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
               >
                 {checked && <span className="text-[10px] font-bold leading-none">✓</span>}
               </button>
-              <div className={`text-sm leading-relaxed ${checked ? 'line-through opacity-55' : ''}`}>
+              <div dir="auto" className={`text-sm leading-relaxed flex-1 ${checked ? 'line-through opacity-55' : ''}`}>
                 {renderInline(todoMatch[3])}
               </div>
             </div>
@@ -921,7 +924,8 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
           return (
             <blockquote
               key={idx}
-              className={`border-l-2 pl-3 my-2 italic text-sm ${
+              dir="auto"
+              className={`border-s-2 ps-3 my-2 italic text-sm ${
                 isLightPaper
                   ? 'border-brand-500/70 text-zinc-600'
                   : 'border-brand-400/70 text-zinc-400'
@@ -935,9 +939,9 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
         // Bullet list
         if (line.startsWith('- ') || line.startsWith('* ')) {
           return (
-            <div key={idx} className="flex items-start gap-2 my-1 pl-2 text-sm leading-relaxed">
+            <div key={idx} dir="auto" className="flex items-start gap-2 my-1 ps-2 text-sm leading-relaxed">
               <span className="mt-2 h-1.5 w-1.5 rounded-full bg-brand-400 flex-shrink-0" />
-              <div>{renderInline(line.slice(2))}</div>
+              <div dir="auto" className="flex-1">{renderInline(line.slice(2))}</div>
             </div>
           );
         }
@@ -946,18 +950,18 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
         const numMatch = line.match(/^(\d+)\.\s+(.*)$/);
         if (numMatch) {
           return (
-            <div key={idx} className="flex items-start gap-2 my-1 pl-2 text-sm leading-relaxed">
+            <div key={idx} dir="auto" className="flex items-start gap-2 my-1 ps-2 text-sm leading-relaxed">
               <span className="text-brand-400 font-mono text-xs mt-0.5 font-semibold flex-shrink-0">
                 {numMatch[1]}.
               </span>
-              <div>{renderInline(numMatch[2])}</div>
+              <div dir="auto" className="flex-1">{renderInline(numMatch[2])}</div>
             </div>
           );
         }
 
         // Paragraph
         return (
-          <p key={idx} className="my-1.5 leading-relaxed text-sm">
+          <p key={idx} dir="auto" className="my-1.5 leading-relaxed text-sm">
             {renderInline(line)}
           </p>
         );

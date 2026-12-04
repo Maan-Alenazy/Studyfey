@@ -232,6 +232,9 @@ export interface FlashcardSourceRef {
 
 export interface QuickCardDraft {
   text?: string;
+  presetFront?: string;
+  presetBack?: string;
+  isCloze?: boolean;
   imageDataUrl?: string;
   sourceRef: FlashcardSourceRef;
 }

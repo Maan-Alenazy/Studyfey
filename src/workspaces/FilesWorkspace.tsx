@@ -34,6 +34,13 @@ import {
   PanelLeftOpen,
   LayoutTemplate,
   Layers,
+  Highlighter,
+  CheckSquare,
+  Link2,
+  List,
+  Compass,
+  Share2,
+  Slash,
 } from 'lucide-react';
 import { db } from '../db';
 import { deleteNotePageAnnotations } from '../db/mediaAndTemplatesDb';
@@ -87,6 +94,10 @@ import {
   loadBookNavSettings,
   saveBookNavSettings,
 } from '../utils/bookNavSettings';
+import {
+  convertSelectionToBullets,
+  createClozeCardFromSelection,
+} from '../utils/cloze';
 
 function splitNoteIntoPages(content: string): string[] {
   const trimmed = content.trim();
@@ -142,6 +153,8 @@ interface FilesWorkspaceProps {
   attachmentRefreshTick?: number;
   isSidebarCollapsed?: boolean;
   onSetSidebarCollapsed?: React.Dispatch<React.SetStateAction<boolean>>;
+  onOpenQuickTour?: () => void;
+  onShareNotePack?: (noteId: string) => void;
 }
 
 type EditorMode = 'annotate' | 'split' | 'stylus' | 'edit' | 'preview';
@@ -160,6 +173,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   attachmentRefreshTick,
   isSidebarCollapsed: controlledSidebarCollapsed,
   onSetSidebarCollapsed,
+  onOpenQuickTour,
+  onShareNotePack,
 }) => {
   const [folders, setFolders] = useState<FolderType[]>([]);
   const [notes, setNotes] = useState<NoteType[]>([]);
@@ -238,10 +253,13 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     saveBookNavSettings({ notesNavMode: mode });
   };
 
-  // Selected text / KaTeX formula in Markdown editor or live preview -> "Make Flashcard"
+  // Selected text / KaTeX formula in Markdown editor or live preview -> Floating Recall Pill
   const [selectedMarkdownText, setSelectedMarkdownText] = useState<{
     text: string;
     scrollPercent: number;
+    source: 'textarea' | 'preview';
+    selectionStart?: number;
+    selectionEnd?: number;
   } | null>(null);
 
   // Jump-back from Flashcard source badge
@@ -262,6 +280,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     if (!selectedNote) return;
     let text = '';
     let scrollPercent = 0;
+    let selectionStart: number | undefined;
+    let selectionEnd: number | undefined;
 
     if (source === 'textarea' && textareaRef.current) {
       const ta = textareaRef.current;
@@ -269,6 +289,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
       const end = ta.selectionEnd ?? 0;
       if (end > start) {
         text = ta.value.slice(start, end).trim();
+        selectionStart = start;
+        selectionEnd = end;
         const maxScroll = Math.max(1, ta.scrollHeight - ta.clientHeight);
         scrollPercent =
           ta.scrollHeight > ta.clientHeight
@@ -291,7 +313,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }
 
     if (text.length >= 2) {
-      setSelectedMarkdownText({ text, scrollPercent });
+      setSelectedMarkdownText({ text, scrollPercent, source, selectionStart, selectionEnd });
     } else {
       setSelectedMarkdownText(null);
     }
@@ -311,6 +333,97 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     });
     setSelectedMarkdownText(null);
     window.getSelection()?.removeAllRanges();
+  };
+
+  const handleMakeClozeFromMarkdown = () => {
+    if (!selectedNote || !selectedMarkdownText || !onCreateFlashcard) return;
+    // Extract surrounding line as context if selection came from textarea
+    let surroundingLine: string | undefined;
+    if (
+      selectedMarkdownText.source === 'textarea' &&
+      typeof selectedMarkdownText.selectionStart === 'number'
+    ) {
+      const before = noteContent.lastIndexOf('\n', selectedMarkdownText.selectionStart - 1);
+      const after = noteContent.indexOf('\n', selectedMarkdownText.selectionEnd ?? selectedMarkdownText.selectionStart);
+      surroundingLine = noteContent
+        .slice(before === -1 ? 0 : before + 1, after === -1 ? noteContent.length : after)
+        .trim();
+    }
+    const cloze = createClozeCardFromSelection(selectedMarkdownText.text, surroundingLine);
+    onCreateFlashcard({
+      text: selectedMarkdownText.text,
+      presetFront: cloze.front,
+      presetBack: cloze.back,
+      isCloze: true,
+      sourceRef: {
+        noteId: selectedNote.id,
+        noteTitle: noteTitle || selectedNote.title,
+        scrollPercent: selectedMarkdownText.scrollPercent,
+        kind: 'markdown',
+        excerpt: selectedMarkdownText.text.slice(0, 120),
+      },
+    });
+    setSelectedMarkdownText(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const handleConvertSelectionToBullets = () => {
+    if (!selectedNote || !selectedMarkdownText) return;
+    const bullets = convertSelectionToBullets(selectedMarkdownText.text);
+    if (!bullets) return;
+
+    if (
+      selectedMarkdownText.source === 'textarea' &&
+      typeof selectedMarkdownText.selectionStart === 'number' &&
+      typeof selectedMarkdownText.selectionEnd === 'number'
+    ) {
+      const start = selectedMarkdownText.selectionStart;
+      const end = selectedMarkdownText.selectionEnd;
+      const nextContent =
+        noteContent.slice(0, start) + bullets + noteContent.slice(end);
+      setNoteContent(nextContent);
+      showFeyNotice('Converted selection into bullet points.', 'success');
+    } else {
+      const matchIdx = noteContent.indexOf(selectedMarkdownText.text);
+      if (matchIdx >= 0) {
+        const nextContent =
+          noteContent.slice(0, matchIdx) +
+          bullets +
+          noteContent.slice(matchIdx + selectedMarkdownText.text.length);
+        setNoteContent(nextContent);
+        showFeyNotice('Converted selection into bullet points.', 'success');
+      } else {
+        setNoteContent((prev) => `${prev.trimEnd()}\n\n${bullets}\n`);
+        showFeyNotice('Added bulleted summary to the end of your note.', 'success');
+      }
+    }
+    setSelectedMarkdownText(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  // Trigger [[Link]] autocomplete picker or / Slash Command menu right from the visual toolbar
+  const triggerEditorToken = (token: '[[' | '/') => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const start = ta.selectionStart ?? noteContent.length;
+    const end = ta.selectionEnd ?? noteContent.length;
+    const prefix =
+      token === '/' && start > 0 && !/[\s\n]/.test(noteContent[start - 1])
+        ? ' '
+        : '';
+    const insertion = `${prefix}${token}`;
+    const nextValue = noteContent.slice(0, start) + insertion + noteContent.slice(end);
+    const nextCursor = start + insertion.length;
+    setNoteContent(nextValue);
+
+    window.setTimeout(() => {
+      ta.focus();
+      ta.setSelectionRange(nextCursor, nextCursor);
+      // Synthesize React change event flow via noteCommands helper
+      noteCommands.handleEditorChange({
+        target: { value: nextValue, selectionStart: nextCursor },
+      } as unknown as React.ChangeEvent<HTMLTextAreaElement>);
+    }, 20);
   };
 
   // Clear selection toast when switching notes or modes
@@ -1101,6 +1214,21 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
             </div>
           )}
         </div>
+
+        {/* Quick Tour Sidebar Footer Button */}
+        {onOpenQuickTour && (
+          <div className="p-2.5 border-t border-oled-border">
+            <button
+              type="button"
+              onClick={onOpenQuickTour}
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-brand-500/10 hover:bg-brand-500/20 border border-brand-500/30 text-brand-400 text-xs font-semibold transition"
+              title="Open the 60-Second Visual Quick Tour Guide"
+            >
+              <Compass className="w-3.5 h-3.5" />
+              <span>Quick Tour (60s Guide)</span>
+            </button>
+          </div>
+        )}
       </aside>
       </>
       )}
@@ -1131,6 +1259,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
               </button>
               <input
                 type="text"
+                dir="auto"
                 value={noteTitle}
                 onChange={(e) => setNoteTitle(e.target.value)}
                 placeholder="Note Title..."
@@ -1210,6 +1339,18 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 >
                   <BookOpen className="w-3.5 h-3.5" />
                   <span className="hidden lg:inline">Open Document</span>
+                </button>
+              )}
+
+              {onShareNotePack && (
+                <button
+                  type="button"
+                  onClick={() => onShareNotePack(selectedNote.id)}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-brand-500/15 border border-brand-500/30 text-brand-300 hover:bg-brand-500/25 text-xs font-semibold transition"
+                  title="Bundle this note + an optional flashcard deck into a shareable /s/:slug Study Pack link"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span className="hidden xl:inline">Share Pack</span>
                 </button>
               )}
 
@@ -1484,81 +1625,139 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
             </div>
           )}
 
-          {/* Markdown Formatting Toolbar (Visible in edit and split modes) */}
+          {/* No-Code Visual Formatting Toolbar (Sticky above editor in split & edit modes) */}
           {(editorMode === 'split' || editorMode === 'edit') && (
-            <div className="flex flex-wrap items-center gap-1 px-4 py-1.5 bg-oled-card border-b border-oled-border text-xs">
+            <div className="sticky top-0 z-20 flex flex-wrap items-center gap-1 px-3 sm:px-4 py-1.5 bg-oled-card border-b border-oled-border text-xs">
               <button
-                onClick={() => injectMarkdown('**', '**', 'bold text')}
-                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-bold"
-                title="Bold"
-              >
-                B
-              </button>
-              <button
-                onClick={() => injectMarkdown('*', '*', 'italic text')}
-                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 italic"
-                title="Italic"
-              >
-                I
-              </button>
-              <div className="h-4 w-[1px] bg-oled-border mx-1" />
-              <button
-                onClick={() => injectMarkdown('# ', '', 'Heading 1')}
-                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-semibold"
+                type="button"
+                onClick={() => injectMarkdown('# ', '', 'Heading')}
+                className="px-2 py-1 rounded-lg hover:bg-oled-hover text-oled-text font-bold"
                 title="Heading 1"
               >
                 H1
               </button>
               <button
-                onClick={() => injectMarkdown('## ', '', 'Heading 2')}
-                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-semibold"
+                type="button"
+                onClick={() => injectMarkdown('## ', '', 'Subheading')}
+                className="px-2 py-1 rounded-lg hover:bg-oled-hover text-oled-text font-semibold"
                 title="Heading 2"
               >
                 H2
               </button>
               <button
-                onClick={() => injectMarkdown('### ', '', 'Heading 3')}
-                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-semibold"
+                type="button"
+                onClick={() => injectMarkdown('### ', '', 'Section')}
+                className="px-2 py-1 rounded-lg hover:bg-oled-hover text-oled-text font-semibold"
                 title="Heading 3"
               >
                 H3
               </button>
-              <div className="h-4 w-[1px] bg-oled-border mx-1" />
-              {/* KaTeX Math Equations */}
+              <div className="h-4 w-[1px] bg-oled-border mx-0.5" />
               <button
+                type="button"
+                onClick={() => injectMarkdown('**', '**', 'bold text')}
+                className="px-2 py-1 rounded-lg hover:bg-oled-hover text-oled-text font-bold"
+                title="Bold"
+              >
+                B
+              </button>
+              <button
+                type="button"
+                onClick={() => injectMarkdown('*', '*', 'italic text')}
+                className="px-2 py-1 rounded-lg hover:bg-oled-hover text-oled-text italic"
+                title="Italic"
+              >
+                I
+              </button>
+              <button
+                type="button"
+                onClick={() => injectMarkdown('==yellow:', '==', 'key concept')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 font-semibold"
+                title="Highlight text"
+              >
+                <Highlighter className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Highlight</span>
+              </button>
+              <div className="h-4 w-[1px] bg-oled-border mx-0.5" />
+              <button
+                type="button"
+                onClick={() => injectMarkdown('- ', '', 'Bullet item')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-oled-hover text-oled-text"
+                title="Bullet List"
+              >
+                <List className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Bullet</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => injectMarkdown('- [ ] ', '', 'Study task')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-oled-hover text-oled-text"
+                title="Checklist"
+              >
+                <CheckSquare className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="hidden md:inline">Checklist</span>
+              </button>
+              <div className="h-4 w-[1px] bg-oled-border mx-0.5" />
+              <button
+                type="button"
+                onClick={() => triggerEditorToken('[[')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-accent-500/15 hover:bg-accent-500/25 text-accent-300 font-semibold"
+                title="Insert [[Link]] to another note"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>[[Link]]</span>
+              </button>
+              {onCreateFlashcard && selectedNote && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ta = textareaRef.current;
+                    const selected =
+                      ta && ta.selectionEnd > ta.selectionStart
+                        ? ta.value.slice(ta.selectionStart, ta.selectionEnd).trim()
+                        : '';
+                    onCreateFlashcard({
+                      text: selected || noteTitle || selectedNote.title,
+                      sourceRef: {
+                        noteId: selectedNote.id,
+                        noteTitle: noteTitle || selectedNote.title,
+                        kind: 'markdown',
+                        excerpt: (selected || noteTitle).slice(0, 120),
+                      },
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 font-semibold"
+                  title="Create a linked Flashcard from selection or note"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline">Flashcard</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => triggerEditorToken('/')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-brand-500/15 hover:bg-brand-500/25 text-brand-300 font-semibold"
+                title="Open / Slash Commands menu"
+              >
+                <Slash className="w-3 h-3" />
+                <span>Commands</span>
+              </button>
+              <div className="h-4 w-[1px] bg-oled-border mx-0.5" />
+              {/* KaTeX Math & Block helpers */}
+              <button
+                type="button"
                 onClick={() => injectMarkdown('$$\n', '\n$$', '\\int_{a}^{b} f(x) dx')}
-                className="flex items-center gap-1 px-2 py-1 rounded bg-brand-500/15 text-brand-300 hover:bg-brand-500/25 font-mono text-[11px]"
+                className="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-oled-hover text-brand-300 font-mono text-[11px]"
                 title="Insert Block KaTeX Equation"
               >
                 <Sigma className="w-3.5 h-3.5" />
-                <span>$$ Math</span>
+                <span>Math</span>
               </button>
               <button
-                onClick={() => injectMarkdown('$', '$', 'E = mc^2')}
-                className="px-2 py-1 rounded hover:bg-zinc-800 text-brand-300 font-mono text-[11px]"
-                title="Insert Inline Math ($...$)"
-              >
-                $x$
-              </button>
-              <div className="h-4 w-[1px] bg-oled-border mx-1" />
-              <button
-                onClick={() => injectMarkdown('- ', '', 'Bullet item')}
-                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300"
-                title="Bullet List"
-              >
-                • List
-              </button>
-              <button
-                onClick={() => injectMarkdown('```\n', '\n```', 'code here')}
-                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 font-mono text-[11px]"
-                title="Code Block"
-              >
-                {'</>'}
-              </button>
-              <button
-                onClick={() => injectMarkdown('> ', '', 'Quote here')}
-                className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 italic"
-                title="Blockquote"
+                type="button"
+                onClick={() => injectMarkdown('> ', '', 'Key takeaway')}
+                className="px-2 py-1 rounded-lg hover:bg-oled-hover text-oled-muted hover:text-oled-text italic"
+                title="Quote / Callout"
               >
                 Quote
               </button>
@@ -1614,14 +1813,15 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 <div className="h-full flex flex-col p-4 bg-oled-bg relative">
                   <textarea
                     ref={textareaRef}
+                    dir="auto"
                     value={noteContent}
                     onChange={noteCommands.handleEditorChange}
                     onKeyDown={noteCommands.handleEditorKeyDown}
                     onMouseUp={() => handleMarkdownSelectionCapture('textarea')}
                     onKeyUp={() => handleMarkdownSelectionCapture('textarea')}
                     onTouchEnd={() => handleMarkdownSelectionCapture('textarea')}
-                    placeholder="Type / for commands, ![[ to embed a note, or $E=mc^2$ for math..."
-                    className="w-full h-full bg-transparent text-sm text-zinc-200 font-mono leading-relaxed resize-none focus:outline-none"
+                    placeholder="Start writing, click toolbar buttons above, or type / for quick blocks..."
+                    className="w-full h-full bg-transparent text-sm text-oled-text font-mono leading-relaxed resize-none focus:outline-none"
                     spellCheck="false"
                   />
                   {noteCommands.slashTrigger && (
@@ -1685,14 +1885,15 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
               >
                 <textarea
                   ref={textareaRef}
+                  dir="auto"
                   value={noteContent}
                   onChange={noteCommands.handleEditorChange}
                   onKeyDown={noteCommands.handleEditorKeyDown}
                   onMouseUp={() => handleMarkdownSelectionCapture('textarea')}
                   onKeyUp={() => handleMarkdownSelectionCapture('textarea')}
                   onTouchEnd={() => handleMarkdownSelectionCapture('textarea')}
-                  placeholder="Type / for commands, ![[ to embed a note, or Ctrl+P for palette..."
-                  className="w-full h-full bg-transparent text-sm text-zinc-200 font-mono leading-relaxed resize-none focus:outline-none"
+                  placeholder="Start writing, click toolbar buttons above, or type / for quick blocks..."
+                  className="w-full h-full bg-transparent text-sm text-oled-text font-mono leading-relaxed resize-none focus:outline-none"
                   spellCheck="false"
                 />
                 {noteCommands.slashTrigger && (
@@ -1980,21 +2181,45 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 </div>
               )}
 
-            {/* Floating "Make Flashcard" Button for Highlighted Text / KaTeX Formula */}
+            {/* Floating Active Recall Selection Pill: Flashcard / Cloze / Bullet Points */}
             {selectedMarkdownText &&
-              onCreateFlashcard &&
               (editorMode === 'split' || editorMode === 'edit' || editorMode === 'preview') && (
-                <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3 py-2 rounded-2xl bg-black/90 backdrop-blur-md border border-brand-500/50 shadow-2xl text-xs animate-in fade-in slide-in-from-bottom-2">
-                  <span className="max-w-[200px] truncate text-zinc-300 italic">
+                <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-40 flex flex-wrap items-center justify-center gap-1.5 px-3 py-2 rounded-2xl bg-zinc-950/95 backdrop-blur-md border border-brand-500/50 shadow-2xl text-xs max-w-[95vw] animate-in fade-in slide-in-from-bottom-2">
+                  <span
+                    dir="auto"
+                    className="max-w-[140px] sm:max-w-[180px] truncate text-zinc-300 italic hidden sm:inline"
+                  >
                     "{selectedMarkdownText.text}"
                   </span>
+                  {onCreateFlashcard && (
+                    <button
+                      type="button"
+                      onClick={handleMakeFlashcardFromMarkdown}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-brand-600 hover:bg-brand-500 text-white font-bold transition shadow-sm"
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>Flashcard</span>
+                    </button>
+                  )}
+                  {onCreateFlashcard && (
+                    <button
+                      type="button"
+                      onClick={handleMakeClozeFromMarkdown}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold transition shadow-sm"
+                      title="Create a fill-in-the-blank {{c1::Cloze}} card"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Create Cloze</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={handleMakeFlashcardFromMarkdown}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold transition shadow-sm"
+                    onClick={handleConvertSelectionToBullets}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition shadow-sm"
+                    title="Convert selected paragraph into clean bullet points"
                   >
-                    <Layers className="w-3.5 h-3.5" />
-                    <span>Make Flashcard</span>
+                    <List className="w-3.5 h-3.5" />
+                    <span>Bullets</span>
                   </button>
                   <button
                     type="button"

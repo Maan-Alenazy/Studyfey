@@ -95,7 +95,13 @@ export const QuickFlashcardModal: React.FC<QuickFlashcardModalProps> = ({
     const hasImg = Boolean(draft.imageDataUrl);
     const initialText = (draft.text || '').trim();
 
-    if (hasImg) {
+    if (draft.presetFront !== undefined || draft.presetBack !== undefined) {
+      setPlacement('front');
+      setFrontDraftDataUrl(draft.imageDataUrl);
+      setBackDraftDataUrl(undefined);
+      setFrontText(draft.presetFront || initialText);
+      setBackText(draft.presetBack || initialText);
+    } else if (hasImg) {
       setPlacement('front');
       setFrontDraftDataUrl(draft.imageDataUrl);
       setBackDraftDataUrl(undefined);
@@ -348,7 +354,16 @@ export const QuickFlashcardModal: React.FC<QuickFlashcardModalProps> = ({
               <Layers className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm font-bold text-white">Create Linked Flashcard</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-bold text-white">
+                  {draft.isCloze ? 'Create Cloze Flashcard' : 'Create Linked Flashcard'}
+                </h2>
+                {draft.isCloze && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 border border-amber-500/40 text-amber-300">
+                    {'{{c1::Cloze}}'}
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-1.5 text-[11px] text-brand-300 mt-0.5 truncate">
                 <MapPin className="w-3 h-3 flex-shrink-0" />
                 <span className="truncate">{sourceBadge}</span>
@@ -387,6 +402,7 @@ export const QuickFlashcardModal: React.FC<QuickFlashcardModalProps> = ({
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
+                    dir="auto"
                     value={newDeckTitle}
                     onChange={(e) => setNewDeckTitle(e.target.value)}
                     placeholder="Deck name..."
@@ -530,11 +546,12 @@ export const QuickFlashcardModal: React.FC<QuickFlashcardModalProps> = ({
               </div>
             )}
             <textarea
+              dir="auto"
               rows={3}
               value={frontText}
               onChange={(e) => setFrontText(e.target.value)}
               onPaste={(e) => handlePaste('front', e)}
-              placeholder="Write question, KaTeX math ($E=mc^2$), or press Ctrl+V to paste a diagram..."
+              placeholder="Write question, {{c1::cloze term}}, KaTeX math ($E=mc^2$), or press Ctrl+V to paste a diagram..."
               className="w-full bg-oled-card border border-oled-border rounded-xl p-3 text-xs text-white font-mono focus:outline-none focus:border-brand-500 resize-none"
             />
           </div>
@@ -584,6 +601,7 @@ export const QuickFlashcardModal: React.FC<QuickFlashcardModalProps> = ({
               </div>
             )}
             <textarea
+              dir="auto"
               rows={3}
               value={backText}
               onChange={(e) => setBackText(e.target.value)}
