@@ -239,6 +239,22 @@ export interface QuickCardDraft {
   sourceRef: FlashcardSourceRef;
 }
 
+export interface PendingLassoCard {
+  sourceRef: FlashcardSourceRef;
+  deckId: string;
+  frontText: string;
+  backText: string;
+  frontImageId?: string;
+  backImageId?: string;
+  frontImageDataUrl?: string;
+  backImageDataUrl?: string;
+  placement: 'front' | 'back';
+  /** When non-null, modal is minimized while the canvas actively captures this side */
+  capturingSide: 'front' | 'back' | null;
+  isCloze?: boolean;
+  originalText?: string;
+}
+
 export type BookNavMode = 'horizontal' | 'vertical' | 'floating';
 
 export interface Flashcard {

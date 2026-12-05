@@ -931,7 +931,7 @@ ${confusionPoints.length > 0 ? confusionPoints.map((c) => `- ${c}`).join('\n') :
           </header>
 
           {/* Stepper Body Content */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-6 md:p-8 max-w-4xl mx-auto w-full space-y-5">
+          <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6 md:p-8 max-w-4xl xl:max-w-5xl mx-auto w-full space-y-5">
             {toastMsg && (
               <div className="px-4 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center justify-between gap-2">
                 <span>{toastMsg}</span>

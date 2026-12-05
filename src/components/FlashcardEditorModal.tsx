@@ -428,14 +428,17 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in duration-150"
+      className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/75 backdrop-blur-sm animate-in fade-in duration-150"
       onClick={onClose}
     >
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]"
+        className="w-full max-w-full sm:max-w-2xl bg-oled-panel border-t sm:border border-oled-border rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[94dvh] sm:max-h-[90dvh]"
       >
+        <div className="sm:hidden flex justify-center pt-2 pb-0.5 flex-shrink-0">
+          <div className="w-10 h-1 rounded-full bg-zinc-700" />
+        </div>
         <input
           ref={frontFileRef}
           type="file"
@@ -452,7 +455,7 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
         />
 
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-oled-border">
+        <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 sm:py-4 border-b border-oled-border flex-shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-brand-500/15 border border-brand-500/30 flex items-center justify-center text-brand-400 flex-shrink-0">
               <Layers className="w-4 h-4" />
@@ -514,18 +517,18 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-oled-border bg-oled-card/50 flex items-center justify-end gap-2">
+        <div className="px-4 sm:px-5 py-3.5 pb-safe border-t border-oled-border bg-oled-card/90 backdrop-blur-sm flex items-center justify-end gap-2 flex-shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-2 rounded-xl border border-oled-border text-xs font-medium text-oled-muted hover:text-white hover:bg-oled-hover transition"
+            className="px-4 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 rounded-xl border border-oled-border text-xs font-medium text-oled-muted hover:text-white hover:bg-oled-hover transition"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={!canSave || saving || busySide !== null}
-            className="flex items-center gap-1.5 px-5 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold shadow-sm transition disabled:opacity-40"
+            className="flex items-center justify-center gap-1.5 px-5 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold shadow-sm transition disabled:opacity-40"
           >
             <Check className="w-3.5 h-3.5" />
             <span>{saving ? 'Saving...' : editingCard ? 'Save Changes' : 'Add Flashcard'}</span>

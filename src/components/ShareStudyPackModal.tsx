@@ -156,14 +156,23 @@ export const ShareStudyPackModal: React.FC<ShareStudyPackModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-[115] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-2xl bg-oled-surface border border-oled-border shadow-2xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-oled-border flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
+    <div
+      className="fixed inset-0 z-[115] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/70 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl bg-oled-surface border-t sm:border border-oled-border shadow-2xl overflow-hidden flex flex-col max-h-[92dvh]"
+      >
+        <div className="sm:hidden flex justify-center pt-2 pb-0.5 flex-shrink-0">
+          <div className="w-10 h-1 rounded-full bg-zinc-700" />
+        </div>
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-oled-border flex items-center justify-between gap-3 flex-shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 flex-shrink-0">
               <Share2 size={18} />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2 className="text-sm font-bold text-oled-text">
                 Share Study Pack
               </h2>
@@ -175,14 +184,14 @@ export const ShareStudyPackModal: React.FC<ShareStudyPackModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-lg text-oled-muted hover:text-oled-text hover:bg-oled-card transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center"
+            className="p-2 rounded-lg text-oled-muted hover:text-oled-text hover:bg-oled-card transition-colors min-h-[44px] min-w-[44px] flex items-center justify-center flex-shrink-0"
             title="Close"
           >
             <X size={16} />
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="p-4 sm:p-5 pb-safe overflow-y-auto space-y-4">
           <div className="space-y-1.5">
             <label className="text-[11px] font-semibold uppercase tracking-wider text-oled-muted">
               Pack Title

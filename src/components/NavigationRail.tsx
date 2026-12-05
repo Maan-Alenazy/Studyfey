@@ -31,13 +31,18 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
   isCollapsed = false,
   onToggleCollapse,
 }) => {
-  const navItems: Array<{ id: WorkspaceTab; label: string; icon: React.FC<{ className?: string }> }> = [
+  const navItems: Array<{
+    id: WorkspaceTab;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+    tourId?: string;
+  }> = [
     { id: 'files', label: 'Files', icon: FolderKanban },
-    { id: 'mind', label: 'My Mind', icon: Brain },
-    { id: 'books', label: 'Books', icon: BookOpen },
-    { id: 'cards', label: 'Cards', icon: Layers },
+    { id: 'mind', label: 'My Mind', icon: Brain, tourId: 'nav-graph' },
+    { id: 'books', label: 'Books', icon: BookOpen, tourId: 'nav-books' },
+    { id: 'cards', label: 'Cards', icon: Layers, tourId: 'nav-cards' },
     { id: 'tasks', label: 'Tasks', icon: CheckSquare },
-    { id: 'feynman', label: 'Feynman', icon: Sparkles },
+    { id: 'feynman', label: 'Feynman', icon: Sparkles, tourId: 'nav-feynman' },
   ];
 
   const isVaultHidden = currentTab !== 'files' || isCollapsed;
@@ -95,6 +100,7 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
             <button
               key={item.id}
               type="button"
+              data-tour={item.tourId}
               onClick={() => onSelectTab(item.id)}
               className={`relative group flex flex-col items-center justify-center w-12 sm:w-14 h-12 rounded-xl transition-all duration-200 ${
                 isActive
@@ -162,13 +168,18 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   onSelectTab,
   onOpenSettings,
 }) => {
-  const items: Array<{ id: WorkspaceTab; label: string; icon: React.FC<{ className?: string }> }> = [
+  const items: Array<{
+    id: WorkspaceTab;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+    tourId?: string;
+  }> = [
     { id: 'files', label: 'Files', icon: FolderKanban },
-    { id: 'mind', label: 'Mind', icon: Brain },
-    { id: 'books', label: 'Books', icon: BookOpen },
-    { id: 'cards', label: 'Cards', icon: Layers },
+    { id: 'mind', label: 'Mind', icon: Brain, tourId: 'nav-graph' },
+    { id: 'books', label: 'Books', icon: BookOpen, tourId: 'nav-books' },
+    { id: 'cards', label: 'Cards', icon: Layers, tourId: 'nav-cards' },
     { id: 'tasks', label: 'Tasks', icon: CheckSquare },
-    { id: 'feynman', label: 'Feynman', icon: Sparkles },
+    { id: 'feynman', label: 'Feynman', icon: Sparkles, tourId: 'nav-feynman' },
   ];
 
   return (
@@ -183,6 +194,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
           <button
             key={`mobile-nav-${item.id}`}
             type="button"
+            data-tour={item.tourId}
             onClick={() => onSelectTab(item.id)}
             className={`relative flex flex-col items-center justify-center min-w-[48px] min-h-[48px] flex-1 px-1 py-1 rounded-xl transition ${
               isActive

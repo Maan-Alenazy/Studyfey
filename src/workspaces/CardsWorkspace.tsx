@@ -844,10 +844,10 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
 
       {/* Main Deck View or Active FSRS Study Mode */}
       {selectedDeck ? (
-        <main className="flex-1 flex flex-col h-full overflow-hidden bg-oled-bg">
+        <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-oled-bg">
           {isStudying ? (
             /* Active FSRS Card-Flip Study Mode */
-            <div className="flex-1 flex flex-col p-6 max-w-2xl mx-auto w-full justify-between overflow-y-auto">
+            <div className="flex-1 flex flex-col p-4 sm:p-6 max-w-4xl mx-auto w-full justify-between overflow-y-auto overflow-x-hidden">
               {/* Header */}
               <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-oled-border">
                 <div>
@@ -1257,7 +1257,8 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
 
               {/* Compact FSRS Stats + 7-Day Upcoming Review Forecast Bar */}
               {selectedDeckStats && (
-                <div className="px-6 py-3.5 bg-oled-panel/60 border-b border-oled-border grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+                <div className="px-4 sm:px-6 py-3.5 bg-oled-panel/60 border-b border-oled-border">
+                  <div className="max-w-6xl mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
                   {/* Due / Learning / New Breakdown */}
                   <div className="lg:col-span-5 grid grid-cols-3 gap-2">
                     <div className="p-2.5 rounded-xl bg-oled-card border border-oled-border">
@@ -1335,11 +1336,13 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                       })}
                     </div>
                   </div>
+                  </div>
                 </div>
               )}
 
               {/* Cards List */}
-              <div className="flex-1 overflow-y-auto p-6 space-y-3">
+              <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6">
+                <div className="max-w-6xl mx-auto w-full space-y-3">
                 {currentDeckCards.map((card, idx) => {
                   const state = getCardFsrsState(card);
                   const stateLabel = getFsrsStateLabel(state);
@@ -1485,6 +1488,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                     </p>
                   </div>
                 )}
+                </div>
               </div>
             </div>
           )}

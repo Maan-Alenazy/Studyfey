@@ -168,6 +168,9 @@ interface StylusCanvasProps {
   onRequestNewNote?: () => void;
   onCreateFlashcard?: (draft: QuickCardDraft) => void;
   jumpHighlightRef?: FlashcardSourceRef | null;
+  pendingLassoCaptureSide?: 'front' | 'back' | null;
+  onCompleteLassoCapture?: (side: 'front' | 'back', imageDataUrl: string) => void;
+  onCancelLassoCapture?: () => void;
 }
 
 type CanvasTool =
@@ -385,6 +388,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   onRequestNewNote,
   onCreateFlashcard,
   jumpHighlightRef,
+  pendingLassoCaptureSide = null,
+  onCompleteLassoCapture,
+  onCancelLassoCapture,
 }) => {
   // 3-layer GPU canvas stack (zero CPU getImageData/putImageData readbacks):
   // 1) Bottom committed layer: static paged sheets + finished strokes (NEVER redrawn on pointermove)
@@ -721,10 +727,22 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   }, [activeTool]);
 
-  // Capture any world-coordinate box (from Lasso or Clip Region tool) into a crisp PNG Flashcard draft
-  const captureWorldRegionToFlashcard = useCallback(
-    (rawBox: FlashcardBoundingBox, strokeSubset?: Stroke[]) => {
-      if (!onCreateFlashcard) return;
+  const pendingLassoCaptureSideRef = useRef<'front' | 'back' | null>(pendingLassoCaptureSide);
+  useEffect(() => {
+    pendingLassoCaptureSideRef.current = pendingLassoCaptureSide;
+    if (pendingLassoCaptureSide) {
+      setActiveTool('lasso');
+      setIsEraserPopoverOpen(false);
+      setIsTapePopoverOpen(false);
+      selectedStrokeIdsRef.current = new Set();
+      setSelectedStrokeIds(new Set());
+      redrawAll(strokesRef.current, cameraRef.current);
+    }
+  }, [pendingLassoCaptureSide]);
+
+  // Render any world-coordinate box (from Lasso or Clip Region tool) into a crisp PNG data URL
+  const renderWorldRegionToDataUrl = useCallback(
+    (rawBox: FlashcardBoundingBox, strokeSubset?: Stroke[]): { box: FlashcardBoundingBox; imageDataUrl?: string } => {
       const pad = 16;
       const box: FlashcardBoundingBox = {
         x: Math.round(rawBox.x - pad),
@@ -780,6 +798,28 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         imageDataUrl = off.toDataURL('image/png');
       }
 
+      return { box, imageDataUrl };
+    },
+    [effectivePageBackground, autoInvertInk]
+  );
+
+  // Capture any world-coordinate box (from Lasso or Clip Region tool) into a crisp PNG Flashcard draft
+  const captureWorldRegionToFlashcard = useCallback(
+    (rawBox: FlashcardBoundingBox, strokeSubset?: Stroke[]) => {
+      const { box, imageDataUrl } = renderWorldRegionToDataUrl(rawBox, strokeSubset);
+
+      // If we are in two-sided capture mode for an open draft card, send the captured PNG straight back
+      const activeCaptureSide = pendingLassoCaptureSideRef.current;
+      if (activeCaptureSide && onCompleteLassoCapture && imageDataUrl) {
+        selectedStrokeIdsRef.current = new Set();
+        setSelectedStrokeIds(new Set());
+        redrawAll(strokesRef.current, cameraRef.current);
+        onCompleteLassoCapture(activeCaptureSide, imageDataUrl);
+        return;
+      }
+
+      if (!onCreateFlashcard) return;
+
       let resolvedPageNumber: number | undefined;
       if (canvasMode === 'paged') {
         const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
@@ -800,9 +840,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       });
     },
     [
+      renderWorldRegionToDataUrl,
+      onCompleteLassoCapture,
       onCreateFlashcard,
-      effectivePageBackground,
-      autoInvertInk,
       canvasMode,
       pageSize,
       pageCount,
@@ -3307,6 +3347,32 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             matched.add(s.id);
           }
         }
+
+        // Two-sided Lasso Flashcard capture: automatically capture & reopen modal once user circles strokes
+        const captureSide = pendingLassoCaptureSideRef.current;
+        if (captureSide && onCompleteLassoCapture && matched.size > 0) {
+          const selBounds = getStrokesSelectionBounds(strokesRef.current, matched);
+          if (selBounds) {
+            const subset = strokesRef.current.filter((s) => matched.has(s.id));
+            const { imageDataUrl } = renderWorldRegionToDataUrl(
+              {
+                x: selBounds.minX,
+                y: selBounds.minY,
+                width: Math.max(24, selBounds.maxX - selBounds.minX),
+                height: Math.max(24, selBounds.maxY - selBounds.minY),
+              },
+              subset
+            );
+            selectedStrokeIdsRef.current = new Set();
+            setSelectedStrokeIds(new Set());
+            redrawAll(strokesRef.current, cameraRef.current);
+            if (imageDataUrl) {
+              onCompleteLassoCapture(captureSide, imageDataUrl);
+              return;
+            }
+          }
+        }
+
         selectedStrokeIdsRef.current = matched;
         setSelectedStrokeIds(matched);
       }
@@ -4268,7 +4334,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   return (
     <div className="flex flex-col h-full w-full select-none" ref={containerRef}>
       {/* Stylus Toolbar: horizontally scrollable pill strip on compact phones (< 640px), multi-group wrapping on tablets/desktops */}
-      <div className="flex flex-nowrap sm:flex-wrap items-center justify-start sm:justify-between gap-1.5 sm:gap-2 p-1.5 sm:p-2 bg-oled-card border-b border-oled-border z-20 overflow-x-auto sm:overflow-visible no-scrollbar">
+      <div
+        data-tour="stylus-toolbar"
+        className="flex flex-nowrap sm:flex-wrap items-center justify-start sm:justify-between gap-1.5 sm:gap-2 p-1.5 sm:p-2 bg-oled-card border-b border-oled-border z-20 overflow-x-auto sm:overflow-visible no-scrollbar"
+      >
         {/* 4 Distinct Writing Tools + Eraser + Tape + Stylus Only Mode */}
         <div className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 shrink-0">
           <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border shrink-0">
@@ -4371,6 +4440,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
             {/* Lasso Selection Tool */}
             <button
+              data-tour="tool-lasso"
               onClick={() => selectTool('lasso')}
               className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition ${
                 activeTool === 'lasso'
@@ -4789,6 +4859,72 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           cameraRef={cameraRef}
         />
 
+        {/* Floating Two-Sided Flashcard Canvas Capture Pill */}
+        {pendingLassoCaptureSide && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute top-3 left-1/2 -translate-x-1/2 z-40 max-w-[94%] flex flex-wrap items-center justify-center gap-2 px-3.5 py-2 rounded-2xl bg-oled-panel/95 backdrop-blur-md border-2 border-cyan-400/75 shadow-[0_12px_40px_rgba(6,182,212,0.28)] text-xs animate-in fade-in slide-in-from-top-2"
+          >
+            <div className="flex items-center gap-2">
+              <span className="w-7 h-7 rounded-xl bg-cyan-500/20 border border-cyan-400/40 flex items-center justify-center text-cyan-300 shrink-0">
+                <Lasso className="w-4 h-4 animate-pulse" />
+              </span>
+              <div className="leading-tight">
+                <p className="font-bold text-white text-xs">
+                  Draw a lasso around the{' '}
+                  <span
+                    className={
+                      pendingLassoCaptureSide === 'back'
+                        ? 'text-emerald-300 underline decoration-emerald-400/70'
+                        : 'text-cyan-300 underline decoration-cyan-400/70'
+                    }
+                  >
+                    {pendingLassoCaptureSide === 'back' ? 'Back' : 'Front'}
+                  </span>{' '}
+                  for your flashcard
+                </p>
+                <p className="text-[10px] text-oled-muted">
+                  Pan, zoom, or switch pages freely — selection captures automatically
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {selectedStrokeIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const selBounds = getStrokesSelectionBounds(strokes, selectedStrokeIds);
+                    if (!selBounds) return;
+                    const subset = strokes.filter((s) => selectedStrokeIds.has(s.id));
+                    captureWorldRegionToFlashcard(
+                      {
+                        x: selBounds.minX,
+                        y: selBounds.minY,
+                        width: Math.max(24, selBounds.maxX - selBounds.minX),
+                        height: Math.max(24, selBounds.maxY - selBounds.minY),
+                      },
+                      subset
+                    );
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-extrabold transition min-h-[36px]"
+                >
+                  Confirm Selection
+                </button>
+              )}
+              {onCancelLassoCapture && (
+                <button
+                  type="button"
+                  onClick={onCancelLassoCapture}
+                  className="px-3 py-1.5 rounded-xl bg-oled-card border border-oled-border hover:bg-oled-hover text-zinc-200 hover:text-white text-xs font-semibold transition min-h-[36px]"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Starnote-Style Masking Tape & Occlusion Overlay */}
         <HideTapeOverlay
           boxes={hideTapeBoxes}
@@ -4821,13 +4957,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
                 left: `${clampedLeft}px`,
                 top: `${clampedTop}px`,
               }}
-              className="absolute -translate-x-1/2 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-oled-panel border border-cyan-500/50 shadow-sm text-xs"
+              className="absolute -translate-x-1/2 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-oled-panel border border-cyan-500/50 shadow-sm text-xs max-w-[95%] overflow-x-auto no-scrollbar"
             >
-              <span className="text-[10px] font-mono font-bold text-cyan-300 pr-1">
+              <span className="text-[10px] font-mono font-bold text-cyan-300 pr-1 whitespace-nowrap">
                 {selectedStrokeIds.size} sel · Drag box
               </span>
-              <div className="h-3.5 w-[1px] bg-oled-border" />
-              <div className="flex items-center gap-1">
+              <div className="h-3.5 w-[1px] bg-oled-border shrink-0" />
+              <div className="flex items-center gap-1 shrink-0">
                 {DEFAULT_INK_SWATCHES.map((swatch) => (
                   <button
                     key={swatch}
@@ -4839,8 +4975,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
                   />
                 ))}
               </div>
-              <div className="h-3.5 w-[1px] bg-oled-border" />
-              {onCreateFlashcard && (
+              <div className="h-3.5 w-[1px] bg-oled-border shrink-0" />
+              {(onCreateFlashcard || pendingLassoCaptureSide) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -4855,11 +4991,15 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
                       subset
                     );
                   }}
-                  className="flex items-center gap-1 px-2 py-1 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-[11px] font-bold transition shadow-sm"
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-[11px] font-bold transition shadow-sm whitespace-nowrap shrink-0"
                   title="Make Flashcard from Lasso selection"
                 >
                   <Layers className="w-3.5 h-3.5" />
-                  <span>Make Flashcard</span>
+                  <span>
+                    {pendingLassoCaptureSide
+                      ? `Confirm ${pendingLassoCaptureSide === 'back' ? 'Back' : 'Front'}`
+                      : 'Make Flashcard'}
+                  </span>
                 </button>
               )}
               <button

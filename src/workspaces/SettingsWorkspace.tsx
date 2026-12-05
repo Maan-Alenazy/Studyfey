@@ -27,6 +27,7 @@ import {
   Layers,
   Maximize2,
   Minimize2,
+  HelpCircle,
 } from 'lucide-react';
 import { db } from '../db';
 import { deleteAllSampleData, seedDatabaseIfEmpty } from '../db/seed';
@@ -101,6 +102,7 @@ interface SettingsWorkspaceProps {
     context?: { defaultDestination?: 'notes' | 'books' | 'flashcards' }
   ) => void;
   onOpenCommandGuide?: () => void;
+  onOpenTour?: () => void;
 }
 
 const LS_STYLUS_ONLY = 'studyfey_stylus_only';
@@ -118,6 +120,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   onNavigateToBook,
   onRequestImportFile,
   onOpenCommandGuide,
+  onOpenTour,
 }) => {
   const [statusMessage, setStatusMessage] = useState<{
     text: string;
@@ -664,6 +667,34 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
               )}
             </div>
           </div>
+        )}
+
+        {/* Interactive Spotlight Walkthrough Tour Replay */}
+        {onOpenTour && (
+          <section className="bg-oled-panel border border-cyan-500/35 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/35 flex items-center justify-center text-cyan-400 flex-shrink-0">
+                <HelpCircle className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-white">
+                  Interactive Spotlight Walkthrough Tour
+                </h2>
+                <p className="text-xs text-oled-muted mt-0.5 max-w-xl">
+                  Replay the 8-step animated arrow walkthrough covering Stylus Canvas, Lasso-to-Flashcard, Split Mode, Mind Graph, PDF Reader, FSRS Cards, and Feynman Studio—without touching or clearing your notes.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenTour}
+              data-testid="replay_interactive_tour_button"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-zinc-950 text-xs font-bold transition shadow-sm"
+            >
+              <HelpCircle className="w-4 h-4" />
+              <span>Replay Interactive Tour</span>
+            </button>
+          </section>
         )}
 
         {/* Commands & Shortcuts Interactive Reference Guide */}

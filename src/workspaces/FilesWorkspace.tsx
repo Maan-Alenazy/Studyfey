@@ -155,6 +155,9 @@ interface FilesWorkspaceProps {
   onSetSidebarCollapsed?: React.Dispatch<React.SetStateAction<boolean>>;
   onOpenQuickTour?: () => void;
   onShareNotePack?: (noteId: string) => void;
+  pendingLassoCaptureSide?: 'front' | 'back' | null;
+  onCompleteLassoCapture?: (side: 'front' | 'back', imageDataUrl: string) => void;
+  onCancelLassoCapture?: () => void;
 }
 
 type EditorMode = 'annotate' | 'split' | 'stylus' | 'edit' | 'preview';
@@ -175,11 +178,15 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   onSetSidebarCollapsed,
   onOpenQuickTour,
   onShareNotePack,
+  pendingLassoCaptureSide = null,
+  onCompleteLassoCapture,
+  onCancelLassoCapture,
 }) => {
   const [folders, setFolders] = useState<FolderType[]>([]);
   const [notes, setNotes] = useState<NoteType[]>([]);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [selectedNote, setSelectedNote] = useState<NoteType | null>(null);
+  const [mobileSplitPane, setMobileSplitPane] = useState<'write' | 'preview'>('write');
 
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
@@ -940,6 +947,23 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     onPaletteExport: (fmt) => void handleExportFormat(fmt),
   });
 
+  // Guided Tour mode switcher: lets walkthrough auto-switch between Stylus Canvas and Split mode
+  useEffect(() => {
+    const handleTourSetMode = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ mode?: EditorMode }>).detail;
+      if (!detail?.mode) return;
+      if (!selectedNote && notes.length > 0) {
+        selectNote(notes[0]);
+      }
+      setEditorMode(detail.mode);
+      if (typeof window !== 'undefined' && window.innerWidth < 640) {
+        setIsSidebarCollapsed(true);
+      }
+    };
+    window.addEventListener('studyfey:tour-set-mode', handleTourSetMode);
+    return () => window.removeEventListener('studyfey:tour-set-mode', handleTourSetMode);
+  }, [selectedNote, notes, setIsSidebarCollapsed]);
+
   const normalizedPaper = normalizePaperTheme(pageBackground);
   const activePaperSpec = PAPER_THEMES[normalizedPaper];
   const isLightNotePaper = normalizedPaper === 'light' || normalizedPaper === 'sepia';
@@ -1268,7 +1292,10 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
             </div>
 
             {/* View Mode Switcher */}
-            <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border">
+            <div
+              data-tour="mode-split"
+              className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border"
+            >
               {selectedNote.sourceBlobId &&
                 (selectedNote.sourceFileType === 'pdf' ||
                   selectedNote.sourceFileType === 'epub') && (
@@ -1800,17 +1827,127 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 onRequestNewNote={() => openNewNoteModal('stylus')}
                 onCreateFlashcard={onCreateFlashcard}
                 jumpHighlightRef={activeJumpRef}
+                pendingLassoCaptureSide={pendingLassoCaptureSide}
+                onCompleteLassoCapture={onCompleteLassoCapture}
+                onCancelLassoCapture={onCancelLassoCapture}
               />
             ) : editorMode === 'split' ? (
+              <div className="flex flex-col h-full min-h-0">
+                {/* Compact Phone Split Tab Bar (< md only; tablets/laptops keep true 50/50 side-by-side) */}
+                <div className="flex md:hidden items-center gap-1 px-3 py-1.5 bg-oled-panel border-b border-oled-border shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setMobileSplitPane('write')}
+                    className={`flex-1 py-2 rounded-xl text-xs font-semibold transition min-h-[40px] ${
+                      mobileSplitPane === 'write'
+                        ? 'bg-brand-500 text-white shadow-sm'
+                        : 'bg-oled-card text-oled-muted hover:text-white'
+                    }`}
+                  >
+                    Write Note
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMobileSplitPane('preview')}
+                    className={`flex-1 py-2 rounded-xl text-xs font-semibold transition min-h-[40px] ${
+                      mobileSplitPane === 'preview'
+                        ? 'bg-brand-500 text-white shadow-sm'
+                        : 'bg-oled-card text-oled-muted hover:text-white'
+                    }`}
+                  >
+                    Live Preview
+                  </button>
+                </div>
+
+                <div
+                  className={`flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2 md:divide-x divide-oled-border transition-all ${
+                    markdownJumpHighlight
+                      ? 'ring-2 ring-inset ring-amber-400/80 shadow-[inset_0_0_28px_rgba(251,191,36,0.25)]'
+                      : ''
+                  }`}
+                >
+                  {/* Markdown Input Area with Slash Commands & WikiLink Autocomplete */}
+                  <div
+                    className={`h-full min-h-0 flex-col p-4 lg:p-6 bg-oled-bg relative ${
+                      mobileSplitPane === 'write' ? 'flex' : 'hidden md:flex'
+                    }`}
+                  >
+                    <textarea
+                      ref={textareaRef}
+                      dir="auto"
+                      value={noteContent}
+                      onChange={noteCommands.handleEditorChange}
+                      onKeyDown={noteCommands.handleEditorKeyDown}
+                      onMouseUp={() => handleMarkdownSelectionCapture('textarea')}
+                      onKeyUp={() => handleMarkdownSelectionCapture('textarea')}
+                      onTouchEnd={() => handleMarkdownSelectionCapture('textarea')}
+                      placeholder="Start writing, click toolbar buttons above, or type / for quick blocks..."
+                      className="w-full h-full bg-transparent text-sm text-oled-text font-mono leading-relaxed resize-none focus:outline-none"
+                      spellCheck="false"
+                    />
+                    {noteCommands.slashTrigger && (
+                      <SlashCommandMenu
+                        query={noteCommands.slashTrigger.query}
+                        selectedIndex={noteCommands.slashIndex}
+                        onSelect={noteCommands.handleSelectSlashCommand}
+                        onHoverIndex={noteCommands.setSlashIndex}
+                        onClose={noteCommands.closeSlashMenu}
+                      />
+                    )}
+                    {noteCommands.wikiTrigger && (
+                      <WikiLinkAutocomplete
+                        isEmbed={noteCommands.wikiTrigger.isEmbed}
+                        query={noteCommands.wikiTrigger.query}
+                        notes={notes}
+                        currentNoteId={selectedNote.id}
+                        selectedIndex={noteCommands.wikiIndex}
+                        onSelect={(item) => void noteCommands.handleSelectWikiItem(item)}
+                        onHoverIndex={noteCommands.setWikiIndex}
+                        onClose={noteCommands.closeWikiMenu}
+                      />
+                    )}
+                  </div>
+
+                  {/* Blended Paper-Matched Live Rich Preview Area */}
+                  <div
+                    ref={previewContainerRef}
+                    onMouseUp={() => handleMarkdownSelectionCapture('preview')}
+                    onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
+                    style={{ backgroundColor: activePaperSpec.fill }}
+                    className={`h-full min-h-0 overflow-y-auto p-4 sm:p-6 select-text transition-colors ${
+                      mobileSplitPane === 'preview' ? 'block' : 'hidden md:block'
+                    }`}
+                  >
+                    <RichNoteRenderer
+                      content={noteContent}
+                      currentNote={selectedNote}
+                      allNotes={notes}
+                      folderName={currentFolderName}
+                      paperTheme={normalizedPaper}
+                      onJumpToNote={handleJumpToLinkedNote}
+                      onUpdateCurrentNoteContent={setNoteContent}
+                      onUpdateOtherNote={handleUpdateOtherNote}
+                      onPinTimestamp={noteCommands.handlePinTimestampToNote}
+                    />
+                    <BacklinksPanel
+                      currentNote={selectedNote}
+                      allNotes={notes}
+                      isLightPaper={isLightNotePaper}
+                      isSepiaPaper={isSepiaNotePaper}
+                      onJumpToNote={(id) => handleJumpToLinkedNote(id)}
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : editorMode === 'edit' ? (
               <div
-                className={`grid grid-cols-1 md:grid-cols-2 h-full divide-y md:divide-y-0 md:divide-x divide-oled-border transition-all ${
+                className={`h-full p-4 sm:p-6 lg:p-8 overflow-y-auto relative ${
                   markdownJumpHighlight
                     ? 'ring-2 ring-inset ring-amber-400/80 shadow-[inset_0_0_28px_rgba(251,191,36,0.25)]'
                     : ''
                 }`}
               >
-                {/* Markdown Input Area with Slash Commands & WikiLink Autocomplete */}
-                <div className="h-full flex flex-col p-4 bg-oled-bg relative">
+                <div className="max-w-4xl mx-auto w-full h-full flex flex-col">
                   <textarea
                     ref={textareaRef}
                     dir="auto"
@@ -1821,81 +1958,10 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                     onKeyUp={() => handleMarkdownSelectionCapture('textarea')}
                     onTouchEnd={() => handleMarkdownSelectionCapture('textarea')}
                     placeholder="Start writing, click toolbar buttons above, or type / for quick blocks..."
-                    className="w-full h-full bg-transparent text-sm text-oled-text font-mono leading-relaxed resize-none focus:outline-none"
+                    className="w-full h-full bg-transparent text-sm sm:text-[15px] text-oled-text font-mono leading-relaxed resize-none focus:outline-none"
                     spellCheck="false"
                   />
-                  {noteCommands.slashTrigger && (
-                    <SlashCommandMenu
-                      query={noteCommands.slashTrigger.query}
-                      selectedIndex={noteCommands.slashIndex}
-                      onSelect={noteCommands.handleSelectSlashCommand}
-                      onHoverIndex={noteCommands.setSlashIndex}
-                      onClose={noteCommands.closeSlashMenu}
-                    />
-                  )}
-                  {noteCommands.wikiTrigger && (
-                    <WikiLinkAutocomplete
-                      isEmbed={noteCommands.wikiTrigger.isEmbed}
-                      query={noteCommands.wikiTrigger.query}
-                      notes={notes}
-                      currentNoteId={selectedNote.id}
-                      selectedIndex={noteCommands.wikiIndex}
-                      onSelect={(item) => void noteCommands.handleSelectWikiItem(item)}
-                      onHoverIndex={noteCommands.setWikiIndex}
-                      onClose={noteCommands.closeWikiMenu}
-                    />
-                  )}
                 </div>
-
-                {/* Blended Paper-Matched Live Rich Preview Area */}
-                <div
-                  ref={previewContainerRef}
-                  onMouseUp={() => handleMarkdownSelectionCapture('preview')}
-                  onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
-                  style={{ backgroundColor: activePaperSpec.fill }}
-                  className="h-full overflow-y-auto p-6 select-text transition-colors"
-                >
-                  <RichNoteRenderer
-                    content={noteContent}
-                    currentNote={selectedNote}
-                    allNotes={notes}
-                    folderName={currentFolderName}
-                    paperTheme={normalizedPaper}
-                    onJumpToNote={handleJumpToLinkedNote}
-                    onUpdateCurrentNoteContent={setNoteContent}
-                    onUpdateOtherNote={handleUpdateOtherNote}
-                    onPinTimestamp={noteCommands.handlePinTimestampToNote}
-                  />
-                  <BacklinksPanel
-                    currentNote={selectedNote}
-                    allNotes={notes}
-                    isLightPaper={isLightNotePaper}
-                    isSepiaPaper={isSepiaNotePaper}
-                    onJumpToNote={(id) => handleJumpToLinkedNote(id)}
-                  />
-                </div>
-              </div>
-            ) : editorMode === 'edit' ? (
-              <div
-                className={`h-full p-6 overflow-y-auto relative ${
-                  markdownJumpHighlight
-                    ? 'ring-2 ring-inset ring-amber-400/80 shadow-[inset_0_0_28px_rgba(251,191,36,0.25)]'
-                    : ''
-                }`}
-              >
-                <textarea
-                  ref={textareaRef}
-                  dir="auto"
-                  value={noteContent}
-                  onChange={noteCommands.handleEditorChange}
-                  onKeyDown={noteCommands.handleEditorKeyDown}
-                  onMouseUp={() => handleMarkdownSelectionCapture('textarea')}
-                  onKeyUp={() => handleMarkdownSelectionCapture('textarea')}
-                  onTouchEnd={() => handleMarkdownSelectionCapture('textarea')}
-                  placeholder="Start writing, click toolbar buttons above, or type / for quick blocks..."
-                  className="w-full h-full bg-transparent text-sm text-oled-text font-mono leading-relaxed resize-none focus:outline-none"
-                  spellCheck="false"
-                />
                 {noteCommands.slashTrigger && (
                   <SlashCommandMenu
                     query={noteCommands.slashTrigger.query}

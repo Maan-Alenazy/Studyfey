@@ -490,17 +490,21 @@ export const MindWorkspace: React.FC<MindWorkspaceProps> = ({
         })}
       </div>
 
-      {/* Slide-over Node Inspector */}
+      {/* Slide-over Node Inspector (bottom sheet on phones, side panel on sm+) */}
       {selectedNode && (
-        <aside className="absolute right-0 top-0 bottom-0 w-80 bg-oled-panel border-l border-oled-border z-30 flex flex-col p-5 shadow-2xl animate-in slide-in-from-right duration-200">
-          <div className="flex items-center justify-between pb-3 border-b border-oled-border">
+        <aside className="absolute inset-x-0 bottom-0 h-[68dvh] rounded-t-2xl border-t pb-safe sm:pb-5 sm:inset-y-0 sm:right-0 sm:left-auto sm:h-full sm:w-80 sm:rounded-none sm:border-t-0 sm:border-l bg-oled-panel border-oled-border z-30 flex flex-col p-4 sm:p-5 shadow-2xl animate-in slide-in-from-bottom sm:slide-in-from-right duration-200">
+          <div className="sm:hidden flex justify-center pb-2 flex-shrink-0">
+            <div className="w-10 h-1 rounded-full bg-zinc-700" />
+          </div>
+          <div className="flex items-center justify-between pb-3 border-b border-oled-border flex-shrink-0">
             <h3 className="text-sm font-bold text-white flex items-center gap-2">
               <Brain className="w-4 h-4 text-brand-400" />
               Concept Inspector
             </h3>
             <button
               onClick={() => setSelectedNode(null)}
-              className="p-1 rounded-lg text-oled-muted hover:text-white"
+              className="p-1.5 rounded-lg text-oled-muted hover:text-white"
+              aria-label="Close Concept Inspector"
             >
               <X className="w-4 h-4" />
             </button>

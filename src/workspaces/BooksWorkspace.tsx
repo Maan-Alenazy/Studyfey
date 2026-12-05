@@ -2248,11 +2248,28 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
               </div>
             )}
 
-            {/* Side-by-Side Quick Note / Flashcard Capture Drawer (slide-over on mobile/narrow tablets) */}
+            {/* Side-by-Side Quick Note / Flashcard Capture Drawer (bottom sheet on phones, slide-over on tablets, docked on desktop) */}
             {isDrawerOpen && (
-              <aside className="absolute inset-y-0 right-0 lg:static w-[88vw] max-w-[360px] lg:w-80 xl:w-96 bg-oled-panel border-l border-oled-border flex flex-col h-full z-30 shadow-2xl animate-in slide-in-from-right duration-200 select-none">
-                {/* Tabs */}
-                <div className="flex border-b border-oled-border bg-oled-card">
+              <>
+                <div
+                  className="fixed inset-0 z-20 bg-black/50 sm:hidden"
+                  onClick={() => setIsDrawerOpen(false)}
+                />
+                <aside className="fixed inset-x-0 bottom-0 h-[78dvh] rounded-t-2xl border-t pb-safe sm:pb-0 sm:absolute sm:inset-y-0 sm:right-0 sm:left-auto sm:h-full sm:w-[88vw] sm:max-w-[360px] sm:rounded-none sm:border-t-0 sm:border-l lg:static lg:w-80 xl:w-96 bg-oled-panel border-oled-border flex flex-col z-30 shadow-2xl animate-in slide-in-from-bottom sm:slide-in-from-right duration-200 select-none overflow-hidden">
+                  <div className="sm:hidden flex items-center justify-between px-4 pt-2.5 pb-1.5 border-b border-oled-border/60 bg-oled-card flex-shrink-0">
+                    <span className="w-8" />
+                    <div className="w-10 h-1 rounded-full bg-zinc-600" />
+                    <button
+                      type="button"
+                      onClick={() => setIsDrawerOpen(false)}
+                      className="p-1.5 rounded-lg text-oled-muted hover:text-white"
+                      aria-label="Close capture drawer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {/* Tabs */}
+                  <div className="flex border-b border-oled-border bg-oled-card flex-shrink-0">
                   <button
                     type="button"
                     onClick={() => setDrawerTab('card')}
@@ -2507,6 +2524,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                   </div>
                 )}
               </aside>
+              </>
             )}
           </div>
         </main>

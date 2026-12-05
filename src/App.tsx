@@ -4,6 +4,7 @@ import type {
   FlashcardSourceRef,
   ImportDestinationChoice,
   MascotCelebrationReason,
+  PendingLassoCard,
   QuickCardDraft,
   WorkspaceTab,
 } from './types';
@@ -23,6 +24,11 @@ import {
   ImportDestinationModal,
 } from './components/ImportDestinationModal';
 import { QuickFlashcardModal } from './components/QuickFlashcardModal';
+import {
+  GuidedTourOverlay,
+  TOUR_STORAGE_KEY,
+} from './components/GuidedTourOverlay';
+import { openOrCreateWelcomeGuide } from './services/welcomeSeed';
 import { db } from './db';
 import type { Note } from './types';
 import { FilesWorkspace } from './workspaces/FilesWorkspace';
@@ -47,6 +53,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  HelpCircle,
 } from 'lucide-react';
 import {
   isAppFullscreen,
@@ -92,19 +99,72 @@ export const App: React.FC = () => {
   const [autoStartStudyToken, setAutoStartStudyToken] = useState<number>(0);
   const [targetFeynmanSessionId, setTargetFeynmanSessionId] = useState<string | undefined>(undefined);
 
-  // Bidirectional Notes <-> Flashcards quick-create & source jump-back state
+  // Bidirectional Notes <-> Flashcards quick-create, two-sided lasso capture & source jump-back state
   const [quickCardDraft, setQuickCardDraft] = useState<QuickCardDraft | null>(null);
+  const [pendingLassoCard, setPendingLassoCard] = useState<PendingLassoCard | null>(null);
   const [pendingJumpSourceRef, setPendingJumpSourceRef] = useState<FlashcardSourceRef | null>(null);
+
+  const handleOpenQuickCardDraft = useCallback((draft: QuickCardDraft) => {
+    setPendingLassoCard(null);
+    setQuickCardDraft(draft);
+  }, []);
+
+  const handleRequestCanvasLasso = useCallback((snapshot: PendingLassoCard) => {
+    setPendingLassoCard(snapshot);
+    setCurrentTab('files');
+    window.location.hash = '#/files';
+    if (snapshot.sourceRef.noteId) {
+      setTargetNoteId(snapshot.sourceRef.noteId);
+    }
+    window.setTimeout(() => {
+      window.dispatchEvent(
+        new CustomEvent('studyfey:tour-set-mode', { detail: { mode: 'stylus' } })
+      );
+    }, 40);
+  }, []);
+
+  const handleCompleteLassoCapture = useCallback(
+    (side: 'front' | 'back', imageDataUrl: string) => {
+      setPendingLassoCard((prev) => {
+        if (!prev) return null;
+        if (side === 'front') {
+          return {
+            ...prev,
+            frontImageDataUrl: imageDataUrl,
+            frontImageId: undefined,
+            capturingSide: null,
+          };
+        }
+        return {
+          ...prev,
+          backImageDataUrl: imageDataUrl,
+          backImageId: undefined,
+          capturingSide: null,
+        };
+      });
+    },
+    []
+  );
+
+  const handleCancelLassoCapture = useCallback(() => {
+    setPendingLassoCard((prev) => (prev ? { ...prev, capturingSide: null } : null));
+  }, []);
+
+  const handleCloseQuickCardModal = useCallback(() => {
+    setQuickCardDraft(null);
+    setPendingLassoCard(null);
+  }, []);
 
   // Active notebook ID & attachment refresh tick for workspace screen recorder
   const [activeNoteId, setActiveNoteId] = useState<string | undefined>(undefined);
   const [attachmentRefreshTick, setAttachmentRefreshTick] = useState(0);
   const workspaceContainerRef = useRef<HTMLElement | null>(null);
 
-  // Global in-memory search palette (Ctrl+K), Command Palette (Ctrl+P), and Commands Guide
+  // Global in-memory search palette (Ctrl+K), Command Palette (Ctrl+P), Commands Guide, and Guided Tour
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isCommandGuideOpen, setIsCommandGuideOpen] = useState(false);
+  const [isTourOpen, setIsTourOpen] = useState(false);
   const [activeNoteObj, setActiveNoteObj] = useState<Note | null>(null);
 
   // Celebratory mascot reaction state
@@ -117,16 +177,32 @@ export const App: React.FC = () => {
     return saved !== 'light';
   });
 
-  // Collapsible File Vault Panel (far-left Activity Rail stays permanently pinned)
+  // Collapsible File Vault Panel (auto-collapses on phones & tablet portrait for max canvas space)
   const [isFileVaultCollapsed, setIsFileVaultCollapsed] = useState<boolean>(() => {
     const saved = localStorage.getItem('studyfey_files_sidebar_collapsed');
     if (saved !== null) return saved === 'true';
-    return typeof window !== 'undefined' && window.innerWidth < 640;
+    if (typeof window === 'undefined') return false;
+    const isPhone = window.innerWidth < 640;
+    const isTabletPortrait = window.innerWidth < 1024 && window.innerHeight > window.innerWidth;
+    return isPhone || isTabletPortrait;
   });
 
   useEffect(() => {
     localStorage.setItem('studyfey_files_sidebar_collapsed', String(isFileVaultCollapsed));
   }, [isFileVaultCollapsed]);
+
+  // Auto-adapt File Vault sidebar when rotating tablet between portrait & landscape
+  useEffect(() => {
+    const onResize = () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      if (w < 640 || (w < 1024 && h > w)) {
+        setIsFileVaultCollapsed(true);
+      }
+    };
+    window.addEventListener('orientationchange', onResize);
+    return () => window.removeEventListener('orientationchange', onResize);
+  }, []);
 
   const handleToggleFileVault = useCallback(() => {
     if (currentTab !== 'files') {
@@ -409,6 +485,40 @@ export const App: React.FC = () => {
       }
     }
   }, []);
+
+  useEffect(() => {
+    if (bootState !== 'ready') return;
+    try {
+      if (localStorage.getItem(TOUR_STORAGE_KEY) !== 'true') {
+        const timer = window.setTimeout(() => {
+          setIsTourOpen(true);
+        }, 350);
+        return () => window.clearTimeout(timer);
+      }
+    } catch {
+      // ignore localStorage access restrictions
+    }
+  }, [bootState]);
+
+  const handleEnsureNoteForTour = useCallback(async () => {
+    try {
+      const count = await db.notes.count();
+      if (count === 0) {
+        const welcomeId = await openOrCreateWelcomeGuide();
+        setTargetNoteId(welcomeId);
+        setActiveNoteId(welcomeId);
+        setAttachmentRefreshTick((t) => t + 1);
+      } else if (!activeNoteId) {
+        const first = await db.notes.orderBy('updatedAt').reverse().first();
+        if (first) {
+          setTargetNoteId(first.id);
+          setActiveNoteId(first.id);
+        }
+      }
+    } catch (err) {
+      console.error('Could not prepare note for guided tour:', err);
+    }
+  }, [activeNoteId]);
 
   useEffect(() => {
     // 1. Run non-destructive startup schema migration & cache cleanup
@@ -735,9 +845,9 @@ export const App: React.FC = () => {
       {/* Main Workspace Frame */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden relative">
         {/* Persistent Global Top Dock with Search Bar, Workspace Recorder, Focus Timer & Mascot */}
-        <header className="h-12 border-b border-oled-border bg-oled-panel flex items-center justify-between gap-2 px-2.5 sm:px-4 z-30 flex-shrink-0 select-none">
+        <header className="h-12 border-b border-oled-border bg-oled-panel flex items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-4 z-30 flex-shrink-0 select-none overflow-x-hidden">
           {/* File Vault Collapse Toggle + Breadcrumb / Title */}
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 sm:flex-initial">
             <button
               type="button"
               onClick={handleToggleFileVault}
@@ -759,10 +869,10 @@ export const App: React.FC = () => {
                 <PanelLeftClose className="w-4 h-4" />
               )}
             </button>
-            <span className="text-xs font-bold uppercase tracking-wider text-brand-400">
+            <span className="hidden sm:inline text-xs font-bold uppercase tracking-wider text-brand-400 flex-shrink-0">
               StudyFey
             </span>
-            <span className="text-oled-muted text-xs">/</span>
+            <span className="hidden sm:inline text-oled-muted text-xs flex-shrink-0">/</span>
             <span className="text-xs font-semibold text-white capitalize truncate">
               {currentTab === 'files'
                 ? 'File Vault & Stylus Studio'
@@ -784,7 +894,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setIsSearchOpen(true)}
-            className="hidden sm:flex items-center justify-between gap-3 w-56 md:w-72 px-3 py-1 rounded-xl bg-oled-card border border-oled-border hover:border-brand-500/50 text-xs text-oled-muted hover:text-zinc-200 transition"
+            className="hidden sm:flex items-center justify-between gap-3 w-48 md:w-64 lg:w-72 px-3 py-1 rounded-xl bg-oled-card border border-oled-border hover:border-brand-500/50 text-xs text-oled-muted hover:text-zinc-200 transition flex-shrink-0"
             title="Global Vault Search: Notes, Flashcards & Books (Ctrl+K / Cmd+K)"
           >
             <span className="flex items-center gap-2 truncate">
@@ -797,7 +907,7 @@ export const App: React.FC = () => {
           </button>
 
           {/* Right Header Utilities: Global Import, Mobile Search, Workspace Recorder, Focus Timer, Mascot */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-shrink-0">
             {/* Hidden global file import input */}
             <input
               ref={globalImportInputRef}
@@ -816,6 +926,19 @@ export const App: React.FC = () => {
             >
               <Upload className="w-3.5 h-3.5" />
               <span className="hidden md:inline">Import</span>
+            </button>
+
+            {/* Always-Available Interactive Walkthrough Tour Replay Button */}
+            <button
+              type="button"
+              onClick={() => setIsTourOpen(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-cyan-500/15 border border-cyan-500/35 hover:bg-cyan-500/25 text-cyan-300 text-xs font-semibold transition flex-shrink-0"
+              title="Start or replay the interactive StudyFey spotlight walkthrough tour"
+              aria-label="Replay StudyFey Interactive Tour"
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
+              <span>Tour</span>
+              <span className="hidden lg:inline text-cyan-400/80">/ ?</span>
             </button>
 
             <button
@@ -959,13 +1082,17 @@ export const App: React.FC = () => {
               onNavigateToBook={handleNavigateToBook}
               onActiveNoteChange={setActiveNoteId}
               onRequestImportFile={handleRequestImportFile}
-              onCreateFlashcard={setQuickCardDraft}
+              onCreateFlashcard={handleOpenQuickCardDraft}
               onOpenCommandGuide={() => setIsCommandGuideOpen(true)}
               jumpSourceRef={pendingJumpSourceRef}
               onJumpHandled={() => setPendingJumpSourceRef(null)}
               attachmentRefreshTick={attachmentRefreshTick}
               isSidebarCollapsed={isFileVaultCollapsed}
               onSetSidebarCollapsed={setIsFileVaultCollapsed}
+              onOpenQuickTour={() => setIsTourOpen(true)}
+              pendingLassoCaptureSide={pendingLassoCard?.capturingSide ?? null}
+              onCompleteLassoCapture={handleCompleteLassoCapture}
+              onCancelLassoCapture={handleCancelLassoCapture}
             />
           )}
 
@@ -1046,6 +1173,7 @@ export const App: React.FC = () => {
               onNavigateToBook={handleNavigateToBook}
               onRequestImportFile={handleRequestImportFile}
               onOpenCommandGuide={() => setIsCommandGuideOpen(true)}
+              onOpenTour={() => setIsTourOpen(true)}
             />
           )}
         </main>
@@ -1112,13 +1240,17 @@ export const App: React.FC = () => {
         }}
       />
 
-      {/* Quick-Create Flashcard Modal (from Notes selection / Lasso / Clip Region) */}
+      {/* Quick-Create Flashcard Modal (from Notes selection / Two-Sided Lasso / Clip Region) */}
       <QuickFlashcardModal
         draft={quickCardDraft}
-        onClose={() => setQuickCardDraft(null)}
+        pendingLassoCard={pendingLassoCard}
+        canLassoFromCanvas={Boolean(activeNoteId || quickCardDraft?.sourceRef.kind === 'stylus')}
+        onRequestCanvasLasso={handleRequestCanvasLasso}
+        onClose={handleCloseQuickCardModal}
         onSaved={(card, deckTitle) => {
           setAttachmentRefreshTick((t) => t + 1);
           setQuickCardDraft(null);
+          setPendingLassoCard(null);
           showIncomingToast(
             `Flashcard added to "${deckTitle}" with source jump-back link.`,
             'success',
@@ -1128,6 +1260,14 @@ export const App: React.FC = () => {
             }
           );
         }}
+      />
+
+      {/* Interactive Spotlight Walkthrough Tour with Animated Curved Arrow */}
+      <GuidedTourOverlay
+        isOpen={isTourOpen}
+        onClose={() => setIsTourOpen(false)}
+        onSelectTab={handleSelectTab}
+        onEnsureNoteForTour={handleEnsureNoteForTour}
       />
     </div>
   );

@@ -1176,7 +1176,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col h-full overflow-hidden">
+      <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
         {/* Top Workspace Header */}
         <header className="px-4 md:px-6 py-3.5 bg-oled-panel border-b border-oled-border space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1442,7 +1442,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
               </div>
             </div>
           ) : (
-            <div className="max-w-5xl mx-auto space-y-6">
+            <div className="max-w-6xl xl:max-w-7xl mx-auto w-full space-y-6">
               {taskGroups.length > 0 && (
                 <section className="space-y-3">
                   <div className="flex items-center justify-between">
@@ -1473,9 +1473,21 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
 
       {/* Create / Edit Task or Task Group Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="w-full max-w-lg bg-oled-panel border border-oled-border rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-oled-border">
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200"
+          onClick={() => {
+            setEditingTaskId(null);
+            setIsModalOpen(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-full sm:max-w-lg bg-oled-panel border-t sm:border border-oled-border rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[94dvh] sm:max-h-[90dvh]"
+          >
+            <div className="sm:hidden flex justify-center pt-2 pb-0.5 flex-shrink-0">
+              <div className="w-10 h-1 rounded-full bg-zinc-700" />
+            </div>
+            <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 sm:py-4 border-b border-oled-border flex-shrink-0">
               <h3 className="font-bold text-sm text-white">
                 {editingTaskId
                   ? modalIsGroup
@@ -1769,14 +1781,14 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
               </div>
             </div>
 
-            <div className="px-6 py-3 border-t border-oled-border flex justify-end gap-2 bg-oled-card/50">
+            <div className="px-4 sm:px-6 py-3 pb-safe border-t border-oled-border flex justify-end gap-2 bg-oled-card/90 backdrop-blur-sm flex-shrink-0">
               <button
                 type="button"
                 onClick={() => {
                   setEditingTaskId(null);
                   setIsModalOpen(false);
                 }}
-                className="px-3 py-1.5 rounded-xl text-xs text-oled-muted hover:text-white"
+                className="px-4 py-2 sm:py-1.5 min-h-[44px] sm:min-h-0 rounded-xl border border-oled-border sm:border-transparent text-xs text-oled-muted hover:text-white"
               >
                 Cancel
               </button>
@@ -1784,7 +1796,7 @@ export const TasksWorkspace: React.FC<TasksWorkspaceProps> = ({
                 type="button"
                 onClick={handleSaveTaskModal}
                 disabled={!taskTitle.trim()}
-                className="px-4 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-40 text-white font-medium text-xs transition"
+                className="px-4 py-2 sm:py-1.5 min-h-[44px] sm:min-h-0 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-40 text-white font-medium text-xs transition"
               >
                 {editingTaskId ? 'Save Changes' : modalIsGroup ? 'Create Group' : 'Add Task'}
               </button>
