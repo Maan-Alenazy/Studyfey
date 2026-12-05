@@ -29,8 +29,8 @@ import { BlendedImageEmbed } from './BlendedImageEmbed';
 
 export interface RichNoteRendererProps {
   content: string;
-  currentNote: Note;
-  allNotes: Note[];
+  currentNote?: Note | null;
+  allNotes?: Note[];
   folderName?: string;
   paperTheme?: 'dark' | 'light' | 'sepia';
   depth?: number;
@@ -376,8 +376,8 @@ function parseBlocks(content: string): ParsedBlock[] {
 
 export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
   content,
-  currentNote,
-  allNotes,
+  currentNote = undefined,
+  allNotes = [],
   folderName,
   paperTheme = 'dark',
   depth = 0,
@@ -390,10 +390,12 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
 }) => {
   const isLightPaper = paperTheme === 'light' || paperTheme === 'sepia';
   const isSepiaPaper = paperTheme === 'sepia';
+  const noteId = currentNote?.id ?? 'standalone';
+  const noteTitle = currentNote?.title ?? 'Note';
 
   const chain = useMemo(
-    () => visitedChain ?? [`${currentNote.id}#*`],
-    [visitedChain, currentNote.id]
+    () => visitedChain ?? [`${noteId}#*`],
+    [visitedChain, noteId]
   );
 
   const blocks = useMemo(() => parseBlocks(content || ''), [content]);
@@ -768,7 +770,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          const el = document.getElementById(`heading-${currentNote.id}-${h.slug}`);
+                          const el = document.getElementById(`heading-${noteId}-${h.slug}`);
                           el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                         }}
                         className="text-left hover:text-brand-400 transition-colors"
@@ -793,7 +795,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
               <span>{folderName || 'Vault'}</span>
               <span>/</span>
               <FileText className="w-3.5 h-3.5" />
-              <span className={`font-medium ${textPrimary}`}>{currentNote.title}</span>
+              <span className={`font-medium ${textPrimary}`}>{noteTitle}</span>
             </div>
           );
         }
@@ -848,7 +850,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
             <h3
               key={idx}
               dir="auto"
-              id={`heading-${currentNote.id}-${slugifyHeading(hText)}`}
+              id={`heading-${noteId}-${slugifyHeading(hText)}`}
               className={`text-base font-bold mt-4 mb-1.5 ${
                 isLightPaper ? 'text-indigo-900' : 'text-brand-300'
               }`}
@@ -863,7 +865,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
             <h2
               key={idx}
               dir="auto"
-              id={`heading-${currentNote.id}-${slugifyHeading(hText)}`}
+              id={`heading-${noteId}-${slugifyHeading(hText)}`}
               className={`text-lg font-bold mt-5 mb-2 border-b pb-1 ${borderSubtle} ${
                 isLightPaper ? 'text-zinc-900' : 'text-accent-300'
               }`}
@@ -878,7 +880,7 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
             <h1
               key={idx}
               dir="auto"
-              id={`heading-${currentNote.id}-${slugifyHeading(hText)}`}
+              id={`heading-${noteId}-${slugifyHeading(hText)}`}
               className={`text-2xl font-extrabold mt-5 mb-2.5 ${textPrimary}`}
             >
               {renderInline(hText)}

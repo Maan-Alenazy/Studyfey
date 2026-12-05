@@ -1,5 +1,4 @@
-import React, { useMemo, useState } from 'react';
-import { useLiveQuery } from 'dexie-react-hooks';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Share2,
   X,
@@ -11,6 +10,7 @@ import {
   Link2,
 } from 'lucide-react';
 import { db } from '../db';
+import type { Deck, Flashcard, Note } from '../types';
 import {
   buildShareableStudyPackUrl,
   createPackSlug,
@@ -30,9 +30,32 @@ export const ShareStudyPackModal: React.FC<ShareStudyPackModalProps> = ({
   onClose,
   onPreviewPack,
 }) => {
-  const notes = useLiveQuery(() => db.notes.orderBy('updatedAt').reverse().toArray(), []) || [];
-  const decks = useLiveQuery(() => db.decks.orderBy('createdAt').reverse().toArray(), []) || [];
-  const cards = useLiveQuery(() => db.cards.toArray(), []) || [];
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [decks, setDecks] = useState<Deck[]>([]);
+  const [cards, setCards] = useState<Flashcard[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    const loadData = async () => {
+      try {
+        const [loadedNotes, loadedDecks, loadedCards] = await Promise.all([
+          db.notes.orderBy('updatedAt').reverse().toArray(),
+          db.decks.orderBy('createdAt').reverse().toArray(),
+          db.cards.toArray(),
+        ]);
+        if (!active) return;
+        setNotes(loadedNotes);
+        setDecks(loadedDecks);
+        setCards(loadedCards);
+      } catch (err) {
+        console.error('Failed to load vault items for ShareStudyPackModal:', err);
+      }
+    };
+    void loadData();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const [selectedNoteId, setSelectedNoteId] = useState<string>(initialNoteId || '');
   const [selectedDeckId, setSelectedDeckId] = useState<string>(initialDeckId || '');
@@ -42,15 +65,15 @@ export const ShareStudyPackModal: React.FC<ShareStudyPackModalProps> = ({
   const [copied, setCopied] = useState(false);
 
   const selectedNote = useMemo(
-    () => notes.find((n) => n.id === selectedNoteId) || null,
+    () => notes.find((n: Note) => n.id === selectedNoteId) || null,
     [notes, selectedNoteId]
   );
   const selectedDeck = useMemo(
-    () => decks.find((d) => d.id === selectedDeckId) || null,
+    () => decks.find((d: Deck) => d.id === selectedDeckId) || null,
     [decks, selectedDeckId]
   );
   const selectedDeckCards = useMemo(
-    () => (selectedDeckId ? cards.filter((c) => c.deckId === selectedDeckId) : []),
+    () => (selectedDeckId ? cards.filter((c: Flashcard) => c.deckId === selectedDeckId) : []),
     [cards, selectedDeckId]
   );
 
@@ -82,7 +105,7 @@ export const ShareStudyPackModal: React.FC<ShareStudyPackModalProps> = ({
             deck: {
               title: selectedDeck.title,
               description: selectedDeck.description,
-              cards: selectedDeckCards.map((c) => ({
+              cards: selectedDeckCards.map((c: Flashcard) => ({
                 front: c.front,
                 back: c.back,
               })),
@@ -192,7 +215,7 @@ export const ShareStudyPackModal: React.FC<ShareStudyPackModalProps> = ({
                 className="w-full px-3 py-2.5 rounded-xl bg-oled-card border border-oled-border text-xs text-oled-text focus:outline-none focus:border-cyan-500"
               >
                 <option value="">None (Deck only)</option>
-                {notes.map((n) => (
+                {notes.map((n: Note) => (
                   <option key={n.id} value={n.id}>
                     {n.title || 'Untitled Note'}
                   </option>
@@ -214,8 +237,8 @@ export const ShareStudyPackModal: React.FC<ShareStudyPackModalProps> = ({
                 className="w-full px-3 py-2.5 rounded-xl bg-oled-card border border-oled-border text-xs text-oled-text focus:outline-none focus:border-cyan-500"
               >
                 <option value="">None (Note only)</option>
-                {decks.map((d) => {
-                  const count = cards.filter((c) => c.deckId === d.id).length;
+                {decks.map((d: Deck) => {
+                  const count = cards.filter((c: Flashcard) => c.deckId === d.id).length;
                   return (
                     <option key={d.id} value={d.id}>
                       {d.title} ({count} cards)
