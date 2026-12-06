@@ -22,6 +22,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -350,8 +351,14 @@ class MainActivity : ComponentActivity() {
                     if (host == "appassets.androidplatform.net") {
                         return false
                     }
-                    // Allow sub-frame (iframe) web & video embeds to load inline inside the WebView
+                    // Allow sub-frame (iframe) web & video embeds to load inline inside the WebView,
+                    // except restricted SSO/auth redirects (e.g. login.microsoftonline.com, schoology.com)
+                    // which block framing with ERR_BLOCKED_BY_RESPONSE
                     if (!request.isForMainFrame) {
+                        if ((scheme == "http" || scheme == "https") && isRestrictedEmbedAuthHost(host, uri.path)) {
+                            notifyWebIframeBlocked(uri.toString(), "AUTH_REDIRECT_BLOCKED")
+                            return true
+                        }
                         return false
                     }
                     // Route top-level external http(s) links to the system browser
@@ -359,6 +366,41 @@ class MainActivity : ComponentActivity() {
                         return launchExternalBrowser(uri)
                     }
                     return false
+                }
+
+                override fun onReceivedError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    error: WebResourceError
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (!request.isForMainFrame) {
+                        val urlStr = request.url?.toString() ?: return
+                        val desc = error.description?.toString()?.takeIf { it.isNotBlank() }
+                            ?: "ERR_BLOCKED_BY_RESPONSE"
+                        notifyWebIframeBlocked(urlStr, desc)
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    errorResponse: WebResourceResponse
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    if (!request.isForMainFrame) {
+                        val urlStr = request.url?.toString() ?: return
+                        val headers = errorResponse.responseHeaders ?: emptyMap()
+                        val hasFrameBlockHeader = headers.entries.any { (k, v) ->
+                            val key = k.lowercase()
+                            val value = v.lowercase()
+                            (key == "x-frame-options" && (value.contains("deny") || value.contains("sameorigin"))) ||
+                                (key == "content-security-policy" && value.contains("frame-ancestors"))
+                        }
+                        if (hasFrameBlockHeader || errorResponse.statusCode in listOf(401, 403, 451)) {
+                            notifyWebIframeBlocked(urlStr, "ERR_BLOCKED_BY_RESPONSE")
+                        }
+                    }
                 }
             }
 
@@ -498,6 +540,53 @@ class MainActivity : ComponentActivity() {
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun isRestrictedEmbedAuthHost(rawHost: String, rawPath: String?): Boolean {
+        val host = rawHost.removePrefix("www.").lowercase()
+        if (host.isEmpty()) return false
+        val authPrefixes = listOf(
+            "login.", "signin.", "auth.", "sso.", "idp.", "oauth.", "accounts.", "adfs.", "sts."
+        )
+        if (authPrefixes.any { host.startsWith(it) }) return true
+        val blockedRoots = listOf(
+            "microsoftonline.com",
+            "login.live.com",
+            "schoology.com",
+            "okta.com",
+            "auth0.com",
+            "onelogin.com",
+            "duosecurity.com",
+            "instructure.com",
+            "blackboard.com",
+            "clever.com",
+            "classlink.com"
+        )
+        if (blockedRoots.any { host == it || host.endsWith(".$it") }) return true
+        val lowerPath = rawPath?.lowercase() ?: ""
+        if (lowerPath.startsWith("/login") ||
+            lowerPath.startsWith("/signin") ||
+            lowerPath.startsWith("/oauth") ||
+            lowerPath.startsWith("/saml") ||
+            lowerPath.startsWith("/adfs")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun notifyWebIframeBlocked(url: String, reason: String) {
+        val payload = JSONObject()
+            .put("url", url)
+            .put("reason", reason)
+            .toString()
+        runOnUiThread {
+            if (!::webView.isInitialized) return@runOnUiThread
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('studyfey-iframe-blocked', { detail: $payload }));",
+                null
+            )
         }
     }
 

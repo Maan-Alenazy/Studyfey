@@ -4333,13 +4333,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
   return (
     <div className="flex flex-col h-full w-full select-none" ref={containerRef}>
-      {/* Stylus Toolbar: horizontally scrollable pill strip on compact phones (< 640px), multi-group wrapping on tablets/desktops */}
+      {/* Stylus Toolbar: single-row horizontally scrollable strip on phones & portrait tablets (< xl), full wrap on wide desktops */}
       <div
         data-tour="stylus-toolbar"
-        className="flex flex-nowrap sm:flex-wrap items-center justify-start sm:justify-between gap-1.5 sm:gap-2 p-1.5 sm:p-2 bg-oled-card border-b border-oled-border z-20 overflow-x-auto sm:overflow-visible no-scrollbar"
+        className="flex flex-nowrap xl:flex-wrap items-center justify-start xl:justify-between gap-1.5 sm:gap-2 p-1.5 sm:p-2 bg-oled-card border-b border-oled-border z-20 overflow-x-auto xl:overflow-visible whitespace-nowrap no-scrollbar"
       >
         {/* 4 Distinct Writing Tools + Eraser + Tape + Stylus Only Mode */}
-        <div className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 shrink-0">
+        <div className="flex flex-nowrap xl:flex-wrap items-center gap-1.5 shrink-0">
           <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border shrink-0">
             <button
               onClick={() => selectTool('ballpoint')}
@@ -4557,7 +4557,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         </div>
 
         {/* Hide Tape Controls (Mode Toggle & Hide All / Reveal All) */}
-        <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border">
+        <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border shrink-0">
           <button
             onClick={handleToggleHideTapeMode}
             className="px-2 py-1 rounded-lg text-[11px] font-medium text-accent-300 hover:bg-oled-hover transition"
@@ -4587,16 +4587,18 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         </div>
 
         {/* Independent Color Wheel & 6 Saved Favorite Slots (Pens/Pencil vs Highlighter) */}
-        <ColorWheelPicker
-          group={activeColorGroup}
-          activeColor={currentColor}
-          swatches={currentSwatches}
-          onSelectColor={handleSelectColor}
-          onSaveSwatch={handleSaveSwatch}
-        />
+        <div className="shrink-0">
+          <ColorWheelPicker
+            group={activeColorGroup}
+            activeColor={currentColor}
+            swatches={currentSwatches}
+            onSelectColor={handleSelectColor}
+            onSaveSwatch={handleSaveSwatch}
+          />
+        </div>
 
         {/* Stroke Thickness Slider */}
-        <div className="hidden sm:flex items-center gap-2 bg-oled-bg px-3 py-1.5 rounded-xl border border-oled-border text-xs text-oled-muted">
+        <div className="hidden sm:flex items-center gap-2 bg-oled-bg px-3 py-1.5 rounded-xl border border-oled-border text-xs text-oled-muted shrink-0">
           <span>Size</span>
           <input
             type="range"
@@ -4610,7 +4612,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         </div>
 
         {/* Paper Background Style Toggle (Grid / Lined / Dotted / Blank) */}
-        <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border">
+        <div className="flex items-center gap-1 bg-oled-bg p-1 rounded-xl border border-oled-border shrink-0">
           <button
             onClick={() => onChangePaperType('grid')}
             className={`p-1.5 rounded-lg transition ${
@@ -4669,7 +4671,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
         {/* Canvas Mode Switcher (Pages vs Infinite) + New Note Button */}
         {(onChangeCanvasMode || onRequestNewNote) && (
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 shrink-0">
             {onChangeCanvasMode && (
               <div className="flex items-center gap-0.5 bg-oled-bg p-1 rounded-xl border border-oled-border">
                 <button
@@ -4716,7 +4718,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         )}
 
         {/* Zoom Controls (Center-Lock aware) + Undo / Redo / Clear / Export */}
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           <div className="flex items-center gap-0.5 bg-oled-bg p-0.5 rounded-xl border border-oled-border">
             <button
               type="button"
@@ -5094,7 +5096,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         {canvasMode === 'paged' && notesNavMode === 'floating' && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full border shadow-sm text-xs ${
+            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 w-max max-w-[calc(100%-1.5rem)] flex items-center gap-2 px-3 py-1.5 rounded-full border shadow-sm text-xs whitespace-nowrap ${
               normalizePaperTheme(effectivePageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
                 : 'floating-nav-bar-dark'
@@ -5129,7 +5131,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         {canvasMode === 'paged' && notesNavMode === 'horizontal' && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1 rounded-full border shadow-sm text-[11px] font-semibold pointer-events-none ${
+            className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 w-max max-w-[calc(100%-1.5rem)] flex items-center gap-2 px-3 py-1 rounded-full border shadow-sm text-[11px] font-semibold whitespace-nowrap pointer-events-none ${
               normalizePaperTheme(effectivePageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
                 : 'floating-nav-bar-dark'
@@ -5143,22 +5145,22 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
         {/* Auto-Add Page / Scribble Feedback Toast Indicator */}
         {autoPageToast && (
-          <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-30 px-3 py-1 rounded-full bg-brand-500 text-white text-[11px] font-semibold shadow-sm">
+          <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-30 w-max max-w-[calc(100%-1.5rem)] px-3 py-1 rounded-full bg-brand-500 text-white text-[11px] font-semibold shadow-sm whitespace-nowrap">
             {autoPageToast}
           </div>
         )}
 
-        {/* Floating Page Navigator & Sheet Controls (Adaptive Contrast: White on Dark paper, Black on Light/Sepia paper) */}
+        {/* Floating Page Navigator & Sheet Controls (Centered relative to canvas container via left-1/2 -translate-x-1/2 w-max) */}
         {canvasMode === 'paged' && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className={`absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-2xl border shadow-sm text-xs ${
+            className={`absolute bottom-4 left-1/2 -translate-x-1/2 z-30 w-max max-w-[calc(100%-1.5rem)] flex flex-nowrap items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-2xl border shadow-sm text-xs overflow-x-auto whitespace-nowrap no-scrollbar ${
               normalizePaperTheme(effectivePageBackground) === 'dark'
                 ? 'floating-nav-bar-light'
                 : 'floating-nav-bar-dark'
             }`}
           >
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 onClick={() => jumpToPage(currentPageIndex - 1)}

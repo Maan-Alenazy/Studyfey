@@ -59,6 +59,32 @@ const KNOWN_FRAME_BLOCKED_HOSTS = new Set([
   'google.com',
   'mail.google.com',
   'drive.google.com',
+  'accounts.google.com',
+  'classroom.google.com',
+  'docs.google.com',
+  'schoology.com',
+  'microsoftonline.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+  'microsoft.com',
+  'office.com',
+  'sharepoint.com',
+  'okta.com',
+  'auth0.com',
+  'onelogin.com',
+  'duosecurity.com',
+  'instructure.com',
+  'blackboard.com',
+  'clever.com',
+  'classlink.com',
+  'canvaslms.com',
+  'turnitin.com',
+  'quizlet.com',
+  'chegg.com',
+  'coursera.org',
+  'udemy.com',
+  'dropbox.com',
+  'icloud.com',
   'github.com',
   'gist.github.com',
   'x.com',
@@ -78,12 +104,59 @@ const KNOWN_FRAME_BLOCKED_HOSTS = new Set([
   'claude.ai',
 ]);
 
+const RESTRICTED_AUTH_HOST_PREFIXES = [
+  'login.',
+  'signin.',
+  'auth.',
+  'sso.',
+  'idp.',
+  'oauth.',
+  'accounts.',
+  'adfs.',
+  'sts.',
+];
+
+/**
+ * Returns true if the URL belongs to a restricted SSO/identity provider domain
+ * (e.g. login.microsoftonline.com, accounts.google.com, okta.com, schoology.com)
+ * that blocks inline iframe embedding via X-Frame-Options / CSP.
+ */
+export function isRestrictedAuthHost(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+    if (RESTRICTED_AUTH_HOST_PREFIXES.some((prefix) => host.startsWith(prefix))) {
+      return true;
+    }
+    const authRoots = [
+      'microsoftonline.com',
+      'login.live.com',
+      'schoology.com',
+      'okta.com',
+      'auth0.com',
+      'onelogin.com',
+      'duosecurity.com',
+    ];
+    if (authRoots.some((root) => host === root || host.endsWith(`.${root}`))) {
+      return true;
+    }
+    const lowerPath = parsed.pathname.toLowerCase();
+    if (/^\/(login|signin|oauth|oauth2|saml|adfs)(\/|$)/.test(lowerPath)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Returns true for major domains known to always enforce X-Frame-Options: DENY/SAMEORIGIN
  * or strict CSP frame-ancestors so we can display a clean Link Preview Card immediately.
  */
 export function isLikelyFrameBlockedHost(rawUrl: string): boolean {
   try {
+    if (isRestrictedAuthHost(rawUrl)) return true;
     const host = new URL(rawUrl).hostname.replace(/^www\./i, '').toLowerCase();
     if (KNOWN_FRAME_BLOCKED_HOSTS.has(host)) return true;
     for (const blocked of KNOWN_FRAME_BLOCKED_HOSTS) {

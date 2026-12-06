@@ -293,7 +293,7 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
 
       {/* Full HSL / RGB Color Wheel Popover */}
       {isOpen && (
-        <div className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-[108px] sm:top-10 z-50 sm:w-72 bg-oled-panel border border-oled-border rounded-2xl shadow-2xl p-4 space-y-3.5 animate-in fade-in zoom-in-95">
+        <div className="fixed xl:absolute left-3 right-3 sm:left-auto sm:right-4 sm:w-72 xl:right-0 top-[116px] xl:top-10 z-50 bg-oled-panel border border-oled-border rounded-2xl shadow-2xl p-4 space-y-3.5 whitespace-normal animate-in fade-in zoom-in-95">
           <div className="flex items-center justify-between border-b border-oled-border pb-2">
             <div className="flex items-center gap-1.5">
               <Palette className="w-3.5 h-3.5 text-brand-400" />

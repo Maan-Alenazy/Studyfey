@@ -1770,12 +1770,15 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                   // Prevent losing textarea selection before capturing snapshot
                   e.preventDefault();
                 }}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                }}
                 onClick={() => {
                   const snap = captureActiveTextareaSelection(textareaRef.current);
                   openCommandPaletteWithContext({ savedSelection: snap });
                 }}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-brand-500/15 hover:bg-brand-500/25 text-brand-300 font-semibold"
-                title="Open Floating Command Palette (/ + Enter or Ctrl+P)"
+                title="Open Floating Command Palette (/ + Enter, Ctrl+/, or Ctrl+P)"
               >
                 <Slash className="w-3 h-3" />
                 <span>Commands</span>

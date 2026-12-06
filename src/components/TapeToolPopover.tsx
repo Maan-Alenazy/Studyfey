@@ -79,7 +79,7 @@ export const TapeToolPopover: React.FC<TapeToolPopoverProps> = ({
 }) => {
   return (
     <div
-      className="fixed sm:absolute left-3 right-3 sm:left-auto sm:right-auto top-[108px] sm:top-full sm:mt-2 z-50 sm:w-72 rounded-2xl bg-oled-panel/95 backdrop-blur-md border border-oled-border shadow-2xl p-3.5 text-zinc-100 space-y-3"
+      className="fixed xl:absolute left-3 right-3 sm:left-4 sm:right-auto sm:w-72 xl:left-0 xl:right-auto top-[116px] xl:top-full xl:mt-2 z-50 rounded-2xl bg-oled-panel/95 backdrop-blur-md border border-oled-border shadow-2xl p-3.5 text-zinc-100 space-y-3 whitespace-normal"
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >

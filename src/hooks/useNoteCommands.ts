@@ -391,6 +391,33 @@ export function useNoteCommands({
 
   const handleEditorKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      // 0. Unified Ctrl+/ (Cmd+/ on macOS) shortcut -> open floating Command Palette at caret without deleting text
+      if ((e.ctrlKey || e.metaKey) && (e.key === '/' || e.code === 'Slash')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const snap = captureActiveTextareaSelection(e.currentTarget);
+        setSlashTrigger(null);
+        openCommandPaletteWithContext({ savedSelection: snap });
+        return;
+      }
+
+      // 0b. Direct `/` + Enter trigger whenever the character immediately before selectionStart is `/`
+      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const ta = e.currentTarget;
+        const caret = ta.selectionStart ?? 0;
+        const selEnd = ta.selectionEnd ?? caret;
+        if (caret > 0 && caret === selEnd && ta.value[caret - 1] === '/') {
+          e.preventDefault();
+          const snap = captureActiveTextareaSelection(ta, {
+            start: caret - 1,
+            end: caret,
+          });
+          setSlashTrigger(null);
+          openCommandPaletteWithContext({ savedSelection: snap });
+          return;
+        }
+      }
+
       // 1. Slash command keyboard navigation
       if (slashTrigger) {
         const items = filterSlashCommands(slashTrigger.query);

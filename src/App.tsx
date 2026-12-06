@@ -563,13 +563,16 @@ export const App: React.FC = () => {
     };
     window.addEventListener('hashchange', handleHashChange);
 
-    // 3. Global Ctrl+K (Vault Search) and Ctrl+P (Command Palette) shortcuts
+    // 3. Global Ctrl+K (Vault Search) and Ctrl+P / Ctrl+/ (Command Palette) shortcuts
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setIsCommandPaletteOpen(false);
         setIsSearchOpen((prev) => !prev);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === 'p' || e.key === '/' || e.code === 'Slash')
+      ) {
         e.preventDefault();
         setIsSearchOpen(false);
         setIsCommandPaletteOpen((prev) => {
