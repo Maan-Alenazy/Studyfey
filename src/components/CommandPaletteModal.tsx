@@ -1,27 +1,35 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Brain,
   Calendar,
   CheckSquare,
+  ChevronRight,
   Code,
   Command,
   Eraser,
+  EyeOff,
   FilePlus,
   FileText,
   Film,
   Globe,
   Grid,
   Hash,
+  Heading1,
+  Heading2,
+  Heading3,
   HelpCircle,
   Image as ImageIcon,
   Layers,
   Layout,
   LayoutTemplate,
+  Link2,
+  Minus,
   Network,
   Search,
   Settings,
   Sigma,
+  Sparkles,
   Table,
   X,
 } from 'lucide-react';
@@ -30,6 +38,51 @@ import { extractHeadings } from '../utils/transclusion';
 import { scoreFuzzyMatch } from '../utils/commandRegistry';
 import { saveBookNavSettings } from '../utils/bookNavSettings';
 import { loadStylusSettings, saveStylusSettings } from '../utils/stylusSettings';
+
+export interface SavedEditorSelection {
+  textarea: HTMLTextAreaElement;
+  selectionStart: number;
+  selectionEnd: number;
+  scrollTop: number;
+  /** Optional typed trigger span (e.g. `/` or `/commands`) to replace upon command selection */
+  triggerStart?: number;
+  triggerEnd?: number;
+}
+
+export interface OpenCommandPaletteDetail {
+  savedSelection?: SavedEditorSelection | null;
+  initialQuery?: string;
+}
+
+export function openCommandPaletteWithContext(detail?: OpenCommandPaletteDetail): void {
+  window.dispatchEvent(
+    new CustomEvent<OpenCommandPaletteDetail>('studyfey-open-command-palette', {
+      detail: detail || {},
+    })
+  );
+}
+
+export function captureActiveTextareaSelection(
+  ta?: HTMLTextAreaElement | null,
+  triggerSpan?: { start: number; end: number }
+): SavedEditorSelection | null {
+  const target =
+    ta ??
+    (typeof document !== 'undefined' && document.activeElement instanceof HTMLTextAreaElement
+      ? document.activeElement
+      : null);
+  if (!target) return null;
+  const selectionStart = target.selectionStart ?? 0;
+  const selectionEnd = target.selectionEnd ?? selectionStart;
+  return {
+    textarea: target,
+    selectionStart,
+    selectionEnd,
+    scrollTop: target.scrollTop,
+    triggerStart: triggerSpan?.start,
+    triggerEnd: triggerSpan?.end,
+  };
+}
 
 export interface PaletteCommandItem {
   id: string;
@@ -48,6 +101,13 @@ export interface NotePaletteDispatchDetail {
     | 'embed-video'
     | 'embed-image'
     | 'embed-note'
+    | 'insert-h1'
+    | 'insert-h2'
+    | 'insert-h3'
+    | 'insert-divider'
+    | 'insert-cloze'
+    | 'insert-checklist'
+    | 'insert-wikilink'
     | 'insert-toc'
     | 'insert-toggle'
     | 'insert-callout'
@@ -69,6 +129,13 @@ export interface NotePaletteDispatchDetail {
     | 'export-pdf'
     | 'jump-heading';
   headingSlug?: string;
+  savedSelection?: {
+    selectionStart: number;
+    selectionEnd: number;
+    scrollTop: number;
+    triggerStart?: number;
+    triggerEnd?: number;
+  };
 }
 
 export function dispatchNotePaletteAction(detail: NotePaletteDispatchDetail): void {
@@ -81,16 +148,27 @@ interface CommandPaletteModalProps {
   isOpen: boolean;
   activeTab: WorkspaceTab;
   activeNote?: Note | null;
+  savedSelection?: SavedEditorSelection | null;
+  initialQuery?: string;
   onClose: () => void;
   onSwitchTab: (tab: WorkspaceTab) => void;
   onOpenGlobalSearch: () => void;
   onOpenCommandGuide: () => void;
 }
 
+function isDesktopFinePointer(): boolean {
+  if (typeof window === 'undefined') return false;
+  const finePointer =
+    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: fine)').matches;
+  return finePointer && window.innerWidth >= 1024;
+}
+
 export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   isOpen,
   activeTab,
   activeNote,
+  savedSelection = null,
+  initialQuery = '',
   onClose,
   onSwitchTab,
   onOpenGlobalSearch,
@@ -100,89 +178,217 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const savedSelectionRef = useRef<SavedEditorSelection | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setQuery('');
-      setSelectedIdx(0);
-      window.setTimeout(() => inputRef.current?.focus(), 20);
+    if (!isOpen) return;
+    savedSelectionRef.current = savedSelection ?? captureActiveTextareaSelection();
+    setQuery(initialQuery || '');
+    setSelectedIdx(0);
+
+    // Auto-focus search on desktop only; on mobile/tablet let user tap search so virtual keyboard doesn't cover the list
+    if (isDesktopFinePointer()) {
+      const timer = window.setTimeout(() => {
+        inputRef.current?.focus();
+      }, 15);
+      return () => window.clearTimeout(timer);
     }
-  }, [isOpen]);
+  }, [isOpen, savedSelection, initialQuery]);
 
   useEffect(() => {
     const el = listRef.current?.querySelector(`[data-palette-idx="${selectedIdx}"]`);
     el?.scrollIntoView({ block: 'nearest' });
   }, [selectedIdx]);
 
+  const restoreEditorSelectionAndClose = useCallback(() => {
+    const snap = savedSelectionRef.current;
+    onClose();
+    if (snap?.textarea && document.body.contains(snap.textarea)) {
+      window.requestAnimationFrame(() => {
+        try {
+          const { textarea, selectionStart, selectionEnd, scrollTop } = snap;
+          textarea.focus({ preventScroll: true });
+          const maxLen = textarea.value.length;
+          textarea.setSelectionRange(
+            Math.min(selectionStart, maxLen),
+            Math.min(selectionEnd, maxLen)
+          );
+          textarea.scrollTop = scrollTop;
+        } catch {
+          // ignore if textarea was detached
+        }
+      });
+    }
+  }, [onClose]);
+
   const commands = useMemo<PaletteCommandItem[]>(() => {
+    const serializeSavedSelection = () => {
+      const snap = savedSelectionRef.current;
+      if (!snap) return undefined;
+      return {
+        selectionStart: snap.selectionStart,
+        selectionEnd: snap.selectionEnd,
+        scrollTop: snap.scrollTop,
+        triggerStart: snap.triggerStart,
+        triggerEnd: snap.triggerEnd,
+      };
+    };
+
     const ensureNotesAndDispatch = (detail: NotePaletteDispatchDetail) => {
+      const payload: NotePaletteDispatchDetail = {
+        ...detail,
+        savedSelection: serializeSavedSelection(),
+      };
+      onClose();
       if (activeTab !== 'files') {
         onSwitchTab('files');
-        window.setTimeout(() => dispatchNotePaletteAction(detail), 80);
+        window.setTimeout(() => dispatchNotePaletteAction(payload), 80);
       } else {
-        dispatchNotePaletteAction(detail);
+        // Dispatch on next microtask so modal unmounts cleanly while focus & selection stay intact
+        window.setTimeout(() => dispatchNotePaletteAction(payload), 10);
       }
-      onClose();
     };
 
     const currentStylus = loadStylusSettings();
 
     const base: PaletteCommandItem[] = [
-      // Insert & Embed
+      // 1. Structure
       {
-        id: 'pal-embed-note',
-        label: 'Embed Note / Section (Transclusion)',
-        group: 'Insert & Embed',
-        shortcut: '![[',
-        description: 'Live-embed another note, #Heading, or ^block into current note',
-        keywords: 'transclude link block',
-        icon: <FileText className="w-3.5 h-3.5 text-brand-400" />,
-        run: () => ensureNotesAndDispatch({ action: 'embed-note' }),
+        id: 'pal-h1',
+        label: 'Heading 1',
+        group: 'Structure',
+        shortcut: '/h1',
+        description: 'Insert a top-level section title (# )',
+        keywords: 'title header h1 heading',
+        icon: <Heading1 className="w-3.5 h-3.5 text-brand-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-h1' }),
       },
       {
-        id: 'pal-embed-video',
-        label: 'Embed Video or Local .mp4',
-        group: 'Insert & Embed',
-        shortcut: '/video',
-        description: 'Insert inline video player with timestamp pinning',
-        keywords: 'mp4 stream clip',
-        icon: <Film className="w-3.5 h-3.5 text-rose-400" />,
-        run: () => ensureNotesAndDispatch({ action: 'embed-video' }),
+        id: 'pal-h2',
+        label: 'Heading 2',
+        group: 'Structure',
+        shortcut: '/h2',
+        description: 'Insert a subsection heading (## )',
+        keywords: 'section header h2 heading',
+        icon: <Heading2 className="w-3.5 h-3.5 text-brand-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-h2' }),
       },
       {
-        id: 'pal-embed-web',
-        label: 'Embed Website / Save Offline Article',
-        group: 'Insert & Embed',
-        shortcut: '/web',
-        description: 'Embed a live webpage with 1-tap Offline Reader View',
-        keywords: 'bookmark url article',
-        icon: <Globe className="w-3.5 h-3.5 text-sky-400" />,
-        run: () => ensureNotesAndDispatch({ action: 'embed-web' }),
+        id: 'pal-h3',
+        label: 'Heading 3',
+        group: 'Structure',
+        shortcut: '/h3',
+        description: 'Insert a compact sub-heading (### )',
+        keywords: 'sub header h3 heading',
+        icon: <Heading3 className="w-3.5 h-3.5 text-brand-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-h3' }),
       },
       {
-        id: 'pal-embed-image',
-        label: 'Insert Local Image / Diagram',
-        group: 'Insert & Embed',
-        shortcut: '/image',
-        description: 'Store an image Blob locally in IndexedDB and render inline',
-        keywords: 'photo png diagram',
-        icon: <ImageIcon className="w-3.5 h-3.5 text-emerald-400" />,
-        run: () => ensureNotesAndDispatch({ action: 'embed-image' }),
+        id: 'pal-callout',
+        label: 'Callout Box',
+        group: 'Structure',
+        shortcut: '/callout',
+        description: 'Insert a paper-matched callout note box for key takeaways',
+        keywords: 'tip warning info box note highlight',
+        icon: <Sparkles className="w-3.5 h-3.5 text-amber-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-callout' }),
+      },
+      {
+        id: 'pal-toggle',
+        label: 'Toggle / Collapsible Section',
+        group: 'Structure',
+        shortcut: '/toggle',
+        description: 'Create an expandable Q&A or collapsible detail block',
+        keywords: 'collapse accordion qa recall hide',
+        icon: <ChevronRight className="w-3.5 h-3.5 text-brand-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-toggle' }),
+      },
+      {
+        id: 'pal-divider',
+        label: 'Divider',
+        group: 'Structure',
+        shortcut: '/divider',
+        description: 'Insert a clean horizontal rule / section break (---)',
+        keywords: 'hr line rule pagebreak separator',
+        icon: <Minus className="w-3.5 h-3.5 text-zinc-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-divider' }),
+      },
+      {
+        id: 'pal-table',
+        label: 'Table',
+        group: 'Structure',
+        shortcut: '/table',
+        description: 'Insert a 3-column Markdown comparison table',
+        keywords: 'grid columns rows comparison',
+        icon: <Table className="w-3.5 h-3.5 text-zinc-300" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-table' }),
+      },
+
+      // 2. Study & Recall
+      {
+        id: 'pal-cloze',
+        label: 'Inline Cloze Deletion',
+        group: 'Study & Recall',
+        shortcut: '{{c1::...}}',
+        description: 'Insert an active-recall {{c1::...}} cloze deletion at the cursor',
+        keywords: 'cloze blank fill active recall flashcard hide',
+        icon: <EyeOff className="w-3.5 h-3.5 text-amber-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-cloze' }),
+      },
+      {
+        id: 'pal-math',
+        label: 'LaTeX Math Block',
+        group: 'Study & Recall',
+        shortcut: '$$...$$',
+        description: 'Insert a centered display KaTeX equation block',
+        keywords: 'latex katex formula equation math',
+        icon: <Sigma className="w-3.5 h-3.5 text-purple-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-math' }),
+      },
+      {
+        id: 'pal-code',
+        label: 'Code Block',
+        group: 'Study & Recall',
+        shortcut: '/code',
+        description: 'Insert a fenced syntax-highlighted code snippet',
+        keywords: 'snippet programming python js',
+        icon: <Code className="w-3.5 h-3.5 text-sky-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-code' }),
+      },
+      {
+        id: 'pal-checklist',
+        label: 'Checklist / Task Item',
+        group: 'Study & Recall',
+        shortcut: '- [ ]',
+        description: 'Insert an interactive checkbox task item',
+        keywords: 'todo checkbox task list check',
+        icon: <CheckSquare className="w-3.5 h-3.5 text-emerald-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-checklist' }),
+      },
+      {
+        id: 'pal-wikilink',
+        label: '[[WikiLink]]',
+        group: 'Study & Recall',
+        shortcut: '[[',
+        description: 'Link to another note in your vault with live autocomplete',
+        keywords: 'link wikilink backlink reference note',
+        icon: <Link2 className="w-3.5 h-3.5 text-brand-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-wikilink' }),
       },
       {
         id: 'pal-feynman',
-        label: 'Insert Feynman Breakdown Block',
-        group: 'Insert & Embed',
+        label: 'Feynman Breakdown Block',
+        group: 'Study & Recall',
         shortcut: '/feynman',
         description: 'Add Concept, Plain-English Explanation, Gaps & Analogy section',
-        keywords: 'study technique explain',
+        keywords: 'study technique explain gaps analogy',
         icon: <Brain className="w-3.5 h-3.5 text-accent-400" />,
         run: () => ensureNotesAndDispatch({ action: 'insert-feynman' }),
       },
       {
         id: 'pal-cornell',
-        label: 'Insert Cornell Study Section',
-        group: 'Insert & Embed',
+        label: 'Cornell Study Section',
+        group: 'Study & Recall',
         shortcut: '/cornell',
         description: 'Add Cue Questions, Key Notes, and 2-Sentence Summary blocks',
         keywords: 'cues summary review',
@@ -191,92 +397,88 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       },
       {
         id: 'pal-proof',
-        label: 'Insert Theorem & Proof Block',
-        group: 'Insert & Embed',
+        label: 'Theorem & Proof Block',
+        group: 'Study & Recall',
         shortcut: '/proof',
         description: 'Insert a theorem statement with display KaTeX derivation area',
-        keywords: 'theorem derivation math',
+        keywords: 'theorem derivation math proof',
         icon: <Sigma className="w-3.5 h-3.5 text-emerald-400" />,
         run: () => ensureNotesAndDispatch({ action: 'insert-proof' }),
       },
       {
-        id: 'pal-math',
-        label: 'Insert KaTeX Math Equation Block',
-        group: 'Insert & Embed',
-        shortcut: '/math',
-        description: 'Insert centered display math block ($$ ... $$)',
-        keywords: 'latex formula equation',
-        icon: <Sigma className="w-3.5 h-3.5 text-purple-400" />,
-        run: () => ensureNotesAndDispatch({ action: 'insert-math' }),
-      },
-      {
         id: 'pal-matrix',
-        label: 'Insert KaTeX 2×2 Matrix',
-        group: 'Insert & Embed',
+        label: 'KaTeX 2×2 Matrix',
+        group: 'Study & Recall',
         shortcut: '/matrix',
-        description: 'Insert bracketed matrix template for linear algebra',
-        keywords: 'linear algebra vector',
+        description: 'Insert a bracketed matrix template for linear algebra',
+        keywords: 'linear algebra vector matrix',
         icon: <Grid className="w-3.5 h-3.5 text-purple-400" />,
         run: () => ensureNotesAndDispatch({ action: 'insert-matrix' }),
       },
+
+      // 3. Media & Embeds
       {
-        id: 'pal-toggle',
-        label: 'Insert Collapsible Q&A Toggle',
-        group: 'Insert & Embed',
-        shortcut: '/toggle',
-        description: 'Create an expandable active-recall toggle block',
-        keywords: 'collapse qa recall',
-        icon: <Layers className="w-3.5 h-3.5 text-brand-400" />,
-        run: () => ensureNotesAndDispatch({ action: 'insert-toggle' }),
+        id: 'pal-embed-web',
+        label: 'Web Page Embed',
+        group: 'Media & Embeds',
+        shortcut: '/web',
+        description: 'Embed a live webpage with automatic Reader View & Link Card fallback',
+        keywords: 'website iframe bookmark url article browser',
+        icon: <Globe className="w-3.5 h-3.5 text-sky-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'embed-web' }),
       },
       {
-        id: 'pal-callout',
-        label: 'Insert Low-Profile Callout',
-        group: 'Insert & Embed',
-        shortcut: '/callout',
-        description: 'Insert a paper-matched callout note box',
-        keywords: 'tip warning box',
-        icon: <Layers className="w-3.5 h-3.5 text-amber-400" />,
-        run: () => ensureNotesAndDispatch({ action: 'insert-callout' }),
+        id: 'pal-embed-video',
+        label: 'Video Embed (YouTube / Vimeo / MP4)',
+        group: 'Media & Embeds',
+        shortcut: '/video',
+        description: 'Embed YouTube, Vimeo, direct .mp4/.webm, or local video with timestamps',
+        keywords: 'youtube vimeo mp4 webm stream clip lecture',
+        icon: <Film className="w-3.5 h-3.5 text-rose-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'embed-video' }),
       },
       {
-        id: 'pal-table',
-        label: 'Insert Markdown Table',
-        group: 'Insert & Embed',
-        shortcut: '/table',
-        description: 'Insert a 3-column comparison table',
-        icon: <Table className="w-3.5 h-3.5 text-zinc-300" />,
-        run: () => ensureNotesAndDispatch({ action: 'insert-table' }),
+        id: 'pal-embed-image',
+        label: 'Image Block',
+        group: 'Media & Embeds',
+        shortcut: '/image',
+        description: 'Insert a local image or diagram stored offline in IndexedDB',
+        keywords: 'photo png jpg webp diagram picture',
+        icon: <ImageIcon className="w-3.5 h-3.5 text-emerald-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'embed-image' }),
       },
       {
-        id: 'pal-code',
-        label: 'Insert Code Block',
-        group: 'Insert & Embed',
-        shortcut: '/code',
-        description: 'Insert a fenced syntax-highlighted code snippet',
-        icon: <Code className="w-3.5 h-3.5 text-sky-400" />,
-        run: () => ensureNotesAndDispatch({ action: 'insert-code' }),
+        id: 'pal-embed-note',
+        label: 'Embed Note / Section (Transclusion)',
+        group: 'Media & Embeds',
+        shortcut: '![[',
+        description: 'Live-embed another note, #Heading, or ^block into current note',
+        keywords: 'transclude link block embed note',
+        icon: <FileText className="w-3.5 h-3.5 text-brand-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'embed-note' }),
       },
+
+      // 4. Notes Workspace & Utilities
       {
         id: 'pal-date',
         label: 'Insert Today’s Date',
-        group: 'Insert & Embed',
+        group: 'Notes Workspace',
         shortcut: '/date',
         description: 'Insert YYYY-MM-DD at the cursor',
+        keywords: 'today date calendar',
         icon: <Calendar className="w-3.5 h-3.5 text-sky-400" />,
         run: () => ensureNotesAndDispatch({ action: 'insert-date' }),
       },
       {
         id: 'pal-toc',
         label: 'Insert Auto Table of Contents',
-        group: 'Insert & Embed',
+        group: 'Notes Workspace',
         shortcut: '/toc',
         description: 'Generate clickable outline from headings in this note',
+        keywords: 'contents outline headings',
         icon: <BookOpen className="w-3.5 h-3.5 text-brand-400" />,
         run: () => ensureNotesAndDispatch({ action: 'insert-toc' }),
       },
-
-      // Notes & Page Scrolling
       {
         id: 'pal-new-note',
         label: 'Create New Note',
@@ -294,7 +496,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         icon: <Layout className="w-3.5 h-3.5 text-brand-400" />,
         run: () => {
           saveBookNavSettings({ notesNavMode: 'vertical' });
-          onClose();
+          restoreEditorSelectionAndClose();
         },
       },
       {
@@ -306,7 +508,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         icon: <Layout className="w-3.5 h-3.5 text-sky-400" />,
         run: () => {
           saveBookNavSettings({ notesNavMode: 'horizontal' });
-          onClose();
+          restoreEditorSelectionAndClose();
         },
       },
       {
@@ -318,7 +520,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         icon: <Layout className="w-3.5 h-3.5 text-amber-400" />,
         run: () => {
           saveBookNavSettings({ notesNavMode: 'floating' });
-          onClose();
+          restoreEditorSelectionAndClose();
         },
       },
       {
@@ -330,7 +532,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         icon: <Eraser className="w-3.5 h-3.5 text-rose-400" />,
         run: () => {
           saveStylusSettings({ scribbleToErase: !currentStylus.scribbleToErase });
-          onClose();
+          restoreEditorSelectionAndClose();
         },
       },
       {
@@ -383,7 +585,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         run: () => ensureNotesAndDispatch({ action: 'export-pdf' }),
       },
 
-      // Help & Navigation across ALL Workspaces
+      // 5. Help & Navigation across ALL Workspaces
       {
         id: 'pal-guide',
         label: 'Open Commands & Shortcuts Guide',
@@ -495,7 +697,16 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     }
 
     return base;
-  }, [activeTab, activeNote, onClose, onSwitchTab, onOpenGlobalSearch, onOpenCommandGuide, isOpen]);
+  }, [
+    activeTab,
+    activeNote,
+    onClose,
+    onSwitchTab,
+    onOpenGlobalSearch,
+    onOpenCommandGuide,
+    restoreEditorSelectionAndClose,
+    isOpen,
+  ]);
 
   const filtered = useMemo(() => {
     const q = query.trim();
@@ -518,62 +729,88 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     setSelectedIdx(0);
   }, [query]);
 
-  if (!isOpen) return null;
+  // Global keyboard handler while palette is open (works even if search input is unfocused on tablet/mobile)
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        restoreEditorSelectionAndClose();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelectedIdx((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelectedIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
+      } else if ((e.key === 'Enter' || e.key === 'Tab') && filtered[selectedIdx]) {
+        e.preventDefault();
+        filtered[selectedIdx].run();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isOpen, filtered, selectedIdx, restoreEditorSelectionAndClose]);
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setSelectedIdx((i) => (filtered.length ? (i + 1) % filtered.length : 0));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setSelectedIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
-    } else if ((e.key === 'Enter' || e.key === 'Tab') && filtered[selectedIdx]) {
-      e.preventDefault();
-      filtered[selectedIdx].run();
-    }
-  };
+  if (!isOpen) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 backdrop-blur-sm pt-[10vh] px-4"
-      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/50 backdrop-blur-[1px] animate-in fade-in duration-150"
+      onClick={restoreEditorSelectionAndClose}
       data-testid="command_palette_modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command Palette"
     >
       <div
-        className="w-full max-w-xl rounded-2xl border border-oled-border bg-oled-panel shadow-2xl overflow-hidden"
+        className="w-full max-w-full sm:max-w-xl rounded-t-2xl sm:rounded-2xl border-t sm:border border-oled-border bg-oled-panel shadow-2xl overflow-hidden flex flex-col max-h-[82dvh] sm:max-h-[76dvh] animate-in slide-in-from-bottom sm:zoom-in-95 duration-150"
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={handleKeyDown}
       >
-        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-oled-border bg-oled-card/40">
+        {/* Mobile bottom-sheet drag indicator */}
+        <div className="sm:hidden flex justify-center pt-2 pb-0.5 flex-shrink-0">
+          <div className="w-10 h-1 rounded-full bg-zinc-700" />
+        </div>
+
+        {/* Search Input Header */}
+        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-oled-border bg-oled-card/50 flex-shrink-0">
           <Command className="w-4 h-4 text-brand-400 flex-shrink-0" />
           <input
             ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Run a command, switch page scroll mode, insert study blocks, or jump..."
-            className="flex-1 bg-transparent text-sm text-white placeholder-zinc-500 focus:outline-none"
+            placeholder="Filter commands (heading, cloze, math, web, video, table)..."
+            className="flex-1 min-w-0 bg-transparent text-sm text-oled-text placeholder-zinc-500 focus:outline-none"
+            aria-label="Filter slash commands"
           />
-          <span className="hidden sm:inline text-[10px] font-mono px-1.5 py-0.5 rounded bg-oled-card border border-oled-border text-oled-muted">
-            Ctrl+P
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              className="px-1.5 py-0.5 rounded text-[10px] text-oled-muted hover:text-oled-text"
+            >
+              Clear
+            </button>
+          )}
+          <span className="hidden sm:inline text-[10px] font-mono px-1.5 py-0.5 rounded bg-oled-card border border-oled-border text-oled-muted flex-shrink-0">
+            Esc
           </span>
           <button
             type="button"
-            onClick={onClose}
-            className="p-1 rounded-lg text-oled-muted hover:text-white"
+            onClick={restoreEditorSelectionAndClose}
+            className="p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover min-h-[36px] min-w-[36px] flex items-center justify-center flex-shrink-0"
             aria-label="Close command palette"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div ref={listRef} className="max-h-[55vh] overflow-y-auto p-2 space-y-0.5">
+        {/* Scrollable Grouped Commands List */}
+        <div ref={listRef} className="flex-1 overflow-y-auto p-2 pb-safe sm:pb-2 space-y-0.5">
           {filtered.length === 0 ? (
-            <div className="py-8 text-center text-xs text-oled-muted">
-              No matching commands found.
+            <div className="py-10 text-center text-xs text-oled-muted">
+              No matching commands for <span className="font-mono text-brand-400">"{query}"</span>
             </div>
           ) : (
             filtered.map((cmd, idx) => {
@@ -583,7 +820,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               return (
                 <React.Fragment key={cmd.id}>
                   {showGroupHeader && (
-                    <div className="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-oled-muted">
+                    <div className="px-2.5 pt-2.5 pb-1 text-[10px] font-bold uppercase tracking-wider text-oled-muted">
                       {cmd.group}
                     </div>
                   )}
@@ -591,8 +828,12 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                     type="button"
                     data-palette-idx={idx}
                     onMouseEnter={() => setSelectedIdx(idx)}
+                    onMouseDown={(e) => {
+                      // Prevent button focus from stealing textarea caret unnecessarily before click runs
+                      e.preventDefault();
+                    }}
                     onClick={cmd.run}
-                    className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-left transition-colors ${
+                    className={`w-full flex items-center gap-3 px-3 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 rounded-xl text-left transition-colors ${
                       active ? 'bg-brand-500/20 text-white' : 'text-zinc-300 hover:bg-oled-hover'
                     }`}
                   >
@@ -617,6 +858,12 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               );
             })
           )}
+        </div>
+
+        {/* Compact Desktop Footer Hints */}
+        <div className="hidden sm:flex items-center justify-between px-4 py-2 border-t border-oled-border bg-oled-card/40 text-[10px] text-oled-muted flex-shrink-0">
+          <span>↑↓ Navigate · Enter Insert · Esc Return to cursor</span>
+          <span className="font-mono">Ctrl+P · / + Enter</span>
         </div>
       </div>
     </div>

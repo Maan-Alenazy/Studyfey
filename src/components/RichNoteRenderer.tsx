@@ -22,8 +22,7 @@ import {
   parseWikiReference,
   slugifyHeading,
 } from '../utils/transclusion';
-import { BlendedWebEmbed } from './BlendedWebEmbed';
-import { BlendedVideoEmbed, dispatchVideoSeekEvent } from './BlendedVideoEmbed';
+import { EmbedBlockRenderer, dispatchVideoSeekEvent } from './EmbedBlockRenderer';
 import { BlendedNoteTransclusion } from './BlendedNoteTransclusion';
 import { BlendedImageEmbed } from './BlendedImageEmbed';
 
@@ -166,6 +165,32 @@ const ToggleBlock: React.FC<{
   );
 };
 
+const InlineClozePill: React.FC<{ answer: string; hint?: string; isLightPaper: boolean }> = ({
+  answer,
+  hint,
+  isLightPaper,
+}) => {
+  const [revealed, setRevealed] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={() => setRevealed((v) => !v)}
+      className={`inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded-md font-medium text-xs align-baseline border transition-colors ${
+        revealed
+          ? isLightPaper
+            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-900'
+            : 'bg-emerald-500/20 border-emerald-500/40 text-emerald-200'
+          : isLightPaper
+            ? 'bg-amber-500/20 border-amber-500/40 text-amber-900 hover:bg-amber-500/30'
+            : 'bg-amber-500/20 border-amber-500/40 text-amber-200 hover:bg-amber-500/30'
+      }`}
+      title={revealed ? 'Click to hide cloze deletion' : 'Click to reveal cloze answer'}
+    >
+      {revealed ? answer : `[${hint || '...'}]`}
+    </button>
+  );
+};
+
 interface ParsedBlock {
   type:
     | 'math'
@@ -282,8 +307,8 @@ function parseBlocks(content: string): ParsedBlock[] {
       continue;
     }
 
-    // 5. Structured embed directives on their own line
-    const webMatch = trimmed.match(/^::web\[(.+)\]$/i) || trimmed.match(/^!\[web\]\((https?:\/\/[^\s)]+)\)$/i);
+    // 5. Structured embed directives on their own line (supports full URLs and bare domains)
+    const webMatch = trimmed.match(/^::web\[(.+)\]$/i) || trimmed.match(/^!\[web\]\(([^\s)]+)\)$/i);
     if (webMatch) {
       blocks.push({
         type: 'web',
@@ -295,7 +320,7 @@ function parseBlocks(content: string): ParsedBlock[] {
       continue;
     }
 
-    const videoMatch = trimmed.match(/^::video\[(.+)\]$/i) || trimmed.match(/^!\[video\]\((https?:\/\/[^\s)]+)\)$/i);
+    const videoMatch = trimmed.match(/^::video\[(.+)\]$/i) || trimmed.match(/^!\[video\]\(([^\s)]+)\)$/i);
     if (videoMatch) {
       blocks.push({
         type: 'video',
@@ -456,15 +481,28 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
         return <MathView key={`m-${mIdx}`} math={part.slice(1, -1)} block={false} />;
       }
 
-      // Rich inline tokens: highlights, wikilinks, timestamp chips, markdown links, bold, italic, code
+      // Rich inline tokens: cloze deletions, highlights, wikilinks, timestamp chips, markdown links, bold, italic, code
       const tokenRegex =
-        /(==(?:red|blue|green|yellow|purple):[^=\n]+==|\[\[[^\[\]\n]+\]\]|\[\d{1,2}:\d{2}(?::\d{2})?\]|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g;
+        /(\{\{c\d+::[^}\n]+\}\}|==(?:red|blue|green|yellow|purple):[^=\n]+==|\[\[[^\[\]\n]+\]\]|\[\d{1,2}:\d{2}(?::\d{2})?\]|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g;
       const tokens = part.split(tokenRegex);
 
       return (
         <React.Fragment key={`t-${mIdx}`}>
           {tokens.map((tok, tIdx) => {
             if (!tok) return null;
+
+            // Inline Cloze Deletion {{c1::answer}} or {{c1::answer::hint}}
+            const clozeMatch = tok.match(/^\{\{c\d+::([^:}]+)(?:::([^}]+))?\}\}$/);
+            if (clozeMatch) {
+              return (
+                <InlineClozePill
+                  key={tIdx}
+                  answer={clozeMatch[1].trim()}
+                  hint={clozeMatch[2]?.trim()}
+                  isLightPaper={isLightPaper}
+                />
+              );
+            }
 
             // Color highlight ==color:text==
             const hlMatch = tok.match(/^==(red|blue|green|yellow|purple):(.+)==$/);
@@ -677,9 +715,10 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
         if (blk.type === 'web') {
           const parsed = parseEmbedDirective(blk.meta?.inside || '');
           return (
-            <BlendedWebEmbed
+            <EmbedBlockRenderer
               key={idx}
-              url={parsed.primary}
+              kind="web"
+              source={parsed.primary}
               offlineAssetId={parsed.params.offline}
               title={parsed.params.title}
               rawDirective={blk.raw}
@@ -693,8 +732,9 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
         if (blk.type === 'video') {
           const parsed = parseEmbedDirective(blk.meta?.inside || '');
           return (
-            <BlendedVideoEmbed
+            <EmbedBlockRenderer
               key={idx}
+              kind="video"
               source={parsed.primary}
               offlineAssetId={parsed.params.asset}
               title={parsed.params.title}

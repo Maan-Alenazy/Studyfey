@@ -8,7 +8,11 @@ import {
 } from '../components/WikiLinkAutocomplete';
 import { EmbedPromptMode } from '../components/EmbedPromptModal';
 import { ensureBlockIdAtLine } from '../utils/transclusion';
-import { NotePaletteDispatchDetail } from '../components/CommandPaletteModal';
+import {
+  captureActiveTextareaSelection,
+  NotePaletteDispatchDetail,
+  openCommandPaletteWithContext,
+} from '../components/CommandPaletteModal';
 
 export interface SlashTriggerState {
   startIndex: number;
@@ -109,8 +113,10 @@ export function useNoteCommands({
       end: number,
       insertion: string,
       cursorOffsetFromEnd = 0,
-      selectText?: string
+      selectText?: string,
+      preserveScrollTop?: number
     ) => {
+      const prevScroll = preserveScrollTop ?? textareaRef.current?.scrollTop;
       setNoteContent((prev) => {
         const safeStart = Math.max(0, Math.min(start, prev.length));
         const safeEnd = Math.max(safeStart, Math.min(end, prev.length));
@@ -128,16 +134,37 @@ export function useNoteCommands({
       window.setTimeout(() => {
         const ta = textareaRef.current;
         if (!ta) return;
-        ta.focus();
+        ta.focus({ preventScroll: true });
         ta.setSelectionRange(selStart, selEnd);
+        if (typeof prevScroll === 'number') {
+          ta.scrollTop = prevScroll;
+        }
       }, 20);
     },
     [setNoteContent, textareaRef]
   );
 
   const insertAtCursorOrEnd = useCallback(
-    (insertion: string, cursorOffsetFromEnd = 0, selectText?: string) => {
+    (
+      insertion: string,
+      cursorOffsetFromEnd = 0,
+      selectText?: string,
+      savedSelection?: NotePaletteDispatchDetail['savedSelection']
+    ) => {
       const ta = textareaRef.current;
+      if (savedSelection) {
+        const start = savedSelection.triggerStart ?? savedSelection.selectionStart;
+        const end = savedSelection.triggerEnd ?? savedSelection.selectionEnd;
+        replaceRangeInContent(
+          start,
+          end,
+          insertion,
+          cursorOffsetFromEnd,
+          selectText,
+          savedSelection.scrollTop
+        );
+        return;
+      }
       if (ta) {
         const start = ta.selectionStart ?? noteContent.length;
         const end = ta.selectionEnd ?? start;
@@ -175,6 +202,19 @@ export function useNoteCommands({
         replaceRangeInContent(start, caret, '![[');
         setWikiTrigger({ startIndex: start, isEmbed: true, query: '' });
         setWikiIndex(0);
+        return;
+      }
+
+      if (cmd.actionType === 'wikilink-picker') {
+        replaceRangeInContent(start, caret, '[[');
+        setWikiTrigger({ startIndex: start, isEmbed: false, query: '' });
+        setWikiIndex(0);
+        return;
+      }
+
+      if (cmd.actionType === 'palette') {
+        const snap = captureActiveTextareaSelection(ta, { start, end: caret });
+        openCommandPaletteWithContext({ savedSelection: snap });
         return;
       }
 
@@ -369,7 +409,28 @@ export function useNoteCommands({
           setSlashIndex((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
           return;
         }
-        if ((e.key === 'Enter' || e.key === 'Tab') && items[slashIndex]) {
+        if (e.key === 'Enter') {
+          const trimmedQuery = slashTrigger.query.trim().toLowerCase();
+          // Typing `/` + Enter OR `/commands` + Enter opens the non-destructive Floating Command Palette
+          if (trimmedQuery === '' || trimmedQuery === 'commands') {
+            e.preventDefault();
+            const ta = e.currentTarget;
+            const caret = ta.selectionStart ?? noteContent.length;
+            const snap = captureActiveTextareaSelection(ta, {
+              start: slashTrigger.startIndex,
+              end: caret,
+            });
+            setSlashTrigger(null);
+            openCommandPaletteWithContext({ savedSelection: snap });
+            return;
+          }
+          if (items[slashIndex]) {
+            e.preventDefault();
+            handleSelectSlashCommand(items[slashIndex]);
+            return;
+          }
+        }
+        if (e.key === 'Tab' && items[slashIndex]) {
           e.preventDefault();
           handleSelectSlashCommand(items[slashIndex]);
           return;
@@ -433,53 +494,102 @@ export function useNoteCommands({
       const detail = (ev as CustomEvent<NotePaletteDispatchDetail>).detail;
       if (!detail) return;
 
+      const saved = detail.savedSelection;
+      const prepareEmbedInsert = (mode: EmbedPromptMode) => {
+        if (saved) {
+          const start = saved.triggerStart ?? saved.selectionStart;
+          const end = saved.triggerEnd ?? saved.selectionEnd;
+          if (saved.triggerStart !== undefined && saved.triggerEnd !== undefined) {
+            replaceRangeInContent(start, end, '', 0, undefined, saved.scrollTop);
+          }
+          setPendingInsertRange({ start, end: start });
+        } else {
+          const ta = textareaRef.current;
+          if (ta) {
+            const pos = ta.selectionStart ?? noteContent.length;
+            setPendingInsertRange({ start: pos, end: pos });
+          } else {
+            setPendingInsertRange(null);
+          }
+        }
+        setEmbedModalMode(mode);
+      };
+
       switch (detail.action) {
         case 'embed-web':
-          setPendingInsertRange(null);
-          setEmbedModalMode('web');
+          prepareEmbedInsert('web');
           break;
         case 'embed-video':
-          setPendingInsertRange(null);
-          setEmbedModalMode('video');
+          prepareEmbedInsert('video');
           break;
         case 'embed-image':
-          setPendingInsertRange(null);
-          setEmbedModalMode('image');
+          prepareEmbedInsert('image');
           break;
         case 'embed-note': {
           onPaletteModeChange?.('split');
           const ta = textareaRef.current;
-          const start = ta?.selectionStart ?? noteContent.length;
-          replaceRangeInContent(start, start, '![[');
+          const start = saved?.triggerStart ?? saved?.selectionStart ?? ta?.selectionStart ?? noteContent.length;
+          const end = saved?.triggerEnd ?? saved?.selectionEnd ?? start;
+          replaceRangeInContent(start, end, '![[', 0, undefined, saved?.scrollTop);
           setWikiTrigger({ startIndex: start, isEmbed: true, query: '' });
           setWikiIndex(0);
           break;
         }
+        case 'insert-wikilink': {
+          const ta = textareaRef.current;
+          const start = saved?.triggerStart ?? saved?.selectionStart ?? ta?.selectionStart ?? noteContent.length;
+          const end = saved?.triggerEnd ?? saved?.selectionEnd ?? start;
+          replaceRangeInContent(start, end, '[[', 0, undefined, saved?.scrollTop);
+          setWikiTrigger({ startIndex: start, isEmbed: false, query: '' });
+          setWikiIndex(0);
+          break;
+        }
+        case 'insert-h1':
+          insertAtCursorOrEnd('# Heading 1', 0, 'Heading 1', saved);
+          break;
+        case 'insert-h2':
+          insertAtCursorOrEnd('## Heading 2', 0, 'Heading 2', saved);
+          break;
+        case 'insert-h3':
+          insertAtCursorOrEnd('### Heading 3', 0, 'Heading 3', saved);
+          break;
+        case 'insert-divider':
+          insertAtCursorOrEnd('\n---\n', 0, undefined, saved);
+          break;
+        case 'insert-cloze':
+          insertAtCursorOrEnd('{{c1::key term}}', 0, 'key term', saved);
+          break;
+        case 'insert-checklist':
+          insertAtCursorOrEnd('- [ ] Task item', 0, 'Task item', saved);
+          break;
         case 'insert-toc':
-          insertAtCursorOrEnd('\n::toc\n');
+          insertAtCursorOrEnd('\n::toc\n', 0, undefined, saved);
           break;
         case 'insert-toggle':
           insertAtCursorOrEnd(
             '\n:::toggle Question or Toggle Title\nWrite hidden details or answer here...\n:::\n',
             0,
-            'Question or Toggle Title'
+            'Question or Toggle Title',
+            saved
           );
           break;
         case 'insert-callout':
           insertAtCursorOrEnd(
             '\n:::callout info Key Insight\nWrite your takeaway here...\n:::\n',
             0,
-            'Key Insight'
+            'Key Insight',
+            saved
           );
           break;
         case 'insert-math':
-          insertAtCursorOrEnd('\n$$\nE = mc^2\n$$\n', 0, 'E = mc^2');
+          insertAtCursorOrEnd('\n$$\nE = mc^2\n$$\n', 0, 'E = mc^2', saved);
           break;
         case 'insert-matrix':
           insertAtCursorOrEnd(
             '\n$$\n\\begin{bmatrix}\na & b \\\\\nc & d\n\\end{bmatrix}\n$$\n',
             0,
-            'a & b'
+            'a & b',
+            saved
           );
           break;
         case 'insert-date': {
@@ -488,38 +598,42 @@ export function useNoteCommands({
             2,
             '0'
           )}-${String(now.getDate()).padStart(2, '0')}`;
-          insertAtCursorOrEnd(formatted);
+          insertAtCursorOrEnd(formatted, 0, undefined, saved);
           break;
         }
         case 'insert-table':
           insertAtCursorOrEnd(
             '\n| Concept | Formula | Notes |\n| --- | --- | --- |\n| Item 1 | $x = y$ | Key detail |\n',
             0,
-            'Item 1'
+            'Item 1',
+            saved
           );
           break;
         case 'insert-code':
-          insertAtCursorOrEnd('\n```python\n# Code here\n```\n', 0, '# Code here');
+          insertAtCursorOrEnd('\n```python\n# Code here\n```\n', 0, '# Code here', saved);
           break;
         case 'insert-feynman':
           insertAtCursorOrEnd(
             '\n## Feynman Breakdown: Topic Name\n\n**Plain-English Explanation:**\nExplain this simply as if teaching a beginner...\n\n**Knowledge Gaps Spotted:**\n- \n\n**Analogy / Intuition:**\n- \n',
             0,
-            'Topic Name'
+            'Topic Name',
+            saved
           );
           break;
         case 'insert-cornell':
           insertAtCursorOrEnd(
             '\n## Cornell Topic\n\n### Cue Questions\n- What is the core mechanism?\n\n### Key Notes\n- \n\n### 2-Sentence Summary\n> \n',
             0,
-            'Cornell Topic'
+            'Cornell Topic',
+            saved
           );
           break;
         case 'insert-proof':
           insertAtCursorOrEnd(
             '\n:::callout info Theorem Name\nState the theorem or proposition here.\n:::\n\n**Proof:**\n$$\n\\text{Start derivation here}\n$$\n$\\blacksquare$\n',
             0,
-            'Theorem Name'
+            'Theorem Name',
+            saved
           );
           break;
         case 'mode-split':

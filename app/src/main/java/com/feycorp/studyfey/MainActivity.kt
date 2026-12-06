@@ -14,8 +14,10 @@ import android.os.Environment
 import android.os.Parcelable
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -25,6 +27,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -74,6 +77,7 @@ class MainActivity : ComponentActivity() {
         val tempFile: File
     )
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var incomingDir: File
     private lateinit var exportStagingDir: File
@@ -83,6 +87,8 @@ class MainActivity : ComponentActivity() {
     private var pendingPermissionRequest: PermissionRequest? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingNativePickerRequestId: String? = null
+    private var customVideoView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     @Volatile
     private var isWebReady: Boolean = false
@@ -309,7 +315,16 @@ class MainActivity : ComponentActivity() {
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 // Assets are bundled locally in the APK; disable HTTP cache so APK updates never serve stale JS
                 cacheMode = WebSettings.LOAD_NO_CACHE
+                // Remove "; wv)" token so embedded video players (YouTube/Vimeo) and modern sites load reliably
+                if (!userAgentString.isNullOrBlank()) {
+                    userAgentString = userAgentString.replace("; wv)", ")")
+                }
             }
+
+            // Enable first- and third-party cookies for embedded web pages and video players
+            val cookieManager = CookieManager.getInstance()
+            cookieManager.setAcceptCookie(true)
+            cookieManager.setAcceptThirdPartyCookies(this, true)
 
             // If APK versionCode or install update timestamp changed, wipe stale WebView disk cache
             // (preserves IndexedDB & localStorage completely so all user notes & cards stay intact)
@@ -324,9 +339,55 @@ class MainActivity : ComponentActivity() {
                 ): WebResourceResponse? {
                     return assetLoader.shouldInterceptRequest(request.url)
                 }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): Boolean {
+                    val uri = request.url ?: return false
+                    val scheme = uri.scheme?.lowercase() ?: return false
+                    val host = uri.host?.lowercase() ?: ""
+                    if (host == "appassets.androidplatform.net") {
+                        return false
+                    }
+                    // Allow sub-frame (iframe) web & video embeds to load inline inside the WebView
+                    if (!request.isForMainFrame) {
+                        return false
+                    }
+                    // Route top-level external http(s) links to the system browser
+                    if (scheme == "http" || scheme == "https") {
+                        return launchExternalBrowser(uri)
+                    }
+                    return false
+                }
             }
 
             webChromeClient = object : WebChromeClient() {
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    if (view == null) {
+                        callback?.onCustomViewHidden()
+                        return
+                    }
+                    if (customVideoView != null) {
+                        callback?.onCustomViewHidden()
+                        return
+                    }
+                    customVideoView = view
+                    customViewCallback = callback
+                    rootContainer.addView(
+                        view,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    )
+                    webView.visibility = View.GONE
+                    applyImmersiveMode(true)
+                }
+
+                override fun onHideCustomView() {
+                    hideCustomVideoView()
+                }
                 override fun onPermissionRequest(request: PermissionRequest) {
                     val wantsAudio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
                     if (!wantsAudio) {
@@ -384,11 +445,23 @@ class MainActivity : ComponentActivity() {
             loadUrl("https://appassets.androidplatform.net/assets/dist/index.html")
         }
 
-        setContentView(webView)
+        rootContainer = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor("#09090b"))
+            addView(webView)
+        }
+        setContentView(rootContainer)
         applyImmersiveMode(immersiveModeEnabled)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (customVideoView != null) {
+                    hideCustomVideoView()
+                    return
+                }
                 if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
@@ -400,6 +473,32 @@ class MainActivity : ComponentActivity() {
 
         // Handle cold-launch "Open with StudyFey" or "Share to StudyFey" intent
         handleIncomingIntent(intent)
+    }
+
+    private fun hideCustomVideoView() {
+        val view = customVideoView ?: return
+        rootContainer.removeView(view)
+        customVideoView = null
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+        webView.visibility = View.VISIBLE
+        applyImmersiveMode(immersiveModeEnabled)
+    }
+
+    private fun launchExternalBrowser(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return false
+        if (uri.host.isNullOrBlank()) return false
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun applyImmersiveMode(enabled: Boolean) {
@@ -1201,6 +1300,24 @@ class MainActivity : ComponentActivity() {
                     .put("error", e.message ?: "Failed to fetch URL")
                     .toString()
             }
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(urlString: String): Boolean {
+            val trimmed = urlString.trim()
+            if (trimmed.isEmpty()) return false
+            val uri = try {
+                Uri.parse(trimmed)
+            } catch (_: Exception) {
+                return false
+            }
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "http" && scheme != "https") return false
+            if (uri.host.isNullOrBlank()) return false
+            runOnUiThread {
+                launchExternalBrowser(uri)
+            }
+            return true
         }
     }
 

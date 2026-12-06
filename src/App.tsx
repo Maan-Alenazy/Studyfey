@@ -15,7 +15,12 @@ import {
 import { NavigationRail, MobileBottomNav } from './components/NavigationRail';
 import { PomodoroTimer } from './components/PomodoroTimer';
 import { GlobalSearchPalette } from './components/GlobalSearchPalette';
-import { CommandPaletteModal } from './components/CommandPaletteModal';
+import {
+  captureActiveTextareaSelection,
+  CommandPaletteModal,
+  type OpenCommandPaletteDetail,
+  type SavedEditorSelection,
+} from './components/CommandPaletteModal';
 import { CommandGuideModal } from './components/CommandGuideModal';
 import { StudyMascot, type MascotReaction } from './components/StudyMascot';
 import { WorkspaceRecorderControl } from './components/WorkspaceRecorderControl';
@@ -160,9 +165,11 @@ export const App: React.FC = () => {
   const [attachmentRefreshTick, setAttachmentRefreshTick] = useState(0);
   const workspaceContainerRef = useRef<HTMLElement | null>(null);
 
-  // Global in-memory search palette (Ctrl+K), Command Palette (Ctrl+P), Commands Guide, and Guided Tour
+  // Global in-memory search palette (Ctrl+K), Command Palette (Ctrl+P / Slash), Commands Guide, and Guided Tour
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+  const [savedPaletteSelection, setSavedPaletteSelection] = useState<SavedEditorSelection | null>(null);
+  const [paletteInitialQuery, setPaletteInitialQuery] = useState('');
   const [isCommandGuideOpen, setIsCommandGuideOpen] = useState(false);
   const [isTourOpen, setIsTourOpen] = useState(false);
   const [activeNoteObj, setActiveNoteObj] = useState<Note | null>(null);
@@ -565,10 +572,25 @@ export const App: React.FC = () => {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
         e.preventDefault();
         setIsSearchOpen(false);
-        setIsCommandPaletteOpen((prev) => !prev);
+        setIsCommandPaletteOpen((prev) => {
+          if (!prev) {
+            setSavedPaletteSelection(captureActiveTextareaSelection());
+            setPaletteInitialQuery('');
+          }
+          return !prev;
+        });
       }
     };
     window.addEventListener('keydown', handleGlobalKeyDown);
+
+    const handleOpenPaletteEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenCommandPaletteDetail>).detail;
+      setIsSearchOpen(false);
+      setSavedPaletteSelection(detail?.savedSelection ?? captureActiveTextareaSelection());
+      setPaletteInitialQuery(detail?.initialQuery ?? '');
+      setIsCommandPaletteOpen(true);
+    };
+    window.addEventListener('studyfey-open-command-palette', handleOpenPaletteEvent);
 
     // 4. Online/offline listener
     const handleOnline = () => setIsOffline(false);
@@ -579,6 +601,7 @@ export const App: React.FC = () => {
     return () => {
       window.removeEventListener('hashchange', handleHashChange);
       window.removeEventListener('keydown', handleGlobalKeyDown);
+      window.removeEventListener('studyfey-open-command-palette', handleOpenPaletteEvent);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       if (mascotTimerRef.current) window.clearTimeout(mascotTimerRef.current);
@@ -1195,12 +1218,18 @@ export const App: React.FC = () => {
         onJumpToBook={handleNavigateToBook}
       />
 
-      {/* Command Palette Modal (Ctrl+P / Cmd+P) */}
+      {/* Command Palette Modal (Ctrl+P / Cmd+P / Slash / Commands Button) */}
       <CommandPaletteModal
         isOpen={isCommandPaletteOpen}
         activeTab={currentTab}
         activeNote={activeNoteObj}
-        onClose={() => setIsCommandPaletteOpen(false)}
+        savedSelection={savedPaletteSelection}
+        initialQuery={paletteInitialQuery}
+        onClose={() => {
+          setIsCommandPaletteOpen(false);
+          setSavedPaletteSelection(null);
+          setPaletteInitialQuery('');
+        }}
         onSwitchTab={handleSelectTab}
         onOpenGlobalSearch={() => setIsSearchOpen(true)}
         onOpenCommandGuide={() => setIsCommandGuideOpen(true)}

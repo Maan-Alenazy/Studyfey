@@ -21,7 +21,9 @@ export interface SlashCommandDef {
     | 'modal-video'
     | 'modal-image'
     | 'transclude-picker'
+    | 'wikilink-picker'
     | 'flashcard'
+    | 'palette'
     | 'help';
   template?: string;
   /** Optional dynamic generator for live values like /date and /time */
@@ -161,6 +163,30 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     exampleInput: 'On a key concept line, type /flashcard',
     exampleResult: 'Opens Quick Flashcard modal pre-filled and linked to this note.',
     actionType: 'flashcard',
+  },
+  {
+    id: 'wikilink',
+    command: '/wikilink',
+    aliases: ['/linknote', '/[['],
+    label: 'Insert [[WikiLink]]',
+    group: 'Embeds & Links',
+    description: 'Insert a bidirectional [[Note]] link with live autocomplete.',
+    exampleInput: 'Type /wikilink or [[',
+    exampleResult: 'Opens WikiLink autocomplete to link another note.',
+    actionType: 'wikilink-picker',
+  },
+  {
+    id: 'cloze',
+    command: '/cloze',
+    aliases: ['/blank', '/recall'],
+    label: 'Inline Cloze Deletion',
+    group: 'Study & Templates',
+    description: 'Insert an active-recall {{c1::answer}} cloze deletion inline.',
+    exampleInput: 'Type /cloze + Enter',
+    exampleResult: 'Inserts {{c1::key term}} ready for active recall and flashcard review.',
+    actionType: 'insert',
+    template: '{{c1::key term}}',
+    selectText: 'key term',
   },
 
   // Structure & Headings
@@ -527,9 +553,20 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     selectText: 'highlighted text',
   },
   {
+    id: 'commands',
+    command: '/commands',
+    aliases: ['/palette', '/menu'],
+    label: 'Floating Command Palette',
+    group: 'Structure & Headings',
+    description: 'Open the searchable floating Command Palette without leaving your cursor.',
+    exampleInput: 'Type / + Enter or /commands',
+    exampleResult: 'Opens the floating Command Palette overlay preserving cursor & scroll.',
+    actionType: 'palette',
+  },
+  {
     id: 'help',
     command: '/help',
-    aliases: ['/commands', '/shortcuts'],
+    aliases: ['/shortcuts'],
     label: 'Commands & Shortcuts Guide',
     group: 'Structure & Headings',
     description: 'Open the searchable interactive Commands & Shortcuts reference modal.',

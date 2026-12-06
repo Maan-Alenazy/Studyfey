@@ -28,6 +28,7 @@ interface StudyFeyAndroidBridgeApi {
   listAutoBackupFiles?(): string;
   readAutoBackupFile?(fileName: string): string;
   fetchUrlNative?(urlString: string, asBase64: boolean): string;
+  openExternalUrl?(urlString: string): boolean;
 }
 
 declare global {
@@ -47,6 +48,45 @@ export function isAndroidNativeBridgeAvailable(): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Safely opens an http(s) URL in the external system browser on Android APK
+ * or a new tab with noopener,noreferrer in standard web browsers.
+ */
+export function openExternalUrl(rawUrl: string): void {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return;
+  let safeUrl = trimmed;
+  if (!/^https?:\/\//i.test(safeUrl)) {
+    if (/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+([/?#:].*)?$/.test(safeUrl)) {
+      safeUrl = `https://${safeUrl}`;
+    } else {
+      return;
+    }
+  }
+  try {
+    const parsed = new URL(safeUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+    safeUrl = parsed.toString();
+  } catch {
+    return;
+  }
+
+  if (
+    isAndroidNativeBridgeAvailable() &&
+    window.StudyFeyAndroid &&
+    typeof window.StudyFeyAndroid.openExternalUrl === 'function'
+  ) {
+    try {
+      const launched = window.StudyFeyAndroid.openExternalUrl(safeUrl);
+      if (launched) return;
+    } catch {
+      // fall through to window.open
+    }
+  }
+
+  window.open(safeUrl, '_blank', 'noopener,noreferrer');
 }
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {

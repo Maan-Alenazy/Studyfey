@@ -185,12 +185,12 @@ export const EmbedPromptModal: React.FC<EmbedPromptModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm p-0 sm:p-4"
       onClick={onClose}
       data-testid="embed_prompt_modal"
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-oled-border bg-oled-panel p-5 shadow-2xl"
+        className="w-full max-w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border-t sm:border border-oled-border bg-oled-panel p-5 pb-safe sm:pb-5 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <input
@@ -233,17 +233,21 @@ export const EmbedPromptModal: React.FC<EmbedPromptModalProps> = ({
             <div>
               <label className="block text-[11px] font-medium text-oled-muted mb-1">
                 {mode === 'web'
-                  ? 'Webpage URL (http:// or https://)'
+                  ? 'Webpage URL or domain (auto-adds https://)'
                   : 'YouTube, Vimeo, or direct .mp4/.webm URL'}
               </label>
               <input
-                type="url"
+                type="text"
+                inputMode="url"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
                 placeholder={
                   mode === 'web'
-                    ? 'https://en.wikipedia.org/wiki/Feynman_technique'
-                    : 'https://www.youtube.com/watch?v=...'
+                    ? 'wikipedia.org or https://en.wikipedia.org/wiki/Feynman_technique'
+                    : 'https://www.youtube.com/watch?v=... or youtu.be/...'
                 }
                 autoFocus
                 className="w-full rounded-lg border border-oled-border bg-oled-bg px-3 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-brand-500"

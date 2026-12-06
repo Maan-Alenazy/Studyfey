@@ -12,6 +12,7 @@ export type VideoProvider = 'youtube' | 'vimeo' | 'direct' | 'local' | 'unknown'
 export interface ParsedVideoTarget {
   provider: VideoProvider;
   embedUrl?: string;
+  originalUrl?: string;
   videoId?: string;
   directUrl?: string;
   domain?: string;
@@ -24,10 +25,10 @@ export interface ParsedVideoTarget {
 export function sanitizeHttpUrl(raw: string): string | null {
   const trimmed = (raw || '').trim();
   if (!trimmed) return null;
-  // Auto-upgrade bare domain with www. or explicit host only if no dangerous scheme
+  // Auto-upgrade bare domain (e.g. wikipedia.org, youtu.be/abc, example.com?a=1) if no explicit scheme
   let candidate = trimmed;
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
-    if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(\/.*)?$/.test(candidate)) {
+    if (/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+([/?#:].*)?$/.test(candidate)) {
       candidate = `https://${candidate}`;
     } else {
       return null;
@@ -54,9 +55,50 @@ export function extractDomainLabel(rawUrl: string): string {
   }
 }
 
+const KNOWN_FRAME_BLOCKED_HOSTS = new Set([
+  'google.com',
+  'mail.google.com',
+  'drive.google.com',
+  'github.com',
+  'gist.github.com',
+  'x.com',
+  'twitter.com',
+  'reddit.com',
+  'old.reddit.com',
+  'facebook.com',
+  'instagram.com',
+  'linkedin.com',
+  'notion.so',
+  'medium.com',
+  'stackoverflow.com',
+  'amazon.com',
+  'apple.com',
+  'openai.com',
+  'chatgpt.com',
+  'claude.ai',
+]);
+
+/**
+ * Returns true for major domains known to always enforce X-Frame-Options: DENY/SAMEORIGIN
+ * or strict CSP frame-ancestors so we can display a clean Link Preview Card immediately.
+ */
+export function isLikelyFrameBlockedHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^www\./i, '').toLowerCase();
+    if (KNOWN_FRAME_BLOCKED_HOSTS.has(host)) return true;
+    for (const blocked of KNOWN_FRAME_BLOCKED_HOSTS) {
+      if (host.endsWith(`.${blocked}`)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Parses YouTube, Vimeo, or direct HTML5 video (.mp4 / .webm / .ogg / .m4v) URLs.
- * YouTube always uses privacy-enhanced `youtube-nocookie.com`.
+ * YouTube always uses `https://www.youtube-nocookie.com/embed/{VIDEO_ID}?rel=0&modestbranding=1`
+ * to prevent Android WebView Error 153 and privacy tracking.
  */
 export function parseVideoUrl(rawUrl: string): ParsedVideoTarget {
   const safe = sanitizeHttpUrl(rawUrl);
@@ -66,7 +108,7 @@ export function parseVideoUrl(rawUrl: string): ParsedVideoTarget {
     const u = new URL(safe);
     const host = u.hostname.replace(/^www\./i, '').toLowerCase();
 
-    // YouTube formats: youtube.com/watch?v=, youtu.be/, youtube.com/embed/, youtube.com/shorts/, youtube-nocookie.com/embed/
+    // YouTube formats: youtube.com/watch?v=, youtu.be/, youtube.com/embed/, youtube.com/shorts/, youtube.com/live/, youtube-nocookie.com/embed/
     if (
       host === 'youtube.com' ||
       host === 'm.youtube.com' ||
@@ -80,6 +122,8 @@ export function parseVideoUrl(rawUrl: string): ParsedVideoTarget {
         videoId = u.pathname.slice('/embed/'.length).split('/')[0] || '';
       } else if (u.pathname.startsWith('/shorts/')) {
         videoId = u.pathname.slice('/shorts/'.length).split('/')[0] || '';
+      } else if (u.pathname.startsWith('/live/')) {
+        videoId = u.pathname.slice('/live/'.length).split('/')[0] || '';
       } else {
         videoId = u.searchParams.get('v') || '';
       }
@@ -90,26 +134,28 @@ export function parseVideoUrl(rawUrl: string): ParsedVideoTarget {
         return {
           provider: 'youtube',
           videoId,
-          embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}?enablejsapi=1&rel=0${startQuery}`,
+          originalUrl: `https://www.youtube.com/watch?v=${videoId}${startSec > 0 ? `&t=${startSec}s` : ''}`,
+          embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}?rel=0&modestbranding=1${startQuery}`,
           domain: 'youtube.com',
         };
       }
     }
 
-    // Vimeo formats: vimeo.com/123456789, player.vimeo.com/video/123456789
+    // Vimeo formats: vimeo.com/123456789, player.vimeo.com/video/123456789, vimeo.com/channels/.../123456789
     if (host === 'vimeo.com' || host === 'player.vimeo.com') {
-      const match = u.pathname.match(/\/(?:video\/)?(\d{5,15})/);
+      const match = u.pathname.match(/\/(?:video\/|channels\/[^/]+\/|groups\/[^/]+\/videos\/)?(\d{5,15})/);
       if (match?.[1]) {
         return {
           provider: 'vimeo',
           videoId: match[1],
+          originalUrl: `https://vimeo.com/${match[1]}`,
           embedUrl: `https://player.vimeo.com/video/${match[1]}?dnt=1`,
           domain: 'vimeo.com',
         };
       }
     }
 
-    // Direct HTML5 video URLs (.mp4, .webm, .m4v, .ogg)
+    // Direct HTML5 video URLs (.mp4, .webm, .m4v, .ogg, .ogv)
     const lowerPath = u.pathname.toLowerCase();
     if (
       lowerPath.endsWith('.mp4') ||
@@ -120,12 +166,13 @@ export function parseVideoUrl(rawUrl: string): ParsedVideoTarget {
     ) {
       return {
         provider: 'direct',
+        originalUrl: safe,
         directUrl: safe,
         domain: host,
       };
     }
 
-    return { provider: 'unknown', domain: host };
+    return { provider: 'unknown', originalUrl: safe, domain: host };
   } catch {
     return { provider: 'unknown' };
   }
