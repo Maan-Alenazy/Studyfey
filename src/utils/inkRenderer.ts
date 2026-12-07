@@ -174,7 +174,8 @@ function renderFountainStroke(
   color: string,
   baseSize: number,
   taperEnd: boolean,
-  settings: StylusHandwritingSettings
+  settings: StylusHandwritingSettings,
+  livePreview = false
 ) {
   if (points.length < 2) return;
   const widths = computeFountainWidths(points, baseSize, taperEnd, settings);
@@ -185,6 +186,8 @@ function renderFountainStroke(
   let prevX = points[0].x;
   let prevY = points[0].y;
   let prevW = widths[0];
+  const stepSpacing = livePreview && points.length > 140 ? 2.1 : 1.25;
+  const maxSteps = livePreview ? 16 : 28;
 
   for (let i = 1; i < points.length; i++) {
     const curr = points[i];
@@ -194,7 +197,7 @@ function renderFountainStroke(
     const endW = next ? (widths[i] + widths[i + 1]) / 2 : widths[i];
 
     const segDist = Math.hypot(endX - prevX, endY - prevY);
-    const steps = Math.max(2, Math.min(28, Math.ceil(segDist / 1.25)));
+    const steps = Math.max(2, Math.min(maxSteps, Math.ceil(segDist / stepSpacing)));
 
     for (let s = 0; s <= steps; s++) {
       const t = s / steps;
@@ -328,7 +331,11 @@ function renderPencilStroke(
 export function renderSingleStroke(
   ctx: CanvasRenderingContext2D,
   stroke: Pick<Stroke, 'points' | 'tool' | 'color' | 'size'>,
-  options: { taperEnd?: boolean; stylusSettings?: StylusHandwritingSettings } = {}
+  options: {
+    taperEnd?: boolean;
+    stylusSettings?: StylusHandwritingSettings;
+    livePreview?: boolean;
+  } = {}
 ) {
   const { points, tool, color, size } = stroke;
   if (!points || points.length < 2) return;
@@ -353,7 +360,15 @@ export function renderSingleStroke(
     traceQuadraticMidpointPath(ctx, points);
     ctx.stroke();
   } else if (tool === 'fountain') {
-    renderFountainStroke(ctx, points, color, size, options.taperEnd !== false, settings);
+    renderFountainStroke(
+      ctx,
+      points,
+      color,
+      size,
+      options.taperEnd !== false,
+      settings,
+      Boolean(options.livePreview)
+    );
   } else if (tool === 'pencil') {
     renderPencilStroke(ctx, points, color, size, settings);
   } else {

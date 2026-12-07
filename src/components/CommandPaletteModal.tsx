@@ -40,7 +40,8 @@ import { saveBookNavSettings } from '../utils/bookNavSettings';
 import { loadStylusSettings, saveStylusSettings } from '../utils/stylusSettings';
 
 export interface SavedEditorSelection {
-  textarea: HTMLTextAreaElement;
+  textarea: HTMLTextAreaElement | null;
+  restoreElement?: HTMLTextAreaElement | HTMLInputElement | null;
   selectionStart: number;
   selectionEnd: number;
   scrollTop: number;
@@ -66,22 +67,48 @@ export function captureActiveTextareaSelection(
   ta?: HTMLTextAreaElement | null,
   triggerSpan?: { start: number; end: number }
 ): SavedEditorSelection | null {
-  const target =
-    ta ??
-    (typeof document !== 'undefined' && document.activeElement instanceof HTMLTextAreaElement
-      ? document.activeElement
-      : null);
-  if (!target) return null;
-  const selectionStart = target.selectionStart ?? 0;
-  const selectionEnd = target.selectionEnd ?? selectionStart;
-  return {
-    textarea: target,
-    selectionStart,
-    selectionEnd,
-    scrollTop: target.scrollTop,
-    triggerStart: triggerSpan?.start,
-    triggerEnd: triggerSpan?.end,
-  };
+  if (ta) {
+    const selectionStart = ta.selectionStart ?? 0;
+    const selectionEnd = ta.selectionEnd ?? selectionStart;
+    return {
+      textarea: ta,
+      restoreElement: ta,
+      selectionStart,
+      selectionEnd,
+      scrollTop: ta.scrollTop,
+      triggerStart: triggerSpan?.start,
+      triggerEnd: triggerSpan?.end,
+    };
+  }
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (active instanceof HTMLTextAreaElement) {
+    const selectionStart = active.selectionStart ?? 0;
+    const selectionEnd = active.selectionEnd ?? selectionStart;
+    return {
+      textarea: active,
+      restoreElement: active,
+      selectionStart,
+      selectionEnd,
+      scrollTop: active.scrollTop,
+      triggerStart: triggerSpan?.start,
+      triggerEnd: triggerSpan?.end,
+    };
+  }
+  if (
+    active instanceof HTMLInputElement &&
+    ['text', 'search', 'url', 'email'].includes((active.type || 'text').toLowerCase())
+  ) {
+    const selectionStart = active.selectionStart ?? 0;
+    const selectionEnd = active.selectionEnd ?? selectionStart;
+    return {
+      textarea: null,
+      restoreElement: active,
+      selectionStart,
+      selectionEnd,
+      scrollTop: 0,
+    };
+  }
+  return null;
 }
 
 export interface PaletteCommandItem {
@@ -203,19 +230,22 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const restoreEditorSelectionAndClose = useCallback(() => {
     const snap = savedSelectionRef.current;
     onClose();
-    if (snap?.textarea && document.body.contains(snap.textarea)) {
+    const targetEl = snap?.restoreElement ?? snap?.textarea;
+    if (targetEl && document.body.contains(targetEl)) {
       window.requestAnimationFrame(() => {
         try {
-          const { textarea, selectionStart, selectionEnd, scrollTop } = snap;
-          textarea.focus({ preventScroll: true });
-          const maxLen = textarea.value.length;
-          textarea.setSelectionRange(
+          const { selectionStart, selectionEnd, scrollTop } = snap!;
+          targetEl.focus({ preventScroll: true });
+          const maxLen = targetEl.value.length;
+          targetEl.setSelectionRange(
             Math.min(selectionStart, maxLen),
             Math.min(selectionEnd, maxLen)
           );
-          textarea.scrollTop = scrollTop;
+          if (targetEl instanceof HTMLTextAreaElement) {
+            targetEl.scrollTop = scrollTop;
+          }
         } catch {
-          // ignore if textarea was detached
+          // ignore if element was detached
         }
       });
     }
@@ -224,7 +254,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const commands = useMemo<PaletteCommandItem[]>(() => {
     const serializeSavedSelection = () => {
       const snap = savedSelectionRef.current;
-      if (!snap) return undefined;
+      // Only forward cursor coordinates to the note body when captured from the note textarea itself
+      if (!snap || !snap.textarea) return undefined;
       return {
         selectionStart: snap.selectionStart,
         selectionEnd: snap.selectionEnd,

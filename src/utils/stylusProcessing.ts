@@ -10,18 +10,14 @@ export interface LowLatencyContextResult {
 }
 
 /**
- * Initializes a GPU-accelerated 2D canvas context.
- *
- * NOTE: On Chrome, Edge, Safari, and Android WebView, promoting a stacked transparent
- * overlay `<canvas>` with `desynchronized: true` frequently allocates an opaque black
- * hardware scanout surface (ignoring `alpha: true`), hiding both committed ink and
- * underlying paper colors. Keep `allowDesynchronized = false` for stacked transparent
- * overlay layers; synchronous incremental drawing on a standard `{ alpha: true }` 2D
- * context still stays glued to the stylus tip without alpha corruption.
+ * Initializes a low-latency 2D canvas rendering context for the active stylus overlay.
+ * Attempts `{ desynchronized: true, alpha: true }` so Chromium/Android WebView can
+ * bypass the standard compositor queue and paint live stylus ink directly to the
+ * screen buffer, falling back gracefully to `{ alpha: true }` if unsupported.
  */
 export function initLowLatencyContext(
   canvas: HTMLCanvasElement,
-  allowDesynchronized = false
+  allowDesynchronized = true
 ): LowLatencyContextResult {
   if (allowDesynchronized) {
     try {
@@ -33,15 +29,18 @@ export function initLowLatencyContext(
       if (lowLatencyCtx) {
         const attrs =
           typeof lowLatencyCtx.getContextAttributes === 'function'
-            ? (lowLatencyCtx.getContextAttributes() as { desynchronized?: boolean } | null)
+            ? (lowLatencyCtx.getContextAttributes() as {
+                desynchronized?: boolean;
+                alpha?: boolean;
+              } | null)
             : null;
-        if (attrs && attrs.desynchronized === true) {
-          return { ctx: lowLatencyCtx, isDesynchronized: true };
-        }
-        return { ctx: lowLatencyCtx, isDesynchronized: false };
+        return {
+          ctx: lowLatencyCtx,
+          isDesynchronized: Boolean(attrs?.desynchronized),
+        };
       }
     } catch {
-      // Fallback below if desynchronized option throws on older WebViews
+      // Fall through to standard { alpha: true } context on browsers/WebViews that reject desynchronized
     }
   }
 
@@ -51,7 +50,7 @@ export function initLowLatencyContext(
       return { ctx: standardCtx, isDesynchronized: false };
     }
   } catch {
-    // Fallback below
+    // Fall through to default 2D context
   }
 
   return {

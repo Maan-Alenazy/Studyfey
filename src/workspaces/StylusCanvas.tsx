@@ -58,9 +58,7 @@ import {
   type CameraState,
 } from '../utils/canvasGeometry';
 import {
-  renderIncrementalStrokeSegments,
   renderLiveInitialDot,
-  renderPredictedStrokeTip,
   renderSingleStroke,
 } from '../utils/inkRenderer';
 import {
@@ -392,28 +390,36 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   onCompleteLassoCapture,
   onCancelLassoCapture,
 }) => {
-  // 3-layer GPU canvas stack (zero CPU getImageData/putImageData readbacks):
-  // 1) Bottom committed layer: static paged sheets + finished strokes (NEVER redrawn on pointermove)
-  // 2) Middle live stroke layer: incremental real segments drawn synchronously in pointermove
-  // 3) Top predicted tip layer: ephemeral 1-frame lookahead tip cleared via tight dirty rect
+  // 2-layer low-latency canvas architecture (strict separation of active vs. committed ink):
+  // 1) Bottom committedCanvas: static paged sheets + finished strokes (only updated on commit/undo/redo/erase/zoom/page/resize)
+  // 2) Top activeCanvas: transparent desynchronized overlay (pointer-events: auto, touch-action: none) dedicated exclusively to the active stroke
   const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
-  const predictedCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const predictedCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const isDesynchronizedRef = useRef<boolean>(false);
-  const lastDrawnIndexRef = useRef<number>(0);
-  const predictedDirtyRectRef = useRef<{
+  const activeDirtyRectRef = useRef<{
     x: number;
     y: number;
     w: number;
     h: number;
   } | null>(null);
-  const highlighterDirtyRectRef = useRef<{
-    x: number;
-    y: number;
-    w: number;
-    h: number;
+  const committedCacheMetaRef = useRef<{
+    width: number;
+    height: number;
+    camX: number;
+    camY: number;
+    zoom: number;
+    canvasMode: NoteCanvasMode;
+    pageSize: NotePageSize;
+    safePageCount: number;
+    notesNavMode: BookNavMode;
+    floatingPageIndex: number;
+    pageBg: NotePageBackground;
+    autoInvertInk: boolean;
+  } | null>(null);
+  const skipNextRedrawRef = useRef<{
+    strokesRef: Stroke[];
+    cam: CameraState;
   } | null>(null);
 
   // Local fallback paper background when parent doesn't supply onChangePageBackground (e.g., Feynman scratchpad)
@@ -963,25 +969,18 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
   const clearActiveLayer = useCallback(() => {
     canvasAreaRef.current?.classList.remove('stylus-active-drawing');
-    const liveCanvas = liveCanvasRef.current;
-    const activeCtx =
-      activeCtxRef.current || (liveCanvas ? initLowLatencyContext(liveCanvas).ctx : null);
-    if (liveCanvas && activeCtx) {
-      activeCtxRef.current = activeCtx;
+    const activeCanvas = activeCanvasRef.current;
+    if (activeCanvas && !activeCtxRef.current) {
+      const res = initLowLatencyContext(activeCanvas, true);
+      activeCtxRef.current = res.ctx;
+      isDesynchronizedRef.current = res.isDesynchronized;
+    }
+    const activeCtx = activeCtxRef.current;
+    if (activeCanvas && activeCtx) {
       activeCtx.setTransform(1, 0, 0, 1, 0, 0);
-      activeCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+      activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
     }
-    const predCanvas = predictedCanvasRef.current;
-    const predCtx =
-      predictedCtxRef.current || (predCanvas ? initLowLatencyContext(predCanvas).ctx : null);
-    if (predCanvas && predCtx) {
-      predictedCtxRef.current = predCtx;
-      predCtx.setTransform(1, 0, 0, 1, 0, 0);
-      predCtx.clearRect(0, 0, predCanvas.width, predCanvas.height);
-    }
-    lastDrawnIndexRef.current = 0;
-    predictedDirtyRectRef.current = null;
-    highlighterDirtyRectRef.current = null;
+    activeDirtyRectRef.current = null;
   }, []);
 
   // Load strokes & Hide Tape boxes for note from IndexedDB (with web-safe localStorage fallback)
@@ -1023,6 +1022,8 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         setHideTapeBoxes(loadedBoxes);
       }
     };
+    committedCacheMetaRef.current = null;
+    skipNextRedrawRef.current = null;
     void loadNoteCanvasData();
     clearActiveLayer();
     laserOverlayRef.current?.clear();
@@ -1465,6 +1466,26 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       ctx.restore();
 
       drawToolOverlays(ctx, dpr, cam, strokeList);
+
+      // Record committed buffer metadata so single new strokes can stamp in O(1) without redrawing all existing strokes
+      if (selIds.size === 0 && lassoPathRef.current.length < 2 && !isDraggingSelection) {
+        committedCacheMetaRef.current = {
+          width: canvas.width,
+          height: canvas.height,
+          camX: cam.x,
+          camY: cam.y,
+          zoom: cam.zoom,
+          canvasMode,
+          pageSize,
+          safePageCount,
+          notesNavMode: mode,
+          floatingPageIndex: activeFloatingIdx,
+          pageBg: effectivePageBackground,
+          autoInvertInk,
+        };
+      } else {
+        committedCacheMetaRef.current = null;
+      }
     },
     [
       ensureLayerBuffers,
@@ -1482,20 +1503,171 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     ]
   );
 
-  // Render ephemeral lasso loop & dual-eraser live radius cursor ring on top live canvas without touching committed canvas
+  // O(1) fast commit: stamp a single finished stroke onto committedCanvas & cached layer buffers
+  // without re-rendering hundreds of existing strokes on the page. Falls back to redrawAll when cache is stale.
+  const stampStrokeToCommittedCanvas = useCallback(
+    (newStroke: Stroke, updatedStrokes: Stroke[], cam: CameraState): boolean => {
+      if (!newStroke.points || newStroke.points.length < 2) return false;
+      if (newStroke.tool === 'eraser') return false;
+      if (selectedStrokeIdsRef.current.size > 0 || lassoPathRef.current.length >= 2) {
+        return false;
+      }
+
+      const canvas = committedCanvasRef.current;
+      const meta = committedCacheMetaRef.current;
+      if (!canvas || !meta || canvas.width <= 0 || canvas.height <= 0) return false;
+
+      const mode = notesNavModeRef.current;
+      const activeFloatingIdx = Math.min(
+        safePageCount - 1,
+        Math.max(0, floatingPageIndexRef.current)
+      );
+
+      if (
+        meta.width !== canvas.width ||
+        meta.height !== canvas.height ||
+        meta.camX !== cam.x ||
+        meta.camY !== cam.y ||
+        meta.zoom !== cam.zoom ||
+        meta.canvasMode !== canvasMode ||
+        meta.pageSize !== pageSize ||
+        meta.safePageCount !== safePageCount ||
+        meta.notesNavMode !== mode ||
+        meta.floatingPageIndex !== activeFloatingIdx ||
+        meta.pageBg !== effectivePageBackground ||
+        meta.autoInvertInk !== autoInvertInk
+      ) {
+        return false;
+      }
+
+      const ctx = canvas.getContext('2d');
+      const layers = ensureLayerBuffers(canvas.width, canvas.height);
+      if (!ctx || !layers) return false;
+      const hCtx = layers.highlightCanvas.getContext('2d');
+      const iCtx = layers.inkCanvas.getContext('2d');
+      if (!hCtx || !iCtx) return false;
+
+      let renderTarget = newStroke;
+      if (canvasMode === 'paged' && mode !== 'vertical') {
+        const pIdx = getCanonicalPageIndexForY(
+          renderTarget.points[0].y,
+          pageSize,
+          safePageCount
+        );
+        if (mode === 'floating' && pIdx !== activeFloatingIdx) {
+          skipNextRedrawRef.current = { strokesRef: updatedStrokes, cam };
+          return true;
+        }
+        const off = getPageVisualOffset(pIdx, pageSize, mode);
+        if (off.dx !== 0 || off.dy !== 0) {
+          renderTarget = translateStroke(renderTarget, off.dx, off.dy);
+        }
+      }
+
+      const dpr = window.devicePixelRatio || 1;
+      const viewWidth = canvas.width / dpr;
+      const viewHeight = canvas.height / dpr;
+      const settings = stylusSettingsRef.current;
+
+      if (renderTarget.tool === 'highlighter') {
+        hCtx.setTransform(
+          dpr * cam.zoom,
+          0,
+          0,
+          dpr * cam.zoom,
+          cam.x * dpr,
+          cam.y * dpr
+        );
+        renderSingleStroke(hCtx, renderTarget, {
+          taperEnd: true,
+          stylusSettings: settings,
+        });
+
+        // Re-composite cached bitmaps so highlighters always stay underneath ink strokes (O(1) blit)
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawPagedSheets(ctx, dpr, cam, viewWidth, viewHeight);
+        ctx.save();
+        applyPagedClipIfNeeded(ctx, dpr, cam);
+        ctx.drawImage(layers.highlightCanvas, 0, 0);
+        ctx.drawImage(layers.inkCanvas, 0, 0);
+        ctx.restore();
+      } else {
+        const displayColor = resolveInkColorForPaper(
+          renderTarget.color,
+          effectivePageBackground,
+          autoInvertInk,
+          renderTarget.tool
+        );
+        const coloredStroke =
+          displayColor === renderTarget.color
+            ? renderTarget
+            : { ...renderTarget, color: displayColor };
+
+        // 1. Update cached ink offscreen buffer
+        iCtx.setTransform(
+          dpr * cam.zoom,
+          0,
+          0,
+          dpr * cam.zoom,
+          cam.x * dpr,
+          cam.y * dpr
+        );
+        renderSingleStroke(iCtx, coloredStroke, {
+          taperEnd: true,
+          stylusSettings: settings,
+        });
+
+        // 2. Stamp directly onto committedCanvas (ink sits on top of paper & highlighters)
+        ctx.save();
+        applyPagedClipIfNeeded(ctx, dpr, cam);
+        ctx.setTransform(
+          dpr * cam.zoom,
+          0,
+          0,
+          dpr * cam.zoom,
+          cam.x * dpr,
+          cam.y * dpr
+        );
+        renderSingleStroke(ctx, coloredStroke, {
+          taperEnd: true,
+          stylusSettings: settings,
+        });
+        ctx.restore();
+      }
+
+      skipNextRedrawRef.current = { strokesRef: updatedStrokes, cam };
+      return true;
+    },
+    [
+      applyPagedClipIfNeeded,
+      autoInvertInk,
+      canvasMode,
+      drawPagedSheets,
+      effectivePageBackground,
+      ensureLayerBuffers,
+      pageSize,
+      safePageCount,
+    ]
+  );
+
+  // Render ephemeral lasso loop & dual-eraser live radius cursor ring on top active canvas without touching committed canvas
   const drawActiveToolOverlay = useCallback((cam: CameraState) => {
-    const activeCanvas = liveCanvasRef.current;
+    const activeCanvas = activeCanvasRef.current;
     if (!activeCanvas || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
       return;
     }
     if (!activeCtxRef.current) {
-      activeCtxRef.current = initLowLatencyContext(activeCanvas).ctx;
+      const res = initLowLatencyContext(activeCanvas, true);
+      activeCtxRef.current = res.ctx;
+      isDesynchronizedRef.current = res.isDesynchronized;
     }
     const activeCtx = activeCtxRef.current;
     if (!activeCtx) return;
     const dpr = window.devicePixelRatio || 1;
     activeCtx.setTransform(1, 0, 0, 1, 0, 0);
     activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
+    activeDirtyRectRef.current = null;
 
     const lassoPts = lassoPathRef.current;
     const eraserCursor = eraserCursorRef.current;
@@ -1566,16 +1738,17 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     activeCtx.restore();
   }, []);
 
-  // Zero-trailing-gap synchronous incremental renderer on the live canvas + ephemeral predicted-tip canvas.
-  // Invoked directly inside pointerdown/pointermove (NO rAF deferral, NO full-canvas clearRect, NO GPU readbacks).
+  // Low-latency synchronous single-stroke renderer on the dedicated desynchronized activeCanvas.
+  // Clears ONLY the tight dirty bounding rect of the active stroke and redraws it with smooth
+  // quadratic Bezier midpoint interpolation + pressure-sensitive width scaling (never touches committedCanvas).
   const renderIncrementalActiveStroke = useCallback(
     (cam: CameraState, predictedWorldPts: StrokePoint[] = []) => {
-      const activeCanvas = liveCanvasRef.current;
+      const activeCanvas = activeCanvasRef.current;
       if (!activeCanvas || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
         return;
       }
       if (!activeCtxRef.current) {
-        const res = initLowLatencyContext(activeCanvas);
+        const res = initLowLatencyContext(activeCanvas, true);
         activeCtxRef.current = res.ctx;
         isDesynchronizedRef.current = res.isDesynchronized;
       }
@@ -1601,199 +1774,75 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       const effCamX = cam.x + pageOff.dx * cam.zoom;
       const effCamY = cam.y + pageOff.dy * cam.zoom;
 
-      // Semi-transparent highlighter: clear ONLY the tight previous bounding box (never full canvas)
-      if (tool === 'highlighter') {
-        const prevRect = highlighterDirtyRectRef.current;
-        if (prevRect) {
-          activeCtx.setTransform(1, 0, 0, 1, 0, 0);
-          activeCtx.clearRect(prevRect.x, prevRect.y, prevRect.w, prevRect.h);
-        }
+      // 1. Clear ONLY the previous tight bounding box on activeCanvas (zero GPU readback, never clears full screen unnecessarily)
+      const prevDirty = activeDirtyRectRef.current;
+      if (prevDirty) {
+        activeCtx.setTransform(1, 0, 0, 1, 0, 0);
+        activeCtx.clearRect(prevDirty.x, prevDirty.y, prevDirty.w, prevDirty.h);
+      }
 
-        activeCtx.save();
-        applyPagedClipIfNeeded(activeCtx, dpr, cam);
-        activeCtx.setTransform(
-          dpr * cam.zoom,
-          0,
-          0,
-          dpr * cam.zoom,
-          effCamX * dpr,
-          effCamY * dpr
-        );
-        if (pts.length === 1) {
-          renderLiveInitialDot(activeCtx, pts[0], 'highlighter', currentColor, strokeSize, settings);
-        } else {
-          renderSingleStroke(
-            activeCtx,
-            { points: pts, tool: 'highlighter', color: currentColor, size: strokeSize },
-            { taperEnd: false, stylusSettings: settings }
-          );
-          if (predictedWorldPts.length > 0) {
-            renderPredictedStrokeTip(
-              activeCtx,
-              pts,
-              predictedWorldPts,
-              'highlighter',
+      const liveColor =
+        tool === 'highlighter'
+          ? currentColor
+          : resolveInkColorForPaper(
               currentColor,
-              strokeSize,
-              settings
+              effectivePageBackground,
+              autoInvertInk,
+              tool
             );
-          }
-        }
-        activeCtx.restore();
 
-        let minX = pts[0].x;
-        let maxX = pts[0].x;
-        let minY = pts[0].y;
-        let maxY = pts[0].y;
-        for (let i = 1; i < pts.length; i++) {
-          const p = pts[i];
-          if (p.x < minX) minX = p.x;
-          if (p.x > maxX) maxX = p.x;
-          if (p.y < minY) minY = p.y;
-          if (p.y > maxY) maxY = p.y;
-        }
-        for (let i = 0; i < predictedWorldPts.length; i++) {
-          const pp = predictedWorldPts[i];
-          if (pp.x < minX) minX = pp.x;
-          if (pp.x > maxX) maxX = pp.x;
-          if (pp.y < minY) minY = pp.y;
-          if (pp.y > maxY) maxY = pp.y;
-        }
-        const padPx = Math.ceil((strokeSize * 3.5 + 14) * cam.zoom * dpr);
-        const rx = Math.max(0, Math.floor((minX * cam.zoom + effCamX) * dpr) - padPx);
-        const ry = Math.max(0, Math.floor((minY * cam.zoom + effCamY) * dpr) - padPx);
-        const rx2 = Math.min(
-          activeCanvas.width,
-          Math.ceil((maxX * cam.zoom + effCamX) * dpr) + padPx
-        );
-        const ry2 = Math.min(
-          activeCanvas.height,
-          Math.ceil((maxY * cam.zoom + effCamY) * dpr) + padPx
-        );
-        highlighterDirtyRectRef.current =
-          rx2 > rx && ry2 > ry ? { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry } : null;
-        lastDrawnIndexRef.current = pts.length;
-        return;
-      }
+      // 2. Build render points (real coalesced samples + optional ephemeral 1-frame lookahead tip)
+      const renderPts =
+        predictedWorldPts.length > 0 ? [...pts, ...predictedWorldPts] : pts;
 
-      // 1. Clear ONLY the tight dirty rect from the previous ephemeral predicted tip on predictedCanvasRef (zero CPU readback)
-      const predCanvas = predictedCanvasRef.current;
-      if (predCanvas && !predictedCtxRef.current) {
-        predictedCtxRef.current = initLowLatencyContext(predCanvas).ctx;
-      }
-      const predCtx = predictedCtxRef.current;
-      const prevDirty = predictedDirtyRectRef.current;
-      if (predCtx && prevDirty) {
-        predCtx.setTransform(1, 0, 0, 1, 0, 0);
-        predCtx.clearRect(prevDirty.x, prevDirty.y, prevDirty.w, prevDirty.h);
-        predictedDirtyRectRef.current = null;
-      }
-
-      const liveColor = resolveInkColorForPaper(
-        currentColor,
-        effectivePageBackground,
-        autoInvertInk,
-        tool
+      // 3. Draw ONLY this active stroke using quadratic Bezier midpoint curves + smooth pressure scaling
+      activeCtx.save();
+      applyPagedClipIfNeeded(activeCtx, dpr, cam);
+      activeCtx.setTransform(
+        dpr * cam.zoom,
+        0,
+        0,
+        dpr * cam.zoom,
+        effCamX * dpr,
+        effCamY * dpr
       );
-
-      // 2. Draw ONLY newly arrived real coalesced segment(s) in O(1) directly onto the live canvas
-      if (pts.length === 1 && lastDrawnIndexRef.current === 0) {
-        activeCtx.save();
-        applyPagedClipIfNeeded(activeCtx, dpr, cam);
-        activeCtx.setTransform(
-          dpr * cam.zoom,
-          0,
-          0,
-          dpr * cam.zoom,
-          effCamX * dpr,
-          effCamY * dpr
-        );
-        renderLiveInitialDot(activeCtx, pts[0], tool, liveColor, strokeSize, settings);
-        activeCtx.restore();
-        lastDrawnIndexRef.current = 1;
+      if (renderPts.length === 1) {
+        renderLiveInitialDot(activeCtx, renderPts[0], tool, liveColor, strokeSize, settings);
       } else {
-        const startIdx = Math.max(1, lastDrawnIndexRef.current);
-        if (pts.length > startIdx) {
-          activeCtx.save();
-          applyPagedClipIfNeeded(activeCtx, dpr, cam);
-          activeCtx.setTransform(
-            dpr * cam.zoom,
-            0,
-            0,
-            dpr * cam.zoom,
-            effCamX * dpr,
-            effCamY * dpr
-          );
-          renderIncrementalStrokeSegments(
-            activeCtx,
-            pts,
-            startIdx,
-            tool,
-            liveColor,
-            strokeSize,
-            settings
-          );
-          activeCtx.restore();
-          lastDrawnIndexRef.current = pts.length;
-        }
+        renderSingleStroke(
+          activeCtx,
+          { points: renderPts, tool, color: liveColor, size: strokeSize },
+          { taperEnd: false, stylusSettings: settings, livePreview: true }
+        );
       }
+      activeCtx.restore();
 
-      // 3. Draw the final real half-segment + OS predicted lookahead on the dedicated ephemeral predictedCanvasRef
-      //    so ink stays physically glued to the stylus tip with zero doubling and zero getImageData stalls.
-      if (predCanvas && predCtx && (pts.length >= 2 || predictedWorldPts.length > 0)) {
-        const lastReal = pts[pts.length - 1];
-        const prevReal = pts.length >= 2 ? pts[pts.length - 2] : lastReal;
-        const anchorX = (prevReal.x + lastReal.x) * 0.5;
-        const anchorY = (prevReal.y + lastReal.y) * 0.5;
-
-        let minX = Math.min(anchorX, lastReal.x);
-        let maxX = Math.max(anchorX, lastReal.x);
-        let minY = Math.min(anchorY, lastReal.y);
-        let maxY = Math.max(anchorY, lastReal.y);
-        for (let i = 0; i < predictedWorldPts.length; i++) {
-          const pp = predictedWorldPts[i];
-          if (pp.x < minX) minX = pp.x;
-          if (pp.x > maxX) maxX = pp.x;
-          if (pp.y < minY) minY = pp.y;
-          if (pp.y > maxY) maxY = pp.y;
-        }
-
-        const padPx = Math.ceil((strokeSize * 3.5 + 14) * cam.zoom * dpr);
-        const rx = Math.max(0, Math.floor((minX * cam.zoom + effCamX) * dpr) - padPx);
-        const ry = Math.max(0, Math.floor((minY * cam.zoom + effCamY) * dpr) - padPx);
-        const rx2 = Math.min(
-          predCanvas.width,
-          Math.ceil((maxX * cam.zoom + effCamX) * dpr) + padPx
-        );
-        const ry2 = Math.min(
-          predCanvas.height,
-          Math.ceil((maxY * cam.zoom + effCamY) * dpr) + padPx
-        );
-        if (rx2 > rx && ry2 > ry) {
-          predictedDirtyRectRef.current = { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry };
-        }
-
-        predCtx.save();
-        applyPagedClipIfNeeded(predCtx, dpr, cam);
-        predCtx.setTransform(
-          dpr * cam.zoom,
-          0,
-          0,
-          dpr * cam.zoom,
-          effCamX * dpr,
-          effCamY * dpr
-        );
-        renderPredictedStrokeTip(
-          predCtx,
-          pts,
-          predictedWorldPts,
-          tool,
-          liveColor,
-          strokeSize,
-          settings
-        );
-        predCtx.restore();
+      // 4. Compute tight physical-pixel dirty rect for the next pointermove clear
+      let minX = renderPts[0].x;
+      let maxX = renderPts[0].x;
+      let minY = renderPts[0].y;
+      let maxY = renderPts[0].y;
+      for (let i = 1; i < renderPts.length; i++) {
+        const p = renderPts[i];
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
       }
+      const padWorld = tool === 'highlighter' ? strokeSize * 4.5 + 14 : strokeSize * 2.8 + 12;
+      const padPx = Math.ceil(padWorld * cam.zoom * dpr);
+      const rx = Math.max(0, Math.floor((minX * cam.zoom + effCamX) * dpr) - padPx);
+      const ry = Math.max(0, Math.floor((minY * cam.zoom + effCamY) * dpr) - padPx);
+      const rx2 = Math.min(
+        activeCanvas.width,
+        Math.ceil((maxX * cam.zoom + effCamX) * dpr) + padPx
+      );
+      const ry2 = Math.min(
+        activeCanvas.height,
+        Math.ceil((maxY * cam.zoom + effCamY) * dpr) + padPx
+      );
+      activeDirtyRectRef.current =
+        rx2 > rx && ry2 > ry ? { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry } : null;
     },
     [
       activeTool,
@@ -1805,30 +1854,25 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     ]
   );
 
-  // Live Hold-to-Snap Geometric Shape preview on the top live canvas (with live drag handles)
+  // Live Hold-to-Snap Geometric Shape preview on the top active canvas (with live drag handles)
   const renderSnappedShapePreview = useCallback(
     (shape: SnappedShape, tool: StrokeTool, cam: CameraState) => {
-      const activeCanvas = liveCanvasRef.current;
+      const activeCanvas = activeCanvasRef.current;
       if (!activeCanvas || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
         return;
       }
       if (!activeCtxRef.current) {
-        activeCtxRef.current = initLowLatencyContext(activeCanvas).ctx;
+        const res = initLowLatencyContext(activeCanvas, true);
+        activeCtxRef.current = res.ctx;
+        isDesynchronizedRef.current = res.isDesynchronized;
       }
       const activeCtx = activeCtxRef.current;
       if (!activeCtx) return;
 
-      const predCanvas = predictedCanvasRef.current;
-      const predCtx = predictedCtxRef.current;
-      if (predCanvas && predCtx) {
-        predCtx.setTransform(1, 0, 0, 1, 0, 0);
-        predCtx.clearRect(0, 0, predCanvas.width, predCanvas.height);
-        predictedDirtyRectRef.current = null;
-      }
-
       const dpr = window.devicePixelRatio || 1;
       activeCtx.setTransform(1, 0, 0, 1, 0, 0);
       activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
+      activeDirtyRectRef.current = null;
 
       const previewPts = generateShapePoints(shape, strokeSize, 0.5);
       const rawColor = tool === 'highlighter' ? highlighterColor : inkColor;
@@ -1919,8 +1963,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
         snappedShapeRef.current = detected;
         snappedShapeToolRef.current = tool;
-        predictedDirtyRectRef.current = null;
-        highlighterDirtyRectRef.current = null;
+        activeDirtyRectRef.current = null;
         renderSnappedShapePreview(detected, tool, cameraRef.current);
         showCanvasToast(`Snapped: ${getShapeLabel(detected)} · Drag to adjust`, 2100);
       }, SHAPE_HOLD_DURATION_MS);
@@ -1928,11 +1971,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     [renderSnappedShapePreview, showCanvasToast]
   );
 
-  // Adjust committed, live, and predicted-tip canvas sizes to container
+  // Keep bottom committedCanvas and top activeCanvas identically sized across viewport/orientation changes
   const resizeCanvas = useCallback(() => {
     const canvas = committedCanvasRef.current;
-    const activeCanvas = liveCanvasRef.current;
-    const predCanvas = predictedCanvasRef.current;
+    const activeCanvas = activeCanvasRef.current;
     const area = canvasAreaRef.current || containerRef.current;
     if (!canvas || !area) return;
 
@@ -1948,6 +1990,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       canvas.style.height = `${rect.height}px`;
       canvas.width = pixelW;
       canvas.height = pixelH;
+      committedCacheMetaRef.current = null;
     }
 
     if (activeCanvas) {
@@ -1959,30 +2002,12 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         activeCanvas.height = pixelH;
       }
       if (!activeCtxRef.current) {
-        const { ctx, isDesynchronized } = initLowLatencyContext(activeCanvas);
+        const { ctx, isDesynchronized } = initLowLatencyContext(activeCanvas, true);
         activeCtxRef.current = ctx;
         isDesynchronizedRef.current = isDesynchronized;
       }
       if (activeChanged && !isDrawingRef.current) {
         clearActiveLayer();
-      }
-    }
-
-    if (predCanvas) {
-      const predChanged = predCanvas.width !== pixelW || predCanvas.height !== pixelH;
-      if (predChanged) {
-        predCanvas.style.width = `${rect.width}px`;
-        predCanvas.style.height = `${rect.height}px`;
-        predCanvas.width = pixelW;
-        predCanvas.height = pixelH;
-      }
-      if (!predictedCtxRef.current) {
-        predictedCtxRef.current = initLowLatencyContext(predCanvas).ctx;
-      }
-      if (predChanged && !isDrawingRef.current) {
-        predictedCtxRef.current?.setTransform(1, 0, 0, 1, 0, 0);
-        predictedCtxRef.current?.clearRect(0, 0, predCanvas.width, predCanvas.height);
-        predictedDirtyRectRef.current = null;
       }
     }
 
@@ -2019,6 +2044,19 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   }, [resizeCanvas]);
 
   useEffect(() => {
+    const skip = skipNextRedrawRef.current;
+    if (
+      skip &&
+      skip.strokesRef === strokes &&
+      skip.cam.x === camera.x &&
+      skip.cam.y === camera.y &&
+      skip.cam.zoom === camera.zoom &&
+      selectedStrokeIds.size === 0
+    ) {
+      skipNextRedrawRef.current = null;
+      return;
+    }
+    skipNextRedrawRef.current = null;
     redrawAll(strokes, camera);
   }, [strokes, camera, selectedStrokeIds, redrawAll]);
 
@@ -3024,6 +3062,29 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   };
 
+  // Defer IndexedDB stroke persistence off the critical pointerup frame so rapid handwriting never stalls
+  const persistStrokeAsync = useCallback(
+    (strokeToSave: Stroke, targetNoteId: string, fallbackSnapshot: Stroke[]) => {
+      const runSave = () => {
+        db.strokes.put(strokeToSave).catch((err) => {
+          console.warn('IndexedDB save failed, persisting stroke via localStorage fallback:', err);
+          saveFallbackStrokes(targetNoteId, fallbackSnapshot);
+        });
+      };
+      const idleCb = (
+        globalThis as unknown as {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        }
+      ).requestIdleCallback;
+      if (typeof idleCb === 'function') {
+        idleCb(runSave, { timeout: 250 });
+      } else {
+        globalThis.setTimeout(runSave, 0);
+      }
+    },
+    []
+  );
+
   // Fail-safe shared commit pipeline for freehand ink & snapped shapes (invoked on pointerup, pointercancel, pointerleave & window pointerup)
   const commitActiveInkStroke = useCallback(async () => {
     cancelShapeHoldTimer();
@@ -3056,19 +3117,17 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       const updatedStrokes = [...strokesRef.current, newStroke];
       strokesRef.current = updatedStrokes;
-      // Paint onto static base canvas immediately BEFORE clearing top active layer so strokes never vanish/flicker
-      redrawAll(updatedStrokes, cameraRef.current);
+      // Stamp finished shape onto committedCanvas in O(1) BEFORE clearing activeCanvas so ink never flickers
+      const stamped = stampStrokeToCommittedCanvas(newStroke, updatedStrokes, cameraRef.current);
+      if (!stamped) {
+        redrawAll(updatedStrokes, cameraRef.current);
+      }
       clearActiveLayer();
       setStrokes(updatedStrokes);
       setHistoryUndoStack((prev) => [...prev, { type: 'add', strokes: [newStroke] }]);
       setHistoryRedoStack([]);
 
-      try {
-        await db.strokes.put(newStroke);
-      } catch (err) {
-        console.warn('IndexedDB save failed for snapped shape, using localStorage fallback:', err);
-        saveFallbackStrokes(noteId, updatedStrokes);
-      }
+      persistStrokeAsync(newStroke, noteId, updatedStrokes);
       return;
     }
 
@@ -3140,12 +3199,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             }`,
             1400
           );
-          try {
-            await db.strokes.bulkDelete(Array.from(scribble.hitStrokeIds));
-          } catch (err) {
-            console.warn('Failed to persist scribble-erased strokes to IndexedDB:', err);
-            saveFallbackStrokes(noteId, remaining);
-          }
+          const idsToDelete = Array.from(scribble.hitStrokeIds);
+          window.setTimeout(() => {
+            db.strokes.bulkDelete(idsToDelete).catch((err) => {
+              console.warn('Failed to persist scribble-erased strokes to IndexedDB:', err);
+              saveFallbackStrokes(noteId, remaining);
+            });
+          }, 0);
           return;
         }
       } catch (err) {
@@ -3183,19 +3243,18 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
     const updatedStrokes = [...strokesRef.current, newStroke];
     strokesRef.current = updatedStrokes;
-    // Immediately re-render static base canvas with resolved dark/light paper color BEFORE clearing active layer
-    redrawAll(updatedStrokes, cameraRef.current);
+    // Stamp ONLY the new stroke onto committedCanvas in O(1) BEFORE clearing activeCanvas (zero full-page redraw lag!)
+    const stamped = stampStrokeToCommittedCanvas(newStroke, updatedStrokes, cameraRef.current);
+    if (!stamped) {
+      redrawAll(updatedStrokes, cameraRef.current);
+    }
     clearActiveLayer();
     setStrokes(updatedStrokes);
     setHistoryUndoStack((prev) => [...prev, { type: 'add', strokes: [newStroke] }]);
     setHistoryRedoStack([]);
 
-    try {
-      await db.strokes.put(newStroke);
-    } catch (err) {
-      console.warn('IndexedDB save failed, persisting stroke via localStorage fallback:', err);
-      saveFallbackStrokes(noteId, updatedStrokes);
-    }
+    // Persist asynchronously without blocking the UI thread
+    persistStrokeAsync(newStroke, noteId, updatedStrokes);
   }, [
     activeTool,
     cancelShapeHoldTimer,
@@ -3204,8 +3263,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     highlighterColor,
     inkColor,
     noteId,
+    persistStrokeAsync,
     redrawAll,
     showCanvasToast,
+    stampStrokeToCommittedCanvas,
     strokeSize,
   ]);
 
@@ -4798,7 +4859,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         </div>
       </div>
 
-      {/* Interactive Drawing Canvas Container (touch-action: none; both stacked canvases are pointer-events: none) */}
+      {/* Interactive Drawing Canvas Container (touch-action: none; two-layer stacked canvases aligned via position: absolute; inset: 0) */}
       <div
         ref={canvasAreaRef}
         onPointerDown={handlePointerDown}
@@ -4823,18 +4884,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         }}
         onWheel={handleWheel}
       >
-        {/* Bottom Committed Layer: paged sheets + finished strokes (ONLY redrawn on commit/undo/redo/erase/resize/camera) */}
+        {/* Bottom Committed Canvas: paged sheets + finished strokes (ONLY updated on commit/undo/redo/erase/zoom/page/resize) */}
         <canvas
           ref={committedCanvasRef}
-          className="absolute inset-0 w-full h-full pointer-events-none touch-none"
-          style={{ touchAction: 'none', pointerEvents: 'none' }}
-        />
-
-        {/* Middle Live Stroke Layer: incremental real segments drawn synchronously in pointermove */}
-        <canvas
-          ref={liveCanvasRef}
           className="absolute inset-0 w-full h-full pointer-events-none touch-none select-none"
           style={{
+            position: 'absolute',
+            inset: 0,
             touchAction: 'none',
             pointerEvents: 'none',
             userSelect: 'none',
@@ -4842,13 +4898,15 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           }}
         />
 
-        {/* Top Ephemeral Predicted-Tip Layer: 1-frame lookahead tip cleared via tight dirty rect (zero GPU readback) */}
+        {/* Top Active Stroke Canvas: low-latency desynchronized transparent overlay dedicated exclusively to the active stroke */}
         <canvas
-          ref={predictedCanvasRef}
-          className="absolute inset-0 w-full h-full pointer-events-none touch-none select-none"
+          ref={activeCanvasRef}
+          className="absolute inset-0 w-full h-full pointer-events-auto touch-none select-none"
           style={{
+            position: 'absolute',
+            inset: 0,
             touchAction: 'none',
-            pointerEvents: 'none',
+            pointerEvents: 'auto',
             userSelect: 'none',
             WebkitUserSelect: 'none',
           }}

@@ -563,17 +563,19 @@ export const App: React.FC = () => {
     };
     window.addEventListener('hashchange', handleHashChange);
 
-    // 3. Global Ctrl+K (Vault Search) and Ctrl+P / Ctrl+/ (Command Palette) shortcuts
+    // 3. Global capture-phase shortcuts: Ctrl+K (Vault Search), Ctrl+/ & Ctrl+P (Command Palette)
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      const hasPrimaryMod = e.ctrlKey || e.metaKey;
+      if (!hasPrimaryMod || e.altKey) return;
+
+      if (e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        e.stopPropagation();
         setIsCommandPaletteOpen(false);
         setIsSearchOpen((prev) => !prev);
-      } else if (
-        (e.ctrlKey || e.metaKey) &&
-        (e.key.toLowerCase() === 'p' || e.key === '/' || e.code === 'Slash')
-      ) {
+      } else if (e.key === '/' || e.code === 'Slash' || e.key.toLowerCase() === 'p') {
         e.preventDefault();
+        e.stopPropagation();
         setIsSearchOpen(false);
         setIsCommandPaletteOpen((prev) => {
           if (!prev) {
@@ -584,7 +586,7 @@ export const App: React.FC = () => {
         });
       }
     };
-    window.addEventListener('keydown', handleGlobalKeyDown);
+    window.addEventListener('keydown', handleGlobalKeyDown, { capture: true });
 
     const handleOpenPaletteEvent = (ev: Event) => {
       const detail = (ev as CustomEvent<OpenCommandPaletteDetail>).detail;
@@ -603,7 +605,7 @@ export const App: React.FC = () => {
 
     return () => {
       window.removeEventListener('hashchange', handleHashChange);
-      window.removeEventListener('keydown', handleGlobalKeyDown);
+      window.removeEventListener('keydown', handleGlobalKeyDown, { capture: true });
       window.removeEventListener('studyfey-open-command-palette', handleOpenPaletteEvent);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);

@@ -373,7 +373,7 @@ function parseBlocks(content: string): ParsedBlock[] {
       trimmed.startsWith('|') &&
       trimmed.endsWith('|') &&
       i + 1 < lines.length &&
-      /^\|[\s:-]+(?:\|[\s:-]+)+\|$/.test(lines[i + 1].trim())
+      /^\|[\s:-]+(?:\|[\s:-]+)*\|$/.test(lines[i + 1].trim())
     ) {
       const startIdx = i;
       const parseRow = (rowStr: string) =>
@@ -438,6 +438,43 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
       lines[lineIndex] = line.replace(/^(\s*[-*]\s+)\[[xX]\](\s+.*)$/, '$1[ ]$2');
       onUpdateCurrentNoteContent(lines.join('\n'));
     }
+  };
+
+  /**
+   * Toggles a specific `[ ]` / `[x]` checkbox inside a Markdown table cell in-place.
+   * Preserves all raw whitespace and pipe padding so column alignment never shifts.
+   */
+  const handleToggleTableCellCheckbox = (
+    lineIndex: number,
+    cellIndex: number,
+    checkboxOccurrenceIndex: number
+  ) => {
+    if (!onUpdateCurrentNoteContent || depth > 0) return;
+    const lines = (content || '').split('\n');
+    const rawLine = lines[lineIndex];
+    if (typeof rawLine !== 'string') return;
+
+    const firstPipe = rawLine.indexOf('|');
+    const lastPipe = rawLine.lastIndexOf('|');
+    if (firstPipe === -1 || lastPipe <= firstPipe) return;
+
+    const leading = rawLine.slice(0, firstPipe + 1);
+    const trailing = rawLine.slice(lastPipe);
+    const rawCells = rawLine.slice(firstPipe + 1, lastPipe).split('|');
+    if (cellIndex < 0 || cellIndex >= rawCells.length) return;
+
+    let occurrence = 0;
+    let changed = false;
+    rawCells[cellIndex] = rawCells[cellIndex].replace(/\[([ xX])\]/g, (match, mark: string) => {
+      const idx = occurrence++;
+      if (idx !== checkboxOccurrenceIndex) return match;
+      changed = true;
+      return mark.toLowerCase() === 'x' ? '[ ]' : '[x]';
+    });
+
+    if (!changed) return;
+    lines[lineIndex] = `${leading}${rawCells.join('|')}${trailing}`;
+    onUpdateCurrentNoteContent(lines.join('\n'));
   };
 
   const handleReplaceDirective = (oldDirective: string, newDirective: string) => {
@@ -842,6 +879,90 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
 
         if (blk.type === 'table' && blk.rows && blk.rows.length > 0) {
           const [headerRow, ...bodyRows] = blk.rows;
+          const isInteractive = depth === 0 && Boolean(onUpdateCurrentNoteContent);
+
+          const renderTableCell = (cellText: string, rowLineIndex: number, cellIndex: number) => {
+            if (!/\[[ xX]\]/.test(cellText)) {
+              return renderInline(cellText);
+            }
+            const trimmedCell = cellText.trim();
+            // Standalone checkbox cell (e.g. `| Habit | [ ] | [x] |`)
+            const soloMatch = trimmedCell.match(/^\[([ xX])\]$/);
+            if (soloMatch) {
+              const checked = soloMatch[1].toLowerCase() === 'x';
+              return (
+                <div className="flex items-center justify-center">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleTableCellCheckbox(rowLineIndex, cellIndex, 0)}
+                    disabled={!isInteractive}
+                    aria-label={checked ? 'Mark cell incomplete' : 'Mark cell complete'}
+                    aria-pressed={checked}
+                    className={`w-4 h-4 rounded border flex items-center justify-center flex-shrink-0 transition-colors ${
+                      checked
+                        ? 'bg-brand-500 border-brand-500 text-white'
+                        : isLightPaper
+                          ? 'border-zinc-400 hover:border-brand-500'
+                          : 'border-zinc-600 hover:border-brand-400'
+                    }`}
+                  >
+                    {checked && <span className="text-[10px] font-bold leading-none">✓</span>}
+                  </button>
+                </div>
+              );
+            }
+
+            // Mixed checkbox + text cell (e.g. `| [ ] Read Ch. 4 |` or `| [ ] Mon [x] Tue |`)
+            const parts = cellText.split(/(\[[ xX]\])/g);
+            const checkboxTokens = parts.filter((p) => /^\[[ xX]\]$/.test(p));
+            const singleLeadingChecked =
+              checkboxTokens.length === 1 &&
+              /^\s*\[[xX]\]\s+/.test(cellText);
+
+            let cbOccurrence = 0;
+            return (
+              <span className="inline-flex flex-wrap items-center gap-1.5 align-middle">
+                {parts.map((part, pIdx) => {
+                  const cbMatch = part.match(/^\[([ xX])\]$/);
+                  if (cbMatch) {
+                    const checked = cbMatch[1].toLowerCase() === 'x';
+                    const thisOccurrence = cbOccurrence++;
+                    return (
+                      <button
+                        key={pIdx}
+                        type="button"
+                        onClick={() =>
+                          handleToggleTableCellCheckbox(rowLineIndex, cellIndex, thisOccurrence)
+                        }
+                        disabled={!isInteractive}
+                        aria-label={checked ? 'Mark cell item incomplete' : 'Mark cell item complete'}
+                        aria-pressed={checked}
+                        className={`w-4 h-4 rounded border inline-flex items-center justify-center flex-shrink-0 transition-colors ${
+                          checked
+                            ? 'bg-brand-500 border-brand-500 text-white'
+                            : isLightPaper
+                              ? 'border-zinc-400 hover:border-brand-500'
+                              : 'border-zinc-600 hover:border-brand-400'
+                        }`}
+                      >
+                        {checked && <span className="text-[10px] font-bold leading-none">✓</span>}
+                      </button>
+                    );
+                  }
+                  if (!part) return null;
+                  return (
+                    <span
+                      key={pIdx}
+                      className={singleLeadingChecked ? 'line-through opacity-55' : ''}
+                    >
+                      {renderInline(part)}
+                    </span>
+                  );
+                })}
+              </span>
+            );
+          };
+
           return (
             <div key={idx} className="my-3 overflow-x-auto">
               <table className={`w-full text-xs border-collapse border ${borderSubtle}`}>
@@ -852,24 +973,27 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
                         key={cIdx}
                         className={`text-left font-semibold px-2.5 py-1.5 border ${borderSubtle} ${textPrimary}`}
                       >
-                        {renderInline(cell)}
+                        {renderTableCell(cell, blk.lineIndex, cIdx)}
                       </th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {bodyRows.map((row, rIdx) => (
-                    <tr key={rIdx}>
-                      {row.map((cell, cIdx) => (
-                        <td
-                          key={cIdx}
-                          className={`px-2.5 py-1.5 border ${borderSubtle}`}
-                        >
-                          {renderInline(cell)}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
+                  {bodyRows.map((row, rIdx) => {
+                    const rowLineIndex = blk.lineIndex + 2 + rIdx;
+                    return (
+                      <tr key={rIdx}>
+                        {row.map((cell, cIdx) => (
+                          <td
+                            key={cIdx}
+                            className={`px-2.5 py-1.5 border ${borderSubtle}`}
+                          >
+                            {renderTableCell(cell, rowLineIndex, cIdx)}
+                          </td>
+                        ))}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -140,6 +140,31 @@ function splitNoteIntoPages(content: string): string[] {
   return [content];
 }
 
+function isDefaultNoteTitle(title: string): boolean {
+  const normalized = (title || '').trim().toLowerCase();
+  return normalized === '' || normalized === 'untitled note' || normalized === 'untitled';
+}
+
+function extractFirstH1Heading(markdown: string): string | null {
+  if (!markdown) return null;
+  const lines = markdown.split('\n');
+  let inFence = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = rawLine.match(/^\s*#\s+(.+?)\s*#*$/);
+    if (match && match[1]) {
+      const heading = match[1].trim();
+      if (heading) return heading;
+    }
+  }
+  return null;
+}
+
 interface FilesWorkspaceProps {
   initialNoteId?: string;
   onNavigateToFeynman?: (noteId: string) => void;
@@ -205,6 +230,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   // Note editing & canvas state
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
+  const isTitleAutoSyncEnabledRef = useRef<boolean>(false);
+  const pendingPersistRef = useRef<(() => void) | null>(null);
   const [paperType, setPaperType] = useState<NotePaperType>('grid');
   const [canvasMode, setCanvasMode] = useState<NoteCanvasMode>('infinite');
   const [pageCount, setPageCount] = useState<number>(1);
@@ -561,8 +588,11 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   }, [isNotebookMenuOpen, isExportMenuOpen]);
 
   const selectNote = (note: NoteType) => {
+    pendingPersistRef.current?.();
+    pendingPersistRef.current = null;
     setSelectedNote(note);
     setNoteTitle(note.title);
+    isTitleAutoSyncEnabledRef.current = isDefaultNoteTitle(note.title);
     setNoteContent(note.content);
     setPaperType(note.paperType || 'grid');
     setCanvasMode(note.canvasMode || 'infinite');
@@ -582,7 +612,18 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }
   };
 
-  // Debounced auto-save note
+  // Auto-sync untitled note title from the first `# H1` heading until user manually edits the title input
+  useEffect(() => {
+    if (!selectedNote || !isTitleAutoSyncEnabledRef.current) return;
+    const derivedTitle = extractFirstH1Heading(noteContent);
+    if (!derivedTitle || derivedTitle === noteTitle) return;
+    setNoteTitle(derivedTitle);
+    setNotes((prev) =>
+      prev.map((n) => (n.id === selectedNote.id ? { ...n, title: derivedTitle } : n))
+    );
+  }, [noteContent, noteTitle, selectedNote]);
+
+  // Debounced auto-save note (also persists auto-synced titles to IndexedDB for Sidebar & Mind Concept Graph)
   useEffect(() => {
     if (!selectedNote) return;
     if (
@@ -597,7 +638,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
       return;
     }
 
-    const timer = setTimeout(async () => {
+    const persistNote = async () => {
       try {
         const latest = await db.notes.get(selectedNote.id);
         const updated: NoteType = {
@@ -618,9 +659,15 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
       } catch (err) {
         console.warn('Failed to auto-save note:', err);
       }
+    };
+
+    const timer = setTimeout(() => {
+      void persistNote();
     }, 350);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+    };
   }, [
     noteTitle,
     noteContent,
@@ -1215,7 +1262,9 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                   ) : (
                     <InfinityIcon className={`w-3.5 h-3.5 flex-shrink-0 ${isSelected ? 'text-accent-400' : 'text-zinc-500'}`} />
                   )}
-                  <span className="truncate">{note.title || 'Untitled Note'}</span>
+                  <span className="truncate">
+                    {isSelected ? noteTitle || 'Untitled Note' : note.title || 'Untitled Note'}
+                  </span>
                 </div>
 
                 <div className="flex items-center gap-1 flex-shrink-0">
@@ -1289,7 +1338,10 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 type="text"
                 dir="auto"
                 value={noteTitle}
-                onChange={(e) => setNoteTitle(e.target.value)}
+                onChange={(e) => {
+                  isTitleAutoSyncEnabledRef.current = false;
+                  setNoteTitle(e.target.value);
+                }}
                 placeholder="Note Title..."
                 className="bg-transparent text-base sm:text-lg font-bold text-white focus:outline-none focus:ring-1 focus:ring-brand-500 rounded px-1.5 py-0.5 flex-1 min-w-[120px]"
               />
@@ -2094,9 +2146,21 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                                 folderName={currentFolderName}
                                 paperTheme={normalizedPaper}
                                 onJumpToNote={handleJumpToLinkedNote}
-                                onUpdateCurrentNoteContent={
-                                  totalSections === 1 ? setNoteContent : undefined
-                                }
+                                onUpdateCurrentNoteContent={(nextSection) => {
+                                  if (totalSections === 1) {
+                                    setNoteContent(nextSection);
+                                    return;
+                                  }
+                                  setNoteContent((prev) => {
+                                    const pos = prev.indexOf(sectionMd);
+                                    if (pos === -1) return prev;
+                                    return (
+                                      prev.slice(0, pos) +
+                                      nextSection +
+                                      prev.slice(pos + sectionMd.length)
+                                    );
+                                  });
+                                }}
                                 onUpdateOtherNote={handleUpdateOtherNote}
                                 onPinTimestamp={noteCommands.handlePinTimestampToNote}
                               />
@@ -2136,9 +2200,22 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                             folderName={currentFolderName}
                             paperTheme={normalizedPaper}
                             onJumpToNote={handleJumpToLinkedNote}
-                            onUpdateCurrentNoteContent={
-                              totalSections === 1 ? setNoteContent : undefined
-                            }
+                            onUpdateCurrentNoteContent={(nextSection) => {
+                              if (totalSections === 1) {
+                                setNoteContent(nextSection);
+                                return;
+                              }
+                              const currentSection = noteSections[safeSectionIdx] ?? '';
+                              setNoteContent((prev) => {
+                                const pos = prev.indexOf(currentSection);
+                                if (pos === -1) return prev;
+                                return (
+                                  prev.slice(0, pos) +
+                                  nextSection +
+                                  prev.slice(pos + currentSection.length)
+                                );
+                              });
+                            }}
                             onUpdateOtherNote={handleUpdateOtherNote}
                             onPinTimestamp={noteCommands.handlePinTimestampToNote}
                           />

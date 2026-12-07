@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Note, QuickCardDraft } from '../types';
 import { SlashCommandDef } from '../utils/commandRegistry';
 import { filterSlashCommands } from '../components/SlashCommandMenu';
@@ -67,13 +67,42 @@ export function useNoteCommands({
     start: number;
     end: number;
   } | null>(null);
+  const lastEditorCursorRef = useRef<{
+    selectionStart: number;
+    selectionEnd: number;
+    scrollTop: number;
+  } | null>(null);
 
-  // Close menus when switching notes
+  // Close menus and reset saved cursor when switching notes
   useEffect(() => {
     setSlashTrigger(null);
     setWikiTrigger(null);
     setEmbedModalMode(null);
+    lastEditorCursorRef.current = null;
   }, [selectedNote?.id]);
+
+  // Continuously preserve the last cursor position & scroll offset inside the note textarea
+  useEffect(() => {
+    const recordCaret = () => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      if (document.activeElement === ta) {
+        lastEditorCursorRef.current = {
+          selectionStart: ta.selectionStart ?? 0,
+          selectionEnd: ta.selectionEnd ?? ta.selectionStart ?? 0,
+          scrollTop: ta.scrollTop,
+        };
+      }
+    };
+    document.addEventListener('selectionchange', recordCaret);
+    window.addEventListener('mouseup', recordCaret);
+    window.addEventListener('keyup', recordCaret);
+    return () => {
+      document.removeEventListener('selectionchange', recordCaret);
+      window.removeEventListener('mouseup', recordCaret);
+      window.removeEventListener('keyup', recordCaret);
+    };
+  }, [textareaRef]);
 
   const detectTriggers = useCallback((value: string, caret: number) => {
     const before = value.slice(0, caret);
@@ -131,6 +160,11 @@ export function useNoteCommands({
           selEnd = selStart + selectText.length;
         }
       }
+      lastEditorCursorRef.current = {
+        selectionStart: selStart,
+        selectionEnd: selEnd,
+        scrollTop: typeof prevScroll === 'number' ? prevScroll : 0,
+      };
       window.setTimeout(() => {
         const ta = textareaRef.current;
         if (!ta) return;
@@ -151,7 +185,6 @@ export function useNoteCommands({
       selectText?: string,
       savedSelection?: NotePaletteDispatchDetail['savedSelection']
     ) => {
-      const ta = textareaRef.current;
       if (savedSelection) {
         const start = savedSelection.triggerStart ?? savedSelection.selectionStart;
         const end = savedSelection.triggerEnd ?? savedSelection.selectionEnd;
@@ -165,12 +198,39 @@ export function useNoteCommands({
         );
         return;
       }
+      const ta = textareaRef.current;
+      if (ta && document.activeElement === ta) {
+        const start = ta.selectionStart ?? noteContent.length;
+        const end = ta.selectionEnd ?? start;
+        replaceRangeInContent(start, end, insertion, cursorOffsetFromEnd, selectText, ta.scrollTop);
+        return;
+      }
+      if (lastEditorCursorRef.current) {
+        const { selectionStart, selectionEnd, scrollTop } = lastEditorCursorRef.current;
+        const clampedStart = Math.max(0, Math.min(selectionStart, noteContent.length));
+        const clampedEnd = Math.max(clampedStart, Math.min(selectionEnd, noteContent.length));
+        replaceRangeInContent(
+          clampedStart,
+          clampedEnd,
+          insertion,
+          cursorOffsetFromEnd,
+          selectText,
+          scrollTop
+        );
+        return;
+      }
       if (ta) {
         const start = ta.selectionStart ?? noteContent.length;
         const end = ta.selectionEnd ?? start;
-        replaceRangeInContent(start, end, insertion, cursorOffsetFromEnd, selectText);
+        replaceRangeInContent(start, end, insertion, cursorOffsetFromEnd, selectText, ta.scrollTop);
       } else {
         const prefix = noteContent.endsWith('\n') || !noteContent ? '' : '\n';
+        const nextLen = noteContent.length + prefix.length + insertion.length;
+        lastEditorCursorRef.current = {
+          selectionStart: nextLen,
+          selectionEnd: nextLen,
+          scrollTop: 0,
+        };
         setNoteContent((prev) => `${prev}${prefix}${insertion}`);
       }
     },
@@ -384,6 +444,11 @@ export function useNoteCommands({
       }
 
       setNoteContent(nextVal);
+      lastEditorCursorRef.current = {
+        selectionStart: caret,
+        selectionEnd: e.target.selectionEnd ?? caret,
+        scrollTop: e.target.scrollTop,
+      };
       detectTriggers(nextVal, caret);
     },
     [detectTriggers, setNoteContent, textareaRef]
@@ -391,17 +456,7 @@ export function useNoteCommands({
 
   const handleEditorKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      // 0. Unified Ctrl+/ (Cmd+/ on macOS) shortcut -> open floating Command Palette at caret without deleting text
-      if ((e.ctrlKey || e.metaKey) && (e.key === '/' || e.code === 'Slash')) {
-        e.preventDefault();
-        e.stopPropagation();
-        const snap = captureActiveTextareaSelection(e.currentTarget);
-        setSlashTrigger(null);
-        openCommandPaletteWithContext({ savedSelection: snap });
-        return;
-      }
-
-      // 0b. Direct `/` + Enter trigger whenever the character immediately before selectionStart is `/`
+      // Direct `/` + Enter trigger whenever the character immediately before selectionStart is `/`
       if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
         const ta = e.currentTarget;
         const caret = ta.selectionStart ?? 0;
@@ -522,6 +577,7 @@ export function useNoteCommands({
       if (!detail) return;
 
       const saved = detail.savedSelection;
+      const fallbackCursor = lastEditorCursorRef.current;
       const prepareEmbedInsert = (mode: EmbedPromptMode) => {
         if (saved) {
           const start = saved.triggerStart ?? saved.selectionStart;
@@ -530,6 +586,9 @@ export function useNoteCommands({
             replaceRangeInContent(start, end, '', 0, undefined, saved.scrollTop);
           }
           setPendingInsertRange({ start, end: start });
+        } else if (fallbackCursor) {
+          const pos = Math.max(0, Math.min(fallbackCursor.selectionStart, noteContent.length));
+          setPendingInsertRange({ start: pos, end: pos });
         } else {
           const ta = textareaRef.current;
           if (ta) {
@@ -555,18 +614,28 @@ export function useNoteCommands({
         case 'embed-note': {
           onPaletteModeChange?.('split');
           const ta = textareaRef.current;
-          const start = saved?.triggerStart ?? saved?.selectionStart ?? ta?.selectionStart ?? noteContent.length;
-          const end = saved?.triggerEnd ?? saved?.selectionEnd ?? start;
-          replaceRangeInContent(start, end, '![[', 0, undefined, saved?.scrollTop);
+          const start =
+            saved?.triggerStart ??
+            saved?.selectionStart ??
+            fallbackCursor?.selectionStart ??
+            ta?.selectionStart ??
+            noteContent.length;
+          const end = saved?.triggerEnd ?? saved?.selectionEnd ?? fallbackCursor?.selectionEnd ?? start;
+          replaceRangeInContent(start, end, '![[', 0, undefined, saved?.scrollTop ?? fallbackCursor?.scrollTop);
           setWikiTrigger({ startIndex: start, isEmbed: true, query: '' });
           setWikiIndex(0);
           break;
         }
         case 'insert-wikilink': {
           const ta = textareaRef.current;
-          const start = saved?.triggerStart ?? saved?.selectionStart ?? ta?.selectionStart ?? noteContent.length;
-          const end = saved?.triggerEnd ?? saved?.selectionEnd ?? start;
-          replaceRangeInContent(start, end, '[[', 0, undefined, saved?.scrollTop);
+          const start =
+            saved?.triggerStart ??
+            saved?.selectionStart ??
+            fallbackCursor?.selectionStart ??
+            ta?.selectionStart ??
+            noteContent.length;
+          const end = saved?.triggerEnd ?? saved?.selectionEnd ?? fallbackCursor?.selectionEnd ?? start;
+          replaceRangeInContent(start, end, '[[', 0, undefined, saved?.scrollTop ?? fallbackCursor?.scrollTop);
           setWikiTrigger({ startIndex: start, isEmbed: false, query: '' });
           setWikiIndex(0);
           break;
