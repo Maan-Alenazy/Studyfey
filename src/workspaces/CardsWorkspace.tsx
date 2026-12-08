@@ -12,6 +12,7 @@ import {
   Flame,
   ExternalLink,
   FileText,
+  FileSpreadsheet,
   Sliders,
   Upload,
   Download,
@@ -61,6 +62,15 @@ import {
   type FlashcardEditorResult,
 } from '../components/FlashcardEditorModal';
 import { CardsSettingsModal } from '../components/CardsSettingsModal';
+import {
+  CsvFlashcardImportModal,
+  type CsvImportConfirmSelection,
+} from '../components/CsvFlashcardImportModal';
+import {
+  importParsedFlashcardsIntoDeck,
+  parseCsvFlashcards,
+  type ParsedCardPair,
+} from '../utils/flashcardFileImporter';
 
 interface CardsWorkspaceProps {
   initialDeckId?: string;
@@ -125,7 +135,16 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
   const [studyFinished, setStudyFinished] = useState(false);
   const [previewClock, setPreviewClock] = useState<number>(() => Date.now());
 
+  // Direct NotebookLM / Anki CSV Flashcard Import state
+  const [csvImportDraft, setCsvImportDraft] = useState<{
+    fileName: string;
+    pairs: ParsedCardPair[];
+    skippedHeader: boolean;
+  } | null>(null);
+  const [isImportingCsv, setIsImportingCsv] = useState(false);
+
   const deckImportInputRef = useRef<HTMLInputElement | null>(null);
+  const csvImportInputRef = useRef<HTMLInputElement | null>(null);
   const lastHandledAutoStudyTokenRef = useRef<number>(0);
 
   useEffect(() => {
@@ -633,6 +652,75 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
     }
   };
 
+  const showWorkspaceToast = (message: string, durationMs = 4000) => {
+    setExportToast(message);
+    window.setTimeout(() => {
+      setExportToast((prev) => (prev === message ? null : prev));
+    }, durationMs);
+  };
+
+  const handleTriggerCsvImport = () => {
+    csvImportInputRef.current?.click();
+  };
+
+  const handleCsvFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const parsed = parseCsvFlashcards(text, file.name);
+      if (parsed.pairs.length === 0) {
+        showWorkspaceToast(
+          `No valid Front/Back rows found in "${file.name}". Expected two-column CSV.`,
+          4500
+        );
+        return;
+      }
+      setCsvImportDraft({
+        fileName: file.name,
+        pairs: parsed.pairs,
+        skippedHeader: parsed.skippedHeader,
+      });
+    } catch (err) {
+      showWorkspaceToast(
+        `Could not read "${file.name}": ${(err as Error).message}`,
+        4500
+      );
+    }
+  };
+
+  const handleConfirmCsvImport = async (selection: CsvImportConfirmSelection) => {
+    if (!csvImportDraft || isImportingCsv) return;
+    setIsImportingCsv(true);
+    try {
+      const summary = await importParsedFlashcardsIntoDeck({
+        pairs: csvImportDraft.pairs,
+        sourceFileName: csvImportDraft.fileName,
+        mode: selection.mode,
+        newDeckTitle: selection.newDeckTitle,
+        existingDeckId: selection.existingDeckId,
+        linkedNote: selection.linkedNote,
+      });
+      setCsvImportDraft(null);
+      await loadData();
+      const refreshedDeck = await db.decks.get(summary.deckId);
+      if (refreshedDeck) {
+        setSelectedDeck(refreshedDeck);
+        setIsStudying(false);
+      }
+      showWorkspaceToast(
+        `Imported ${summary.cardCount} ${summary.cardCount === 1 ? 'card' : 'cards'} into ${summary.deckTitle}`,
+        4500
+      );
+    } catch (err) {
+      showWorkspaceToast(`CSV import failed: ${(err as Error).message}`, 4500);
+    } finally {
+      setIsImportingCsv(false);
+    }
+  };
+
   return (
     <div className="flex h-full w-full bg-oled-bg text-oled-text overflow-hidden select-none relative">
       {exportToast && (
@@ -648,6 +736,16 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
         accept={IMPORT_FILE_ACCEPT}
         onChange={handleDeckImportChange}
         className="sr-only"
+      />
+
+      {/* Dedicated NotebookLM / Anki CSV Flashcards file picker */}
+      <input
+        ref={csvImportInputRef}
+        type="file"
+        accept=".csv,.txt"
+        onChange={(e) => void handleCsvFileInputChange(e)}
+        className="sr-only"
+        data-testid="csv_flashcard_file_input"
       />
 
       {/* Decks Left Sidebar (slide-over drawer on phones < 640px, docked on sm:+) */}
@@ -691,20 +789,30 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Quick Offline Deck Package / TSV / CSV Import Button */}
-        {onRequestImportFile && (
-          <div className="px-3 pt-3">
+        {/* Quick Offline Deck Package & Dedicated NotebookLM / Anki CSV Import Buttons */}
+        <div className="px-3 pt-3 space-y-2">
+          <button
+            type="button"
+            onClick={handleTriggerCsvImport}
+            data-testid="import_csv_flashcards_button"
+            className="w-full min-h-[42px] py-2 px-3 rounded-xl bg-emerald-500/15 border border-emerald-500/35 hover:bg-emerald-500/25 text-emerald-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition text-center"
+            title="Import two-column CSV/TXT flashcards from NotebookLM or Anki with FSRS scheduling"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 flex-shrink-0" />
+            <span className="truncate">Import CSV Flashcards (NotebookLM / Anki)</span>
+          </button>
+          {onRequestImportFile && (
             <button
               type="button"
               onClick={() => void handleTriggerDeckImport()}
-              className="w-full py-2 px-3 rounded-xl bg-accent-500/15 border border-accent-500/35 hover:bg-accent-500/25 text-accent-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+              className="w-full min-h-[40px] py-2 px-3 rounded-xl bg-accent-500/15 border border-accent-500/35 hover:bg-accent-500/25 text-accent-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
               title="Import offline deck package (.apkg / .colpkg), .tsv, .csv, .md, or .pdf into Flashcards"
             >
-              <Upload className="w-3.5 h-3.5" />
-              <span>Import Deck (.apkg / CSV)</span>
+              <Upload className="w-3.5 h-3.5 flex-shrink-0" />
+              <span>Import Deck (.apkg / TSV / PDF)</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
 
         {/* Create Deck Inline Form */}
         {isCreatingDeck && (
@@ -1134,6 +1242,16 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                   >
                     <Sliders className="w-3.5 h-3.5" />
                     <span>FSRS Settings</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleTriggerCsvImport}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 text-xs font-medium transition"
+                    title="Import CSV Flashcards (NotebookLM / Anki)"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Import CSV</span>
                   </button>
 
                   <button
@@ -1623,6 +1741,20 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
           </div>
         </div>
       )}
+
+      {/* NotebookLM / Anki CSV Flashcard Import Modal */}
+      <CsvFlashcardImportModal
+        isOpen={Boolean(csvImportDraft)}
+        fileName={csvImportDraft?.fileName || ''}
+        pairs={csvImportDraft?.pairs || []}
+        skippedHeader={Boolean(csvImportDraft?.skippedHeader)}
+        decks={decks}
+        notes={vaultNotes}
+        defaultDeckId={selectedDeck?.id}
+        isSubmitting={isImportingCsv}
+        onCancel={() => setCsvImportDraft(null)}
+        onConfirm={(selection) => void handleConfirmCsvImport(selection)}
+      />
     </div>
   );
 };

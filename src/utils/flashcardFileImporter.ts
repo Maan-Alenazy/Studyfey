@@ -12,9 +12,16 @@ import { createInitialFsrsState } from './fsrs';
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-interface ParsedCardPair {
+export interface ParsedCardPair {
   front: string;
   back: string;
+}
+
+export interface CsvParseResult {
+  pairs: ParsedCardPair[];
+  skippedHeader: boolean;
+  delimiter: string;
+  totalRows: number;
 }
 
 function readFileText(file: File): Promise<string> {
@@ -27,7 +34,50 @@ function readFileText(file: File): Promise<string> {
 }
 
 /**
- * RFC-4180 compliant delimited parser supporting quoted multi-line fields and escaped quotes.
+ * Strips Anki export directive lines (e.g. `#separator:comma`, `#html:true`, `#deck:Bio`)
+ * and extracts an explicit separator override if specified.
+ */
+function stripAnkiDirectives(text: string): {
+  cleaned: string;
+  explicitDelimiter: string | null;
+} {
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const lines = normalized.split('\n');
+  let explicitDelimiter: string | null = null;
+  let startIdx = 0;
+
+  while (startIdx < lines.length) {
+    const trimmed = lines[startIdx].trim();
+    if (!trimmed) {
+      startIdx++;
+      continue;
+    }
+    const sepMatch = trimmed.match(/^#separator\s*:\s*(.+)$/i);
+    if (sepMatch) {
+      const val = sepMatch[1].trim().toLowerCase();
+      if (val === 'tab' || val === '\\t') explicitDelimiter = '\t';
+      else if (val === 'comma' || val === ',') explicitDelimiter = ',';
+      else if (val === 'semicolon' || val === ';') explicitDelimiter = ';';
+      else if (val === 'pipe' || val === '|') explicitDelimiter = '|';
+      startIdx++;
+      continue;
+    }
+    if (/^#(html|notetype|deck|columns|tags\s*column)\s*:/i.test(trimmed)) {
+      startIdx++;
+      continue;
+    }
+    break;
+  }
+
+  return {
+    cleaned: lines.slice(startIdx).join('\n'),
+    explicitDelimiter,
+  };
+}
+
+/**
+ * RFC-4180 compliant delimited parser supporting quoted fields with commas,
+ * multi-line line breaks, escaped quotes (""), and optional leading space before quotes.
  */
 function parseDelimitedRecords(text: string, delimiter: string): string[][] {
   const rows: string[][] = [];
@@ -50,7 +100,8 @@ function parseDelimitedRecords(text: string, delimiter: string): string[][] {
       } else {
         cell += ch;
       }
-    } else if (ch === '"' && cell.length === 0) {
+    } else if (ch === '"' && cell.trim().length === 0) {
+      cell = '';
       inQuotes = true;
     } else if (ch === delimiter) {
       row.push(cell.trim());
@@ -82,12 +133,22 @@ function detectDelimiter(text: string, ext: string): string {
     .filter((l) => l.trim().length > 0 && !l.trim().startsWith('#'))
     .slice(0, 12);
 
-  const countChar = (ch: string) =>
-    sampleLines.reduce((sum, line) => sum + (line.split(ch).length - 1), 0);
+  // Count delimiters outside quoted spans so commas inside quoted answers don't skew detection
+  const countUnquoted = (ch: string) =>
+    sampleLines.reduce((sum, line) => {
+      let inQ = false;
+      let count = 0;
+      for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        if (c === '"') inQ = !inQ;
+        else if (!inQ && c === ch) count++;
+      }
+      return sum + count;
+    }, 0);
 
-  const tabs = countChar('\t');
-  const commas = countChar(',');
-  const semis = countChar(';');
+  const tabs = countUnquoted('\t');
+  const commas = countUnquoted(',');
+  const semis = countUnquoted(';');
 
   if (tabs >= sampleLines.length && tabs >= commas) return '\t';
   if (semis > commas && semis >= sampleLines.length) return ';';
@@ -96,8 +157,8 @@ function detectDelimiter(text: string, ext: string): string {
 
 function isLikelyHeaderRow(row: string[]): { isHeader: boolean; frontIdx: number; backIdx: number } {
   const lower = row.map((c) => c.toLowerCase().trim());
-  const frontLabels = ['front', 'question', 'prompt', 'term', 'word', 'q', 'cue', 'concept'];
-  const backLabels = ['back', 'answer', 'definition', 'explanation', 'meaning', 'a', 'response', 'translation'];
+  const frontLabels = ['front', 'question', 'prompt', 'term', 'word', 'q', 'cue', 'concept', 'card front'];
+  const backLabels = ['back', 'answer', 'definition', 'explanation', 'meaning', 'a', 'response', 'translation', 'card back'];
 
   const frontIdx = lower.findIndex((c) => frontLabels.includes(c));
   const backIdx = lower.findIndex((c) => backLabels.includes(c));
@@ -115,10 +176,19 @@ function isLikelyHeaderRow(row: string[]): { isHeader: boolean; frontIdx: number
   return { isHeader: false, frontIdx: 0, backIdx: 1 };
 }
 
-function parseDelimitedCards(text: string, ext: string): ParsedCardPair[] {
-  const delimiter = detectDelimiter(text, ext);
-  const rows = parseDelimitedRecords(text, delimiter);
-  if (rows.length === 0) return [];
+/**
+ * Parses NotebookLM / Anki CSV (or TSV / TXT delimited) flashcard text into Front/Back pairs.
+ * Handles quoted fields with commas/newlines, escaped quotes, UTF-8 BOM, Anki `#separator:` lines,
+ * and automatically skips header rows like `Front,Back` or `Question,Answer`.
+ */
+export function parseCsvFlashcards(text: string, filename = 'cards.csv'): CsvParseResult {
+  const ext = (filename.split('.').pop() || 'csv').toLowerCase();
+  const { cleaned, explicitDelimiter } = stripAnkiDirectives(text);
+  const delimiter = explicitDelimiter ?? detectDelimiter(cleaned, ext);
+  const rows = parseDelimitedRecords(cleaned, delimiter);
+  if (rows.length === 0) {
+    return { pairs: [], skippedHeader: false, delimiter, totalRows: 0 };
+  }
 
   const headerCheck = isLikelyHeaderRow(rows[0]);
   const dataRows = headerCheck.isHeader ? rows.slice(1) : rows;
@@ -131,7 +201,24 @@ function parseDelimitedCards(text: string, ext: string): ParsedCardPair[] {
       pairs.push({ front, back });
     }
   }
-  return pairs;
+
+  return {
+    pairs,
+    skippedHeader: headerCheck.isHeader,
+    delimiter,
+    totalRows: dataRows.length,
+  };
+}
+
+function parseDelimitedCards(text: string, ext: string): ParsedCardPair[] {
+  return parseCsvFlashcards(text, `import.${ext || 'csv'}`).pairs;
+}
+
+export function deriveDeckTitleFromFilename(filename: string): string {
+  const leaf = (filename || '').split(/[\\/]/).pop() || '';
+  const withoutExt = leaf.replace(/\.(csv|tsv|txt|apkg|colpkg|json|md|pdf|epub)$/i, '');
+  const cleaned = withoutExt.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned || 'Imported CSV Deck';
 }
 
 function parseMarkdownOrTextCards(text: string): ParsedCardPair[] {
@@ -469,4 +556,128 @@ export async function importFileIntoFlashcards(file: File): Promise<FlashcardImp
     sourceFileName: file.name,
     usedAi,
   };
+}
+
+export interface CsvImportTargetOptions {
+  pairs: ParsedCardPair[];
+  sourceFileName: string;
+  mode: 'new' | 'existing-deck' | 'note';
+  newDeckTitle?: string;
+  existingDeckId?: string;
+  linkedNote?: { id: string; title: string } | null;
+}
+
+/**
+ * Persists parsed CSV/TXT flashcards into a new deck, an existing deck, or a deck linked to an existing note,
+ * initializing every card with fresh FSRS spaced-repetition scheduling so it is immediately ready to study.
+ */
+export async function importParsedFlashcardsIntoDeck(
+  options: CsvImportTargetOptions
+): Promise<FlashcardImportSummary> {
+  const { pairs, sourceFileName, mode, newDeckTitle, existingDeckId, linkedNote } = options;
+  if (!pairs || pairs.length === 0) {
+    throw new Error(`No Front/Back card pairs were detected in "${sourceFileName}".`);
+  }
+
+  const now = Date.now();
+  let targetDeckId = '';
+  let targetDeckTitle = '';
+  let deckToCreate: Deck | null = null;
+
+  if (mode === 'existing-deck' && existingDeckId) {
+    const existing = await db.decks.get(existingDeckId);
+    if (!existing) {
+      throw new Error('The selected target deck could not be found.');
+    }
+    targetDeckId = existing.id;
+    targetDeckTitle = existing.title;
+  } else if (mode === 'note' && linkedNote) {
+    const cleanNoteTitle = (linkedNote.title || '').trim() || deriveDeckTitleFromFilename(sourceFileName);
+    const allDecks = await db.decks.toArray();
+    const matchingDeck = allDecks.find(
+      (d) => d.title.trim().toLowerCase() === cleanNoteTitle.toLowerCase()
+    );
+    if (matchingDeck) {
+      targetDeckId = matchingDeck.id;
+      targetDeckTitle = matchingDeck.title;
+    } else {
+      targetDeckId = `deck-csv-${now}-${Math.random().toString(36).slice(2, 6)}`;
+      targetDeckTitle = cleanNoteTitle;
+      deckToCreate = {
+        id: targetDeckId,
+        title: targetDeckTitle,
+        description: `Imported from ${sourceFileName} · Linked to ${cleanNoteTitle}`,
+        createdAt: now,
+      };
+    }
+  } else {
+    targetDeckTitle = (newDeckTitle || '').trim() || deriveDeckTitleFromFilename(sourceFileName);
+    targetDeckId = `deck-csv-${now}-${Math.random().toString(36).slice(2, 6)}`;
+    deckToCreate = {
+      id: targetDeckId,
+      title: targetDeckTitle,
+      description: `Imported from ${sourceFileName} (FSRS scheduled)`,
+      createdAt: now,
+    };
+  }
+
+  const newCards: Flashcard[] = pairs.map((pair, idx) => ({
+    id: `card-csv-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    deckId: targetDeckId,
+    front: pair.front,
+    back: pair.back,
+    sourceRef:
+      mode === 'note' && linkedNote
+        ? {
+            noteId: linkedNote.id,
+            noteTitle: linkedNote.title || targetDeckTitle,
+            kind: 'markdown',
+            excerpt: pair.front.slice(0, 120),
+          }
+        : undefined,
+    fsrs: createInitialFsrsState(now),
+    interval: 0,
+    repetition: 0,
+    efactor: 2.5,
+    dueDate: now,
+  }));
+
+  await db.transaction('rw', [db.decks, db.cards], async () => {
+    if (deckToCreate) {
+      await db.decks.add(deckToCreate);
+    }
+    await db.cards.bulkAdd(newCards);
+  });
+
+  return {
+    deckId: targetDeckId,
+    deckTitle: targetDeckTitle,
+    deckCount: deckToCreate ? 1 : 0,
+    cardCount: newCards.length,
+    mediaCount: 0,
+    sourceFileName,
+    usedAi: false,
+  };
+}
+
+/**
+ * Direct CSV/TXT text importer used by Android "Open with" / Share intents and Capacitor `appUrlOpen`.
+ * Uses the exact same RFC-4180 parser and creates a new FSRS-scheduled deck named after the file.
+ */
+export async function importCsvTextIntoFlashcards(
+  csvText: string,
+  filename: string
+): Promise<FlashcardImportSummary> {
+  const parsed = parseCsvFlashcards(csvText, filename);
+  if (parsed.pairs.length === 0) {
+    throw new Error(
+      `No Front/Back card pairs were detected in "${filename}". Expected two-column CSV rows (Front, Back).`
+    );
+  }
+  return importParsedFlashcardsIntoDeck({
+    pairs: parsed.pairs,
+    sourceFileName: filename,
+    mode: 'new',
+    newDeckTitle: deriveDeckTitleFromFilename(filename),
+  });
 }

@@ -393,8 +393,62 @@ export function useNoteCommands({
 
   const handleEditorChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      let nextVal = e.target.value;
-      let caret = e.target.selectionStart ?? nextVal.length;
+      const ta = e.target;
+      let nextVal = ta.value;
+      let caret = ta.selectionStart ?? nextVal.length;
+      const nativeInput = e.nativeEvent as InputEvent | undefined;
+      const inputType = nativeInput?.inputType || '';
+
+      // Touch-friendly double-slash (`//`) trigger for Android/tablet virtual keyboards:
+      // Removes `//` immediately and opens CommandPaletteModal right at the caret without disturbing scroll.
+      // Ignores pastes, drops, deletions, and URL protocols like `https://` or `http://`.
+      const isPasteOrDrop =
+        inputType === 'insertFromPaste' ||
+        inputType === 'insertFromDrop' ||
+        inputType === 'insertFromYank';
+      const isDeletion =
+        inputType.startsWith('delete') || nextVal.length < noteContent.length;
+      if (
+        !isPasteOrDrop &&
+        !isDeletion &&
+        caret >= 2 &&
+        nextVal.slice(caret - 2, caret) === '//'
+      ) {
+        const charBefore = caret >= 3 ? nextVal[caret - 3] : '';
+        if (charBefore !== ':' && charBefore !== '/') {
+          const cleanedVal = nextVal.slice(0, caret - 2) + nextVal.slice(caret);
+          const newCaret = caret - 2;
+          const prevScrollTop = ta.scrollTop;
+          setNoteContent(cleanedVal);
+          lastEditorCursorRef.current = {
+            selectionStart: newCaret,
+            selectionEnd: newCaret,
+            scrollTop: prevScrollTop,
+          };
+          setSlashTrigger(null);
+          setWikiTrigger(null);
+          window.setTimeout(() => {
+            const el = textareaRef.current;
+            if (!el) return;
+            try {
+              el.setSelectionRange(newCaret, newCaret);
+              el.scrollTop = prevScrollTop;
+            } catch {
+              // ignore if textarea detached
+            }
+          }, 0);
+          openCommandPaletteWithContext({
+            savedSelection: {
+              textarea: ta,
+              restoreElement: ta,
+              selectionStart: newCaret,
+              selectionEnd: newCaret,
+              scrollTop: prevScrollTop,
+            },
+          });
+          return;
+        }
+      }
 
       // Instant Markdown auto-shortcuts on Space at line start:
       // `[] ` -> `- [ ] `
@@ -446,12 +500,12 @@ export function useNoteCommands({
       setNoteContent(nextVal);
       lastEditorCursorRef.current = {
         selectionStart: caret,
-        selectionEnd: e.target.selectionEnd ?? caret,
-        scrollTop: e.target.scrollTop,
+        selectionEnd: ta.selectionEnd ?? caret,
+        scrollTop: ta.scrollTop,
       };
       detectTriggers(nextVal, caret);
     },
-    [detectTriggers, setNoteContent, textareaRef]
+    [detectTriggers, noteContent.length, setNoteContent, textareaRef]
   );
 
   const handleEditorKeyDown = useCallback(

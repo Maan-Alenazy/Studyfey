@@ -141,13 +141,13 @@ function splitNoteIntoPages(content: string): string[] {
 }
 
 function isDefaultNoteTitle(title: string): boolean {
-  const normalized = (title || '').trim().toLowerCase();
+  const normalized = (title || '').trim().replace(/\s+/g, ' ').toLowerCase();
   return normalized === '' || normalized === 'untitled note' || normalized === 'untitled';
 }
 
 function extractFirstH1Heading(markdown: string): string | null {
   if (!markdown) return null;
-  const lines = markdown.split('\n');
+  const lines = markdown.split(/\r?\n/);
   let inFence = false;
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -159,7 +159,9 @@ function extractFirstH1Heading(markdown: string): string | null {
     const match = rawLine.match(/^\s*#\s+(.+?)\s*#*$/);
     if (match && match[1]) {
       const heading = match[1].trim();
-      if (heading) return heading;
+      if (heading && !isDefaultNoteTitle(heading)) {
+        return heading;
+      }
     }
   }
   return null;
@@ -638,7 +640,11 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
       return;
     }
 
+    let flushed = false;
     const persistNote = async () => {
+      if (flushed) return;
+      flushed = true;
+      pendingPersistRef.current = null;
       try {
         const latest = await db.notes.get(selectedNote.id);
         const updated: NoteType = {
@@ -661,6 +667,12 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
       }
     };
 
+    const flushNow = () => {
+      clearTimeout(timer);
+      void persistNote();
+    };
+    pendingPersistRef.current = flushNow;
+
     const timer = setTimeout(() => {
       void persistNote();
     }, 350);
@@ -678,6 +690,14 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     pageBackground,
     selectedNote,
   ]);
+
+  // Flush any pending auto-save (including auto-synced H1 titles) when leaving the Notes workspace (e.g. to Mind Graph)
+  useEffect(() => {
+    return () => {
+      pendingPersistRef.current?.();
+      pendingPersistRef.current = null;
+    };
+  }, []);
 
   // Create folder
   const handleCreateFolder = async () => {
@@ -1830,7 +1850,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                   openCommandPaletteWithContext({ savedSelection: snap });
                 }}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-brand-500/15 hover:bg-brand-500/25 text-brand-300 font-semibold"
-                title="Open Floating Command Palette (/ + Enter, Ctrl+/, or Ctrl+P)"
+                title="Open Floating Command Palette (//, / + Enter, Ctrl+/, or Ctrl+P)"
               >
                 <Slash className="w-3 h-3" />
                 <span>Commands</span>

@@ -710,9 +710,10 @@ class MainActivity : ComponentActivity() {
                     mimeTypes.add("text/plain")
                     mimeTypes.add("application/octet-stream")
                 }
-                token == ".csv" || token == "text/csv" -> {
+                token == ".csv" || token == "text/csv" || token == "text/comma-separated-values" || token == "application/csv" -> {
                     mimeTypes.add("text/csv")
                     mimeTypes.add("text/comma-separated-values")
+                    mimeTypes.add("application/csv")
                     mimeTypes.add("text/plain")
                     mimeTypes.add("application/octet-stream")
                 }
@@ -770,7 +771,17 @@ class MainActivity : ComponentActivity() {
         val storedFileName = "${id}_${sanitizedLeaf}"
         val destFile = File(incomingDir, storedFileName)
 
-        contentResolver.openInputStream(uri)?.use { input ->
+        val inputStream = try {
+            contentResolver.openInputStream(uri)
+        } catch (_: Exception) {
+            null
+        } ?: if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            FileInputStream(File(uri.path!!))
+        } else {
+            null
+        }
+
+        inputStream?.use { input ->
             FileOutputStream(destFile).use { output ->
                 input.copyTo(output, bufferSize = 64 * 1024)
             }
@@ -936,7 +947,7 @@ class MainActivity : ComponentActivity() {
             "text/plain" -> ".txt"
             "text/html" -> ".html"
             "application/json" -> ".json"
-            "text/csv", "text/comma-separated-values" -> ".csv"
+            "text/csv", "text/comma-separated-values", "application/csv" -> ".csv"
             "text/tab-separated-values" -> ".tsv"
             "image/png" -> ".png"
             "image/jpeg" -> ".jpg"

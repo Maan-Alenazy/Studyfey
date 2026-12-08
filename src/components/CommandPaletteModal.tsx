@@ -894,7 +894,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         {/* Compact Desktop Footer Hints */}
         <div className="hidden sm:flex items-center justify-between px-4 py-2 border-t border-oled-border bg-oled-card/40 text-[10px] text-oled-muted flex-shrink-0">
           <span>↑↓ Navigate · Enter Insert · Esc Return to cursor</span>
-          <span className="font-mono">Ctrl+/ · Ctrl+P · / + Enter</span>
+          <span className="font-mono">// · Ctrl+/ · Ctrl+P · / + Enter</span>
         </div>
       </div>
     </div>

@@ -81,6 +81,11 @@ import {
   openNativeFilePicker,
   type IncomingNativeFileMeta,
 } from './utils/nativeBridge';
+import { importCsvTextIntoFlashcards } from './utils/flashcardFileImporter';
+import {
+  isCsvLikeUriOrName,
+  registerCapacitorIncomingCsvListener,
+} from './utils/incomingCsvHandler';
 import {
   maybeRunScheduledAutoBackup,
   VAULT_RESTORED_EVENT,
@@ -669,13 +674,51 @@ export const App: React.FC = () => {
     };
   }, [bootState]);
 
+  const handleIncomingCsvDeckReady = useCallback(
+    (summary: FlashcardImportSummary) => {
+      setAttachmentRefreshTick((t) => t + 1);
+      setTargetDeckId(summary.deckId);
+      setCurrentTab('cards');
+      window.location.hash = '#/cards';
+      setFlashcardImportSummary(summary);
+      showIncomingToast(
+        `Imported ${summary.cardCount} ${summary.cardCount === 1 ? 'card' : 'cards'} into ${summary.deckTitle}`,
+        'success',
+        {
+          label: 'Study Deck Now',
+          onClick: () => {
+            setTargetDeckId(summary.deckId);
+            setAutoStartStudyToken(Date.now());
+            setCurrentTab('cards');
+            window.location.hash = '#/cards';
+            setFlashcardImportSummary(null);
+          },
+        }
+      );
+    },
+    [showIncomingToast]
+  );
+
   // Process incoming files opened via Android "Open with StudyFey" or "Share to StudyFey"
   useEffect(() => {
+    if (bootState !== 'ready') return;
+
     const processIncomingMeta = async (meta: IncomingNativeFileMeta) => {
       if (!meta || !meta.id || processedIncomingIdsRef.current.has(meta.id)) return;
       processedIncomingIdsRef.current.add(meta.id);
       try {
         const file = await fetchIncomingNativeFile(meta);
+        if (isCsvLikeUriOrName(meta.name || file.name, meta.mimeType || file.type)) {
+          setIsAutoImportingFlashcards(file.name);
+          try {
+            const csvText = await file.text();
+            const summary = await importCsvTextIntoFlashcards(csvText, file.name);
+            handleIncomingCsvDeckReady(summary);
+          } finally {
+            setIsAutoImportingFlashcards(null);
+          }
+          return;
+        }
         await handleRequestImportFile(file, { defaultDestination: 'notes' });
       } catch (err) {
         showIncomingToast(
@@ -713,10 +756,16 @@ export const App: React.FC = () => {
       }
     }
 
+    const unsubscribeCapacitorCsv = registerCapacitorIncomingCsvListener({
+      onImported: handleIncomingCsvDeckReady,
+      onError: (message) => showIncomingToast(message, 'error'),
+    });
+
     return () => {
       window.removeEventListener('studyfey-incoming-file', handleIncomingEvent);
+      unsubscribeCapacitorCsv();
     };
-  }, [handleRequestImportFile, showIncomingToast]);
+  }, [bootState, handleIncomingCsvDeckReady, handleRequestImportFile, showIncomingToast]);
 
   // Sync theme to document element
   useEffect(() => {
