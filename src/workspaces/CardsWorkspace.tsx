@@ -1642,7 +1642,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                                 <span>Diagram</span>
                               </span>
                             )}
-                            {card.frontAudioId && (
+                            {(card.frontAudioId || card.front.includes('[[audio:')) && (
                               <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300">
                                 <Volume2 className="w-2.5 h-2.5" />
                                 <span>Audio</span>
@@ -1679,7 +1679,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                                 <span>Diagram</span>
                               </span>
                             )}
-                            {card.backAudioId && (
+                            {(card.backAudioId || card.back.includes('[[audio:')) && (
                               <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300">
                                 <Volume2 className="w-2.5 h-2.5" />
                                 <span>Audio</span>
