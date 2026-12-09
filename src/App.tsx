@@ -67,9 +67,8 @@ import {
   toggleAppFullscreen,
 } from './utils/fullscreen';
 import {
-  classifyUniversalFile,
+  detectAndNormalizeStudyFile,
   importUniversalFile,
-  isUniversalSupportedFile,
   UNIVERSAL_IMPORT_ACCEPT,
 } from './utils/universalImporter';
 import {
@@ -83,11 +82,7 @@ import {
 import { importAnkiApkgFile } from './utils/apkgImporter';
 import { importCsvTextIntoFlashcards } from './utils/flashcardFileImporter';
 import { registerFsrsNotificationTapListener } from './utils/fsrsNotifications';
-import {
-  isApkgLikeUriOrName,
-  isCsvLikeUriOrName,
-  registerCapacitorIncomingCsvListener,
-} from './utils/incomingCsvHandler';
+import { registerCapacitorIncomingCsvListener } from './utils/incomingCsvHandler';
 import {
   maybeRunScheduledAutoBackup,
   VAULT_RESTORED_EVENT,
@@ -305,18 +300,20 @@ export const App: React.FC = () => {
 
   const handleRequestImportFile = useCallback(
     async (
-      file: File,
+      rawFile: File,
       context?: { folderId?: string | null; defaultDestination?: 'notes' | 'books' | 'flashcards' }
     ) => {
-      if (!isUniversalSupportedFile(file)) {
+      const detected = await detectAndNormalizeStudyFile(rawFile);
+      const file = detected.file;
+      const category = detected.category;
+
+      if (category === 'unsupported') {
         showIncomingToast(
           `Unsupported file "${file.name}". Supported: .fey, .apkg, .md, .txt, .csv, .pdf, .epub, .docx, .pptx, .xlsx, images, and audio.`,
           'error'
         );
         return;
       }
-
-      const category = classifyUniversalFile(file.name, file.type);
 
       // Direct one-step imports: .fey, .docx, images, audio
       if (
@@ -735,8 +732,15 @@ export const App: React.FC = () => {
       if (!meta || !meta.id || processedIncomingIdsRef.current.has(meta.id)) return;
       processedIncomingIdsRef.current.add(meta.id);
       try {
-        const file = await fetchIncomingNativeFile(meta);
-        if (isApkgLikeUriOrName(meta.name || file.name, meta.mimeType || file.type)) {
+        const rawFile = await fetchIncomingNativeFile(meta);
+        const detected = await detectAndNormalizeStudyFile(rawFile, {
+          displayName: meta.displayName || meta.name,
+          mimeType: meta.mimeType,
+          uri: meta.uri,
+        });
+        const file = detected.file;
+
+        if (detected.detectedExt === 'apkg' || detected.detectedExt === 'colpkg') {
           setIsAutoImportingFlashcards(file.name);
           try {
             const summary = await importAnkiApkgFile(file);
@@ -746,7 +750,7 @@ export const App: React.FC = () => {
           }
           return;
         }
-        if (isCsvLikeUriOrName(meta.name || file.name, meta.mimeType || file.type)) {
+        if (detected.detectedExt === 'csv') {
           setIsAutoImportingFlashcards(file.name);
           try {
             const csvText = await file.text();
@@ -760,7 +764,7 @@ export const App: React.FC = () => {
         await handleRequestImportFile(file);
       } catch (err) {
         showIncomingToast(
-          `Could not import "${meta.name}": ${(err as Error).message}`,
+          `Could not import "${meta.displayName || meta.name}": ${(err as Error).message}`,
           'error'
         );
       } finally {
@@ -775,6 +779,7 @@ export const App: React.FC = () => {
       }
     };
 
+    window.addEventListener('studyfey-open-file', handleIncomingEvent);
     window.addEventListener('studyfey-incoming-file', handleIncomingEvent);
 
     const unsubscribeNotifTap = registerFsrsNotificationTapListener(({ deckId, cardId }) => {
@@ -805,10 +810,14 @@ export const App: React.FC = () => {
 
     const unsubscribeCapacitorCsv = registerCapacitorIncomingCsvListener({
       onImported: handleIncomingCsvDeckReady,
+      onIncomingFile: async (file) => {
+        await handleRequestImportFile(file);
+      },
       onError: (message) => showIncomingToast(message, 'error'),
     });
 
     return () => {
+      window.removeEventListener('studyfey-open-file', handleIncomingEvent);
       window.removeEventListener('studyfey-incoming-file', handleIncomingEvent);
       unsubscribeNotifTap();
       unsubscribeCapacitorCsv();

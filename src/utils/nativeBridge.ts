@@ -1,6 +1,8 @@
 export interface IncomingNativeFileMeta {
   id: string;
   name: string;
+  displayName?: string;
+  uri?: string;
   mimeType: string;
   size: number;
   url: string;

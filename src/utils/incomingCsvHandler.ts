@@ -5,6 +5,10 @@ import {
   deriveDeckTitleFromFilename,
   importCsvTextIntoFlashcards,
 } from './flashcardFileImporter';
+import {
+  detectAndNormalizeStudyFile,
+  type DetectedStudyFile,
+} from './universalImporter';
 
 interface CapacitorAppLaunchUrl {
   url?: string;
@@ -220,13 +224,15 @@ async function readBinaryFileFromCapacitorUri(
 
 export interface IncomingCsvImportCallbacks {
   onImported: (summary: FlashcardImportSummary) => void;
+  onIncomingFile?: (file: File, detected: DetectedStudyFile) => Promise<void> | void;
   onError: (message: string) => void;
 }
 
 /**
  * Subscribes to Capacitor `App.appUrlOpen`, cold-start `App.getLaunchUrl()`, and `SendIntent`
- * events so StudyFey handles incoming `.csv` and `.apkg`/`.colpkg` `content://` and `file://`
- * URIs seamlessly on Capacitor Android builds as well as StudyFey's native Kotlin WebView bridge.
+ * events so StudyFey handles ANY incoming `content://` or `file://` URI (even extensionless
+ * Samsung My Files URIs) by reading raw bytes via Capacitor Filesystem and running magic-byte
+ * + ZIP-entry + JSON/CSV/Markdown auto-detection.
  */
 export function registerCapacitorIncomingCsvListener(
   callbacks: IncomingCsvImportCallbacks
@@ -242,29 +248,60 @@ export function registerCapacitorIncomingCsvListener(
     if (!uri || disposed) return;
     if (!uri.startsWith('content://') && !uri.startsWith('file://')) return;
 
-    const isApkg = isApkgLikeUriOrName(uri, mimeType) || isApkgLikeUriOrName(titleHint || '', mimeType);
-    const isCsv = !isApkg && (isCsvLikeUriOrName(uri, mimeType) || isCsvLikeUriOrName(titleHint || '', mimeType));
-    if (!isApkg && !isCsv) return;
-
     const dedupeKey = `${uri}|${titleHint || ''}`;
     if (handledUris.has(dedupeKey)) return;
     handledUris.add(dedupeKey);
 
-    const filename = extractFilenameFromUri(uri, titleHint, isApkg ? '.apkg' : '.csv');
+    const rawName = (titleHint || '').trim() || extractFilenameFromUri(uri, undefined, '.csv').replace(/\.csv$/i, '') || 'imported_file';
     try {
-      const summary = isApkg
-        ? await importAnkiApkgFile(
-            await readBinaryFileFromCapacitorUri(uri, filename, 'application/apkg')
-          )
-        : await importCsvTextIntoFlashcards(await readTextFromCapacitorUri(uri), filename);
-      if (!disposed) {
-        callbacks.onImported(summary);
+      const rawFile = await readBinaryFileFromCapacitorUri(
+        uri,
+        rawName,
+        mimeType || 'application/octet-stream'
+      );
+      const detected = await detectAndNormalizeStudyFile(rawFile, {
+        displayName: titleHint || rawName,
+        mimeType,
+        uri,
+      });
+
+      if (disposed) return;
+
+      if (detected.detectedExt === 'apkg' || detected.detectedExt === 'colpkg') {
+        const summary = await importAnkiApkgFile(detected.file);
+        if (!disposed) {
+          callbacks.onImported(summary);
+        }
+        return;
+      }
+
+      if (detected.detectedExt === 'csv') {
+        const csvText = await detected.file.text();
+        const summary = await importCsvTextIntoFlashcards(csvText, detected.file.name);
+        if (!disposed) {
+          callbacks.onImported(summary);
+        }
+        return;
+      }
+
+      if (callbacks.onIncomingFile) {
+        await callbacks.onIncomingFile(detected.file, detected);
+        return;
+      }
+
+      // Fallback when only CSV/APKG callback was wired
+      if (isCsvLikeUriOrName(detected.file.name, detected.mimeType)) {
+        const summary = await importCsvTextIntoFlashcards(
+          await readTextFromCapacitorUri(uri),
+          detected.file.name
+        );
+        if (!disposed) callbacks.onImported(summary);
       }
     } catch (err) {
       if (!disposed) {
-        const deckGuess = deriveDeckTitleFromFilename(filename);
+        const label = deriveDeckTitleFromFilename(rawName);
         callbacks.onError(
-          `Could not import "${deckGuess}": ${err instanceof Error ? err.message : String(err)}`
+          `Could not import "${label}": ${err instanceof Error ? err.message : String(err)}`
         );
       }
     }

@@ -5,7 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build && rm -rf app/src/main/assets/dist && mkdir -p app/src/main/assets && cp -r dist app/src/main/assets/",
+    "patch:manifest": "node scripts/patch-manifest.js",
+    "cap:sync": "npx cap sync android && node scripts/patch-manifest.js",
+    "postcap:sync": "node scripts/patch-manifest.js",
+    "build": "tsc && vite build && rm -rf app/src/main/assets/dist && mkdir -p app/src/main/assets && cp -r dist app/src/main/assets/ && node scripts/patch-manifest.js",
     "preview": "vite preview"
   },
   "dependencies": {

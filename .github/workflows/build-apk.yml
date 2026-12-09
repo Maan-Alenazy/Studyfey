@@ -61,6 +61,9 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Patch AndroidManifest Open-With Filters
+        run: node scripts/patch-manifest.js
+
       - name: Compile APK with Auto-Incremented versionCode
         env:
           RUN_NUM: ${{ github.run_number }}

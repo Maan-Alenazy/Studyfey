@@ -144,6 +144,405 @@ export function isUniversalSupportedFile(file: File): boolean {
   return classifyUniversalFile(file.name, file.type) !== 'unsupported';
 }
 
+export interface DetectedStudyFile {
+  file: File;
+  detectedExt: string;
+  category: UniversalFileCategory;
+  mimeType: string;
+  detectedBy: 'magic-bytes' | 'zip-entries' | 'json-vault' | 'extension' | 'text-heuristic' | 'unknown';
+}
+
+const EXT_TO_MIME: Record<string, string> = {
+  apkg: 'application/apkg',
+  colpkg: 'application/apkg',
+  fey: 'application/json',
+  pdf: 'application/pdf',
+  epub: 'application/epub+zip',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xls: 'application/vnd.ms-excel',
+  csv: 'text/csv',
+  tsv: 'text/tab-separated-values',
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+  txt: 'text/plain',
+  json: 'application/json',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  aac: 'audio/aac',
+};
+
+function bytesStartWith(bytes: Uint8Array, sig: number[], offset = 0): boolean {
+  if (bytes.length < offset + sig.length) return false;
+  for (let i = 0; i < sig.length; i++) {
+    if (bytes[offset + i] !== sig[i]) return false;
+  }
+  return true;
+}
+
+function bytesContainAscii(bytes: Uint8Array, ascii: string, maxSearchOffset = 1024): boolean {
+  const limit = Math.min(bytes.length - ascii.length, maxSearchOffset);
+  if (limit < 0) return false;
+  for (let i = 0; i <= limit; i++) {
+    let matched = true;
+    for (let j = 0; j < ascii.length; j++) {
+      if (bytes[i + j] !== ascii.charCodeAt(j)) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+function isStudyFeyVaultJsonObject(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.format === 'studyfey.vault.snapshot' && obj.data && typeof obj.data === 'object') {
+    return true;
+  }
+  if (obj.kind === 'notebook' && obj.notebook && typeof obj.notebook === 'object') {
+    return true;
+  }
+  if (
+    Array.isArray(obj.notes) ||
+    Array.isArray(obj.cards) ||
+    Array.isArray(obj.books) ||
+    Array.isArray(obj.strokes) ||
+    Array.isArray(obj.decks)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function countDelimitedFields(line: string, delimiter: string): number {
+  let count = 1;
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes && ch === delimiter) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function looksLikeCsvText(text: string): boolean {
+  const lines = text
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+    .slice(0, 20);
+  if (lines.length < 2) return false;
+  // Markdown headings or bullet lists are not CSV
+  if (/^#{1,6}\s/.test(lines[0]) || /^[-*+]\s/.test(lines[0])) return false;
+
+  const firstLower = lines[0].toLowerCase().replace(/["'\s]/g, '');
+  if (
+    firstLower === 'front,back' ||
+    firstLower === 'question,answer' ||
+    firstLower === 'term,definition' ||
+    firstLower === 'prompt,response' ||
+    firstLower === 'q,a' ||
+    firstLower.startsWith('front,back,') ||
+    firstLower.startsWith('question,answer,')
+  ) {
+    return true;
+  }
+
+  const counts = lines.map((line) => countDelimitedFields(line, ','));
+  const multiColLines = counts.filter((c) => c >= 2).length;
+  if (multiColLines < Math.max(2, Math.ceil(lines.length * 0.65))) return false;
+  const baseCols = counts[0];
+  if (baseCols < 2) return false;
+  const consistentLines = counts.filter((c) => c === baseCols).length;
+  return consistentLines >= Math.ceil(lines.length * 0.6);
+}
+
+function looksLikeTsvText(text: string): boolean {
+  const lines = text
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+    .slice(0, 20);
+  if (lines.length < 2) return false;
+  const tabLines = lines.filter((line) => line.includes('\t')).length;
+  return tabLines >= Math.max(2, Math.ceil(lines.length * 0.65));
+}
+
+function buildNormalizedFilename(
+  rawName: string,
+  detectedExt: string,
+  displayNameHint?: string
+): string {
+  const preferred = (displayNameHint || rawName || 'imported_file').trim() || 'imported_file';
+  if (!detectedExt) return preferred;
+  const cleanExt = detectedExt.replace(/^\./, '').toLowerCase();
+  const currentExt = getFileExtension(preferred);
+  if (currentExt === cleanExt) return preferred;
+  if (
+    (cleanExt === 'apkg' && currentExt === 'colpkg') ||
+    (cleanExt === 'jpg' && currentExt === 'jpeg') ||
+    (cleanExt === 'md' && currentExt === 'markdown')
+  ) {
+    return preferred;
+  }
+  const stripped =
+    currentExt === 'bin' || currentExt === 'tmp' || currentExt === 'zip' || currentExt === 'octet-stream'
+      ? preferred.replace(/\.[^/.]+$/, '')
+      : preferred;
+  return `${stripped || 'imported_file'}.${cleanExt}`;
+}
+
+async function detectZipSubformat(
+  buffer: ArrayBuffer
+): Promise<{ ext: string; category: UniversalFileCategory; mimeType: string } | null> {
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    const entryNames = Object.keys(zip.files);
+    const lowerNames = entryNames.map((n) => n.toLowerCase());
+
+    // 1. Anki deck (.apkg / .colpkg)
+    const hasAnkiDb = lowerNames.some(
+      (n) =>
+        n === 'collection.anki2' ||
+        n === 'collection.anki21' ||
+        n === 'collection.anki21b' ||
+        n.endsWith('/collection.anki2') ||
+        n.endsWith('/collection.anki21') ||
+        n.endsWith('/collection.anki21b')
+    );
+    if (hasAnkiDb) {
+      return { ext: 'apkg', category: 'flashcards', mimeType: EXT_TO_MIME.apkg };
+    }
+
+    // 2. EPUB (`mimetype` === 'application/epub+zip' or `META-INF/container.xml`)
+    const mimetypeEntry = zip.file('mimetype') || zip.file(/^mimetype$/i)[0];
+    if (mimetypeEntry) {
+      try {
+        const mimeText = (await mimetypeEntry.async('text')).trim().toLowerCase();
+        if (mimeText === 'application/epub+zip') {
+          return { ext: 'epub', category: 'book', mimeType: EXT_TO_MIME.epub };
+        }
+      } catch {
+        // continue checking entries
+      }
+    }
+
+    const hasContentTypes = lowerNames.includes('[content_types].xml');
+    if (hasContentTypes) {
+      if (lowerNames.some((n) => n.startsWith('word/'))) {
+        return { ext: 'docx', category: 'docx', mimeType: EXT_TO_MIME.docx };
+      }
+      if (lowerNames.some((n) => n.startsWith('ppt/'))) {
+        return { ext: 'pptx', category: 'pptx', mimeType: EXT_TO_MIME.pptx };
+      }
+      if (lowerNames.some((n) => n.startsWith('xl/'))) {
+        return { ext: 'xlsx', category: 'xlsx', mimeType: EXT_TO_MIME.xlsx };
+      }
+    }
+
+    if (
+      lowerNames.includes('meta-inf/container.xml') &&
+      lowerNames.some((n) => n.endsWith('.opf') || n.endsWith('.xhtml') || n.endsWith('.ncx'))
+    ) {
+      return { ext: 'epub', category: 'book', mimeType: EXT_TO_MIME.epub };
+    }
+  } catch {
+    // Not a valid ZIP archive
+  }
+  return null;
+}
+
+/**
+ * Inspects a File's raw magic bytes, ZIP archive entries, JSON vault schema,
+ * ContentResolver display name, and text structure to accurately identify the
+ * study format even when Samsung My Files passes an extensionless content:// URI
+ * with `application/octet-stream` or a wildcard MIME type.
+ */
+export async function detectAndNormalizeStudyFile(
+  file: File,
+  hints?: { displayName?: string; mimeType?: string; uri?: string }
+): Promise<DetectedStudyFile> {
+  const displayName = (hints?.displayName || file.name || 'imported_file').trim();
+  const rawMime = (hints?.mimeType || file.type || '').toLowerCase().split(';')[0].trim();
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+
+  const finalize = (
+    ext: string,
+    category: UniversalFileCategory,
+    mimeType: string,
+    detectedBy: DetectedStudyFile['detectedBy']
+  ): DetectedStudyFile => {
+    const normalizedName = buildNormalizedFilename(file.name, ext, displayName);
+    const finalMime = mimeType || EXT_TO_MIME[ext] || file.type || 'application/octet-stream';
+    const normalizedFile =
+      normalizedName === file.name && file.type === finalMime
+        ? file
+        : new File([buffer], normalizedName, {
+            type: finalMime,
+            lastModified: file.lastModified || Date.now(),
+          });
+    return {
+      file: normalizedFile,
+      detectedExt: ext,
+      category,
+      mimeType: finalMime,
+      detectedBy,
+    };
+  };
+
+  // 1. Magic-byte PDF check (`%PDF`)
+  if (bytesStartWith(bytes, [0x25, 0x50, 0x44, 0x46]) || bytesContainAscii(bytes, '%PDF-', 1024)) {
+    return finalize('pdf', 'book', EXT_TO_MIME.pdf, 'magic-bytes');
+  }
+
+  // 2. Magic-byte ZIP check (`PK\x03\x04`, `PK\x05\x06`, `PK\x07\x08`) -> inspect entries
+  if (
+    bytesStartWith(bytes, [0x50, 0x4b, 0x03, 0x04]) ||
+    bytesStartWith(bytes, [0x50, 0x4b, 0x05, 0x06]) ||
+    bytesStartWith(bytes, [0x50, 0x4b, 0x07, 0x08])
+  ) {
+    const zipMatch = await detectZipSubformat(buffer);
+    if (zipMatch) {
+      return finalize(zipMatch.ext, zipMatch.category, zipMatch.mimeType, 'zip-entries');
+    }
+  }
+
+  // 3. Magic-byte legacy OLE2 Excel (`.xls`: D0 CF 11 E0 A1 B1 1A E1)
+  if (bytesStartWith(bytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])) {
+    return finalize('xls', 'xlsx', EXT_TO_MIME.xls, 'magic-bytes');
+  }
+
+  // 4. Magic-byte Images (PNG, JPEG, GIF, WebP)
+  if (bytesStartWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+    return finalize('png', 'image', EXT_TO_MIME.png, 'magic-bytes');
+  }
+  if (bytesStartWith(bytes, [0xff, 0xd8, 0xff])) {
+    return finalize('jpg', 'image', EXT_TO_MIME.jpg, 'magic-bytes');
+  }
+  if (bytesStartWith(bytes, [0x47, 0x49, 0x46, 0x38])) {
+    return finalize('gif', 'image', EXT_TO_MIME.gif, 'magic-bytes');
+  }
+  if (
+    bytesStartWith(bytes, [0x52, 0x49, 0x46, 0x46]) &&
+    bytesStartWith(bytes, [0x57, 0x45, 0x42, 0x50], 8)
+  ) {
+    return finalize('webp', 'image', EXT_TO_MIME.webp, 'magic-bytes');
+  }
+
+  // 5. Magic-byte Audio (WAV, MP3, OGG, M4A)
+  if (
+    bytesStartWith(bytes, [0x52, 0x49, 0x46, 0x46]) &&
+    bytesStartWith(bytes, [0x57, 0x41, 0x56, 0x45], 8)
+  ) {
+    return finalize('wav', 'audio', EXT_TO_MIME.wav, 'magic-bytes');
+  }
+  if (
+    bytesStartWith(bytes, [0x49, 0x44, 0x33]) ||
+    bytesStartWith(bytes, [0xff, 0xfb]) ||
+    bytesStartWith(bytes, [0xff, 0xf3]) ||
+    bytesStartWith(bytes, [0xff, 0xf2])
+  ) {
+    return finalize('mp3', 'audio', EXT_TO_MIME.mp3, 'magic-bytes');
+  }
+  if (bytesStartWith(bytes, [0x4f, 0x67, 0x67, 0x53])) {
+    return finalize('ogg', 'audio', EXT_TO_MIME.ogg, 'magic-bytes');
+  }
+  if (bytesStartWith(bytes, [0x66, 0x74, 0x79, 0x70], 4)) {
+    return finalize('m4a', 'audio', EXT_TO_MIME.m4a, 'magic-bytes');
+  }
+
+  // 6. Inspect UTF-8 text for StudyFey `.fey` JSON vault snapshots
+  const sampleSlice = bytes.subarray(0, Math.min(bytes.length, 8192));
+  let hasNullByte = false;
+  for (let i = 0; i < sampleSlice.length; i++) {
+    if (sampleSlice[i] === 0) {
+      hasNullByte = true;
+      break;
+    }
+  }
+
+  let decodedText = '';
+  if (!hasNullByte && bytes.length > 0 && bytes.length <= 32 * 1024 * 1024) {
+    try {
+      decodedText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      const trimmed = decodedText.replace(/^\uFEFF/, '').trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (isStudyFeyVaultJsonObject(parsed)) {
+            return finalize('fey', 'fey', EXT_TO_MIME.fey, 'json-vault');
+          }
+        } catch {
+          // Not valid JSON
+        }
+      }
+    } catch {
+      // Ignore text decoding errors
+    }
+  }
+
+  // 7. Check known display name / filename extension or specific MIME type
+  const nameExt = getFileExtension(displayName) || getFileExtension(file.name);
+  const extCategory = classifyUniversalFile(displayName, rawMime);
+  if (extCategory !== 'unsupported') {
+    const chosenExt =
+      nameExt && EXT_TO_MIME[nameExt]
+        ? nameExt
+        : rawMime === 'text/csv' || rawMime === 'application/csv' || rawMime === 'text/comma-separated-values'
+          ? 'csv'
+          : rawMime === 'text/tab-separated-values'
+            ? 'tsv'
+            : rawMime === 'text/markdown' || rawMime === 'text/x-markdown'
+              ? 'md'
+              : rawMime === 'application/json'
+                ? 'json'
+                : rawMime === 'text/plain'
+                  ? 'txt'
+                  : nameExt;
+    return finalize(chosenExt || 'txt', extCategory, EXT_TO_MIME[chosenExt] || rawMime, 'extension');
+  }
+
+  // 8. Text content heuristics for extensionless URIs (`.csv` vs `.tsv` vs `.md`)
+  if (!hasNullByte && decodedText.trim().length > 0) {
+    if (looksLikeCsvText(decodedText)) {
+      return finalize('csv', 'text', EXT_TO_MIME.csv, 'text-heuristic');
+    }
+    if (looksLikeTsvText(decodedText)) {
+      return finalize('tsv', 'flashcards', EXT_TO_MIME.tsv, 'text-heuristic');
+    }
+    return finalize('md', 'text', EXT_TO_MIME.md, 'text-heuristic');
+  }
+
+  return {
+    file,
+    detectedExt: nameExt || '',
+    category: 'unsupported',
+    mimeType: rawMime || 'application/octet-stream',
+    detectedBy: 'unknown',
+  };
+}
+
 function getBaseFileTitle(fileName: string, fallback = 'Imported Study File'): string {
   const clean = (fileName || '').replace(/\.[^/.]+$/, '').trim();
   return clean || fallback;

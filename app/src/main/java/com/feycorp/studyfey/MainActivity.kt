@@ -61,6 +61,8 @@ class MainActivity : ComponentActivity() {
     private data class PendingImport(
         val id: String,
         val name: String,
+        val displayName: String,
+        val sourceUri: String,
         val mimeType: String,
         val size: Long,
         val storedFileName: String,
@@ -69,6 +71,8 @@ class MainActivity : ComponentActivity() {
         fun toJson(): JSONObject = JSONObject().apply {
             put("id", id)
             put("name", name)
+            put("displayName", displayName)
+            put("uri", sourceUri)
             put("mimeType", mimeType)
             put("size", size)
             put("url", url)
@@ -677,12 +681,15 @@ class MainActivity : ComponentActivity() {
 
         when (action) {
             Intent.ACTION_VIEW -> {
-                val uri = intent.data ?: return
+                val uri = intent.data
+                    ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+                    ?: return
                 ingestIncomingUri(uri, intent.type)
             }
 
             Intent.ACTION_SEND -> {
                 val streamUri = getParcelableExtraCompat(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
                 if (streamUri != null) {
                     ingestIncomingUri(streamUri, intent.type)
                 } else {
@@ -696,8 +703,17 @@ class MainActivity : ComponentActivity() {
 
             Intent.ACTION_SEND_MULTIPLE -> {
                 val uris = getParcelableArrayListExtraCompat(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                uris?.forEach { uri ->
-                    ingestIncomingUri(uri, intent.type)
+                if (!uris.isNullOrEmpty()) {
+                    uris.forEach { uri ->
+                        ingestIncomingUri(uri, intent.type)
+                    }
+                } else {
+                    val clip = intent.clipData
+                    if (clip != null) {
+                        for (i in 0 until clip.itemCount) {
+                            clip.getItemAt(i)?.uri?.let { ingestIncomingUri(it, intent.type) }
+                        }
+                    }
                 }
             }
         }
@@ -842,18 +858,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stageUriIntoIncoming(uri: Uri, fallbackMime: String?): PendingImport {
-        val rawDisplayName = queryDisplayName(uri)
+        val queriedDisplayName = queryDisplayName(uri)
+        val rawDisplayName = queriedDisplayName
             ?: uri.lastPathSegment?.substringAfterLast('/')
             ?: "imported_file"
-        val mimeType = contentResolver.getType(uri)
+        val resolvedMime = contentResolver.getType(uri)
             ?: fallbackMime
             ?: guessMimeTypeFromName(rawDisplayName)
-        val finalDisplayName = ensureFileExtension(rawDisplayName, mimeType)
 
         val id = UUID.randomUUID().toString().replace("-", "").take(12)
-        val sanitizedLeaf = finalDisplayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val storedFileName = "${id}_${sanitizedLeaf}"
-        val destFile = File(incomingDir, storedFileName)
+        val tempFile = File(incomingDir, "${id}_incoming.tmp")
 
         val inputStream = try {
             contentResolver.openInputStream(uri)
@@ -866,22 +880,159 @@ class MainActivity : ComponentActivity() {
         }
 
         inputStream?.use { input ->
-            FileOutputStream(destFile).use { output ->
+            FileOutputStream(tempFile).use { output ->
                 input.copyTo(output, bufferSize = 64 * 1024)
             }
         } ?: throw IllegalStateException("Unable to open input stream for selected file.")
+
+        // Detect actual format via magic bytes / ZIP structure when URI has no extension (e.g. Samsung My Files)
+        val sniffedExt = sniffExtensionFromMagicBytes(tempFile)
+        val finalDisplayName = if (sniffedExt != null && !hasRecognizedStudyExtension(rawDisplayName)) {
+            val base = rawDisplayName.trim().ifEmpty { "imported_file" }
+            val withoutGenericExt = if (base.endsWith(".bin", ignoreCase = true) || base.endsWith(".zip", ignoreCase = true)) {
+                base.substringBeforeLast('.')
+            } else {
+                base
+            }
+            "$withoutGenericExt$sniffedExt"
+        } else {
+            ensureFileExtension(rawDisplayName, resolvedMime)
+        }
+        val finalMimeType = if (sniffedExt != null) {
+            guessMimeTypeFromName("file$sniffedExt")
+        } else {
+            resolvedMime
+        }
+
+        val sanitizedLeaf = finalDisplayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val storedFileName = "${id}_${sanitizedLeaf}"
+        val destFile = File(incomingDir, storedFileName)
+        if (!tempFile.renameTo(destFile)) {
+            tempFile.copyTo(destFile, overwrite = true)
+            tempFile.delete()
+        }
 
         val url = "https://appassets.androidplatform.net/incoming/${Uri.encode(storedFileName)}"
         val item = PendingImport(
             id = id,
             name = finalDisplayName,
-            mimeType = mimeType,
+            displayName = rawDisplayName,
+            sourceUri = uri.toString(),
+            mimeType = finalMimeType,
             size = destFile.length(),
             storedFileName = storedFileName,
             url = url
         )
         incomingFileMap[id] = destFile
         return item
+    }
+
+    private fun hasRecognizedStudyExtension(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in setOf(
+            "apkg", "colpkg", "fey", "pdf", "epub", "docx", "pptx", "xlsx", "xls",
+            "csv", "tsv", "md", "markdown", "txt", "json", "html", "htm",
+            "png", "jpg", "jpeg", "webp", "gif", "mp3", "m4a", "wav", "ogg", "aac"
+        )
+    }
+
+    private fun sniffExtensionFromMagicBytes(file: File): String? {
+        return try {
+            val header = ByteArray(16)
+            val read = FileInputStream(file).use { it.read(header) }
+            if (read < 4) return null
+
+            // %PDF
+            if (header[0] == 0x25.toByte() &&
+                header[1] == 0x50.toByte() &&
+                header[2] == 0x44.toByte() &&
+                header[3] == 0x46.toByte()
+            ) {
+                return ".pdf"
+            }
+
+            // PNG
+            if (read >= 8 &&
+                header[0] == 0x89.toByte() &&
+                header[1] == 0x50.toByte() &&
+                header[2] == 0x4E.toByte() &&
+                header[3] == 0x47.toByte()
+            ) {
+                return ".png"
+            }
+
+            // JPEG
+            if (header[0] == 0xFF.toByte() &&
+                header[1] == 0xD8.toByte() &&
+                header[2] == 0xFF.toByte()
+            ) {
+                return ".jpg"
+            }
+
+            // PK\x03\x04 (ZIP-based: .apkg, .epub, .docx, .pptx, .xlsx)
+            if (header[0] == 0x50.toByte() &&
+                header[1] == 0x4B.toByte() &&
+                (header[2] == 0x03.toByte() || header[2] == 0x05.toByte() || header[2] == 0x07.toByte())
+            ) {
+                return sniffZipBasedStudyExtension(file)
+            }
+
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sniffZipBasedStudyExtension(file: File): String? {
+        return try {
+            java.util.zip.ZipFile(file).use { zip ->
+                var hasContentTypes = false
+                var hasWord = false
+                var hasPpt = false
+                var hasXl = false
+                var hasAnki = false
+                var isEpub = false
+
+                val mimetypeEntry = zip.getEntry("mimetype")
+                if (mimetypeEntry != null) {
+                    val mimeText = zip.getInputStream(mimetypeEntry).bufferedReader().use { it.readText().trim() }
+                    if (mimeText.equals("application/epub+zip", ignoreCase = true)) {
+                        isEpub = true
+                    }
+                }
+                if (isEpub) return ".epub"
+
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entryName = entries.nextElement().name.lowercase()
+                    if (entryName == "collection.anki2" ||
+                        entryName == "collection.anki21" ||
+                        entryName == "collection.anki21b" ||
+                        entryName.endsWith("/collection.anki2") ||
+                        entryName.endsWith("/collection.anki21")
+                    ) {
+                        hasAnki = true
+                        break
+                    }
+                    if (entryName == "[content_types].xml") hasContentTypes = true
+                    if (entryName.startsWith("word/")) hasWord = true
+                    if (entryName.startsWith("ppt/")) hasPpt = true
+                    if (entryName.startsWith("xl/")) hasXl = true
+                    if (entryName == "meta-inf/container.xml") isEpub = true
+                }
+
+                when {
+                    hasAnki -> ".apkg"
+                    hasContentTypes && hasWord -> ".docx"
+                    hasContentTypes && hasPpt -> ".pptx"
+                    hasContentTypes && hasXl -> ".xlsx"
+                    isEpub -> ".epub"
+                    else -> null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun ingestIncomingUri(uri: Uri, fallbackMime: String?) {
@@ -922,6 +1073,8 @@ class MainActivity : ComponentActivity() {
                 val item = PendingImport(
                     id = id,
                     name = finalDisplayName,
+                    displayName = finalDisplayName,
+                    sourceUri = "",
                     mimeType = "text/plain",
                     size = destFile.length(),
                     storedFileName = storedFileName,
@@ -941,7 +1094,7 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 val payload = item.toJson().toString()
                 webView.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('studyfey-incoming-file', { detail: $payload }));",
+                    "window.dispatchEvent(new CustomEvent('studyfey-open-file', { detail: $payload }));",
                     null
                 )
             }
@@ -1155,7 +1308,7 @@ class MainActivity : ComponentActivity() {
                     queued.forEach { item ->
                         val payload = item.toJson().toString()
                         webView.evaluateJavascript(
-                            "window.dispatchEvent(new CustomEvent('studyfey-incoming-file', { detail: $payload }));",
+                            "window.dispatchEvent(new CustomEvent('studyfey-open-file', { detail: $payload }));",
                             null
                         )
                     }
