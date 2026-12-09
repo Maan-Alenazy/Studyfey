@@ -41,6 +41,8 @@ import {
   Compass,
   Share2,
   Slash,
+  Image as ImageIcon,
+  Mic,
 } from 'lucide-react';
 import { db } from '../db';
 import { deleteNotePageAnnotations } from '../db/mediaAndTemplatesDb';
@@ -91,6 +93,9 @@ import {
   captureActiveTextareaSelection,
   openCommandPaletteWithContext,
 } from '../components/CommandPaletteModal';
+import { OrientationToggleButton } from '../components/OrientationToggleButton';
+import { AudioCaptureControl } from '../components/AudioCaptureControl';
+import { saveMediaBlob } from '../utils/mediaStore';
 import { normalizePaperTheme, PAPER_THEMES } from '../utils/paperThemes';
 import { slugifyHeading } from '../utils/transclusion';
 import {
@@ -249,6 +254,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [isNotebookMenuOpen, setIsNotebookMenuOpen] = useState(false);
   const [isAttachmentsOpen, setIsAttachmentsOpen] = useState(false);
+  const [isNoteAudioPopoverOpen, setIsNoteAudioPopoverOpen] = useState(false);
+  const [splitRightPane, setSplitRightPane] = useState<'preview' | 'canvas'>('preview');
   const [feyNotice, setFeyNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
   // Collapsible File Vault left sidebar (controlled by App.tsx so Activity Rail toggle stays synced)
@@ -271,6 +278,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const notebookMenuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const feyImportInputRef = useRef<HTMLInputElement | null>(null);
+  const noteImageInputRef = useRef<HTMLInputElement | null>(null);
 
   // Notes Page Navigation Mode ('vertical' | 'horizontal' | 'floating') synced with Settings
   const [notesNavMode, setNotesNavMode] = useState<BookNavMode>(
@@ -804,6 +812,74 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }, 50);
   };
 
+  const insertTokenAtCaret = (token: string) => {
+    const textarea = textareaRef.current;
+    if (textarea) {
+      const start = textarea.selectionStart ?? noteContent.length;
+      const end = textarea.selectionEnd ?? start;
+      const needsLeadingNewline = start > 0 && noteContent[start - 1] !== '\n';
+      const snippet = `${needsLeadingNewline ? '\n' : ''}${token}\n`;
+      const next = noteContent.slice(0, start) + snippet + noteContent.slice(end);
+      setNoteContent(next);
+      const nextPos = start + snippet.length;
+      window.setTimeout(() => {
+        textarea.focus({ preventScroll: true });
+        textarea.setSelectionRange(nextPos, nextPos);
+      }, 20);
+    } else {
+      setNoteContent((prev) => `${prev}${prev.endsWith('\n') || !prev ? '' : '\n'}${token}\n`);
+    }
+  };
+
+  const saveAndInsertNoteImageFile = async (file: File) => {
+    try {
+      const saved = await saveMediaBlob(file, {
+        kind: 'image',
+        name: file.name || 'image.png',
+        mimeType: file.type || undefined,
+      });
+      const caption = (file.name || 'Image').replace(/\.[^.]+$/, '').replace(/[\[\]]/g, '') || 'Image';
+      insertTokenAtCaret(`![${caption}](studyfey-media://${saved.id})`);
+      showFeyNotice(`Inserted image "${caption}" offline.`, 'success');
+    } catch (err) {
+      showFeyNotice(`Could not insert image: ${(err as Error)?.message || 'error'}`, 'error');
+    }
+  };
+
+  const triggerInsertNoteImage = async () => {
+    if (editorMode === 'preview' || editorMode === 'stylus') {
+      setEditorMode('split');
+    }
+    if (isAndroidNativeBridgeAvailable()) {
+      try {
+        const picked = await openNativeFilePicker('image/*,.png,.jpg,.jpeg,.webp,.gif');
+        if (picked) {
+          await saveAndInsertNoteImageFile(picked);
+        }
+        return;
+      } catch {
+        // fallback to standard file input
+      }
+    }
+    noteImageInputRef.current?.click();
+  };
+
+  const handleNoteTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.type && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          void saveAndInsertNoteImageFile(file);
+          return;
+        }
+      }
+    }
+  };
+
   const buildCurrentNoteSnapshot = (): NoteType | null => {
     if (!selectedNote) return null;
     return {
@@ -1016,6 +1092,13 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     onPaletteNewNote: () => openNewNoteModal('split'),
     onPaletteToggleSidebar: () => setIsSidebarCollapsed((prev) => !prev),
     onPaletteExport: (fmt) => void handleExportFormat(fmt),
+    onPaletteInsertImage: () => void triggerInsertNoteImage(),
+    onPaletteRecordAudio: () => {
+      if (editorMode === 'preview' || editorMode === 'stylus') {
+        setEditorMode('split');
+      }
+      setIsNoteAudioPopoverOpen(true);
+    },
   });
 
   // Guided Tour mode switcher: lets walkthrough auto-switch between Stylus Canvas and Split mode
@@ -1432,7 +1515,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
             </div>
 
             {/* Quick Actions */}
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <OrientationToggleButton />
               {selectedNote.linkedBookId && onNavigateToBook && (
                 <button
                   type="button"
@@ -1874,6 +1958,106 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
               >
                 Quote
               </button>
+              <div className="h-4 w-[1px] bg-oled-border mx-0.5" />
+              {/* Insert Image (Gallery / Camera / Paste) & Record / Attach Audio */}
+              <button
+                type="button"
+                data-testid="note_insert_image_button"
+                onClick={() => void triggerInsertNoteImage()}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 font-semibold transition"
+                title="Insert Image from gallery, camera, or clipboard paste (stored offline)"
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Image</span>
+              </button>
+              <input
+                ref={noteImageInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (file) void saveAndInsertNoteImageFile(file);
+                }}
+              />
+
+              <div className="relative">
+                <button
+                  type="button"
+                  data-testid="note_record_audio_button"
+                  onClick={() => setIsNoteAudioPopoverOpen((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-semibold transition ${
+                    isNoteAudioPopoverOpen
+                      ? 'bg-rose-500 text-white shadow'
+                      : 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300'
+                  }`}
+                  title="Record or attach an offline audio clip into this note"
+                >
+                  <Mic className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Audio</span>
+                </button>
+
+                {isNoteAudioPopoverOpen && (
+                  <div className="absolute right-0 sm:left-0 top-9 z-40 w-72 p-3 rounded-2xl bg-oled-panel border border-oled-border shadow-2xl space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                        <Mic className="w-3.5 h-3.5 text-rose-400" />
+                        Add Audio to Note
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsNoteAudioPopoverOpen(false)}
+                        className="p-1 rounded-lg text-oled-muted hover:text-white"
+                        aria-label="Close audio panel"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <AudioCaptureControl
+                      defaultLabel={noteTitle ? `${noteTitle} Audio` : 'Voice Note'}
+                      onCaptured={(rec) => {
+                        const cleanLabel = (rec.name || 'Audio Note').replace(/[\[\]|]/g, '');
+                        insertTokenAtCaret(`[[audio:${rec.id}|${cleanLabel}]]`);
+                        setIsNoteAudioPopoverOpen(false);
+                        showFeyNotice(`Attached audio "${cleanLabel}" offline.`, 'success');
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {editorMode === 'split' && (
+                <>
+                  <div className="h-4 w-[1px] bg-oled-border mx-0.5" />
+                  <div className="inline-flex items-center gap-0.5 bg-oled-bg p-0.5 rounded-lg border border-oled-border ml-auto">
+                    <button
+                      type="button"
+                      onClick={() => setSplitRightPane('preview')}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                        splitRightPane === 'preview'
+                          ? 'bg-brand-500 text-white'
+                          : 'text-oled-muted hover:text-white'
+                      }`}
+                      title="Show Live Preview beside Markdown"
+                    >
+                      Preview
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSplitRightPane('canvas')}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                        splitRightPane === 'canvas'
+                          ? 'bg-accent-500 text-white'
+                          : 'text-oled-muted hover:text-white'
+                      }`}
+                      title="Show S-Pen Canvas 50%/50% beside Markdown in Landscape"
+                    >
+                      + Canvas
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -1919,8 +2103,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
               />
             ) : editorMode === 'split' ? (
               <div className="flex flex-col h-full min-h-0">
-                {/* Compact Phone Split Tab Bar (< md only; tablets/laptops keep true 50/50 side-by-side) */}
-                <div className="flex md:hidden items-center gap-1 px-3 py-1.5 bg-oled-panel border-b border-oled-border shrink-0">
+                {/* Compact Portrait Phone Split Tab Bar */}
+                <div className="flex md:hidden landscape:hidden items-center gap-1 px-3 py-1.5 bg-oled-panel border-b border-oled-border shrink-0">
                   <button
                     type="button"
                     onClick={() => setMobileSplitPane('write')}
@@ -1941,12 +2125,12 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                         : 'bg-oled-card text-oled-muted hover:text-white'
                     }`}
                   >
-                    Live Preview
+                    {splitRightPane === 'canvas' ? 'S-Pen Canvas' : 'Live Preview'}
                   </button>
                 </div>
 
                 <div
-                  className={`flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2 md:divide-x divide-oled-border transition-all ${
+                  className={`flex-1 min-h-0 studyfey-split-grid md:divide-x landscape:divide-x divide-oled-border transition-all ${
                     markdownJumpHighlight
                       ? 'ring-2 ring-inset ring-amber-400/80 shadow-[inset_0_0_28px_rgba(251,191,36,0.25)]'
                       : ''
@@ -1955,7 +2139,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                   {/* Markdown Input Area with Slash Commands & WikiLink Autocomplete */}
                   <div
                     className={`h-full min-h-0 flex-col p-4 lg:p-6 bg-oled-bg relative ${
-                      mobileSplitPane === 'write' ? 'flex' : 'hidden md:flex'
+                      mobileSplitPane === 'write' ? 'flex' : 'hidden md:flex landscape:flex'
                     }`}
                   >
                     <textarea
@@ -1964,10 +2148,11 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                       value={noteContent}
                       onChange={noteCommands.handleEditorChange}
                       onKeyDown={noteCommands.handleEditorKeyDown}
+                      onPaste={handleNoteTextareaPaste}
                       onMouseUp={() => handleMarkdownSelectionCapture('textarea')}
                       onKeyUp={() => handleMarkdownSelectionCapture('textarea')}
                       onTouchEnd={() => handleMarkdownSelectionCapture('textarea')}
-                      placeholder="Start writing, click toolbar buttons above, or type / for quick blocks..."
+                      placeholder="Start writing, click toolbar buttons above, paste images, or type // for commands..."
                       className="w-full h-full bg-transparent text-sm text-oled-text font-mono leading-relaxed resize-none focus:outline-none"
                       spellCheck="false"
                     />
@@ -1994,35 +2179,64 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                     )}
                   </div>
 
-                  {/* Blended Paper-Matched Live Rich Preview Area */}
-                  <div
-                    ref={previewContainerRef}
-                    onMouseUp={() => handleMarkdownSelectionCapture('preview')}
-                    onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
-                    style={{ backgroundColor: activePaperSpec.fill }}
-                    className={`h-full min-h-0 overflow-y-auto p-4 sm:p-6 select-text transition-colors ${
-                      mobileSplitPane === 'preview' ? 'block' : 'hidden md:block'
-                    }`}
-                  >
-                    <RichNoteRenderer
-                      content={noteContent}
-                      currentNote={selectedNote}
-                      allNotes={notes}
-                      folderName={currentFolderName}
-                      paperTheme={normalizedPaper}
-                      onJumpToNote={handleJumpToLinkedNote}
-                      onUpdateCurrentNoteContent={setNoteContent}
-                      onUpdateOtherNote={handleUpdateOtherNote}
-                      onPinTimestamp={noteCommands.handlePinTimestampToNote}
-                    />
-                    <BacklinksPanel
-                      currentNote={selectedNote}
-                      allNotes={notes}
-                      isLightPaper={isLightNotePaper}
-                      isSepiaPaper={isSepiaNotePaper}
-                      onJumpToNote={(id) => handleJumpToLinkedNote(id)}
-                    />
-                  </div>
+                  {/* Right Pane: Paper-Matched Live Rich Preview OR Side-by-Side 50/50 S-Pen Canvas */}
+                  {splitRightPane === 'canvas' ? (
+                    <div
+                      className={`h-full min-h-0 overflow-hidden ${
+                        mobileSplitPane === 'preview' ? 'flex flex-col' : 'hidden md:flex landscape:flex flex-col'
+                      }`}
+                    >
+                      <StylusCanvas
+                        noteId={selectedNote.id}
+                        noteTitle={noteTitle || selectedNote.title}
+                        paperType={paperType}
+                        onChangePaperType={(type) => setPaperType(type)}
+                        canvasMode={canvasMode}
+                        onChangeCanvasMode={(mode) => setCanvasMode(mode)}
+                        pageCount={pageCount}
+                        onChangePageCount={(count) => setPageCount(Math.max(1, count))}
+                        pageSize={pageSize}
+                        onChangePageSize={(size) => setPageSize(size)}
+                        pageBackground={pageBackground}
+                        onChangePageBackground={(bg) => setPageBackground(bg)}
+                        onRequestNewNote={() => openNewNoteModal('stylus')}
+                        onCreateFlashcard={onCreateFlashcard}
+                        jumpHighlightRef={activeJumpRef}
+                        pendingLassoCaptureSide={pendingLassoCaptureSide}
+                        onCompleteLassoCapture={onCompleteLassoCapture}
+                        onCancelLassoCapture={onCancelLassoCapture}
+                      />
+                    </div>
+                  ) : (
+                    <div
+                      ref={previewContainerRef}
+                      onMouseUp={() => handleMarkdownSelectionCapture('preview')}
+                      onTouchEnd={() => handleMarkdownSelectionCapture('preview')}
+                      style={{ backgroundColor: activePaperSpec.fill }}
+                      className={`h-full min-h-0 overflow-y-auto p-4 sm:p-6 select-text transition-colors ${
+                        mobileSplitPane === 'preview' ? 'block' : 'hidden md:block landscape:block'
+                      }`}
+                    >
+                      <RichNoteRenderer
+                        content={noteContent}
+                        currentNote={selectedNote}
+                        allNotes={notes}
+                        folderName={currentFolderName}
+                        paperTheme={normalizedPaper}
+                        onJumpToNote={handleJumpToLinkedNote}
+                        onUpdateCurrentNoteContent={setNoteContent}
+                        onUpdateOtherNote={handleUpdateOtherNote}
+                        onPinTimestamp={noteCommands.handlePinTimestampToNote}
+                      />
+                      <BacklinksPanel
+                        currentNote={selectedNote}
+                        allNotes={notes}
+                        isLightPaper={isLightNotePaper}
+                        isSepiaPaper={isSepiaNotePaper}
+                        onJumpToNote={(id) => handleJumpToLinkedNote(id)}
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             ) : editorMode === 'edit' ? (
@@ -2040,10 +2254,11 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                     value={noteContent}
                     onChange={noteCommands.handleEditorChange}
                     onKeyDown={noteCommands.handleEditorKeyDown}
+                    onPaste={handleNoteTextareaPaste}
                     onMouseUp={() => handleMarkdownSelectionCapture('textarea')}
                     onKeyUp={() => handleMarkdownSelectionCapture('textarea')}
                     onTouchEnd={() => handleMarkdownSelectionCapture('textarea')}
-                    placeholder="Start writing, click toolbar buttons above, or type / for quick blocks..."
+                    placeholder="Start writing, click toolbar buttons above, paste images, or type // for commands..."
                     className="w-full h-full bg-transparent text-sm sm:text-[15px] text-oled-text font-mono leading-relaxed resize-none focus:outline-none"
                     spellCheck="false"
                   />

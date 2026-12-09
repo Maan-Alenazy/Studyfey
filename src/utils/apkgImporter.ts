@@ -7,6 +7,7 @@ import {
   compressAndSaveFlashcardImage,
   guessImageMimeType,
 } from './flashcardMedia';
+import { guessMediaMimeType, saveMediaBlob } from './mediaStore';
 import { createInitialFsrsState } from './fsrs';
 
 let sqlJsPromise: Promise<SqlJsStatic> | null = null;
@@ -49,6 +50,23 @@ function extractImageSrcsFromHtml(html: string): string[] {
     if (!raw || raw.startsWith('http://') || raw.startsWith('https://') || raw.startsWith('data:')) {
       continue;
     }
+    try {
+      results.push(decodeURIComponent(raw));
+    } catch {
+      results.push(raw);
+    }
+  }
+  return results;
+}
+
+function extractSoundRefsFromHtml(html: string): string[] {
+  if (!html) return [];
+  const results: string[] = [];
+  const soundRegex = /\[sound:([^\]]+)\]/gi;
+  let match: RegExpExecArray | null;
+  while ((match = soundRegex.exec(html)) !== null) {
+    const raw = (match[1] || '').trim();
+    if (!raw) continue;
     try {
       results.push(decodeURIComponent(raw));
     } catch {
@@ -252,8 +270,9 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       throw new Error('This deck package contains no flashcards.');
     }
 
-    // Deduplicate media extraction across cards referencing the same image filename
+    // Deduplicate media extraction across cards referencing the same image or audio filename
     const savedMediaIdByFilename = new Map<string, string>();
+    const savedAudioIdByFilename = new Map<string, string>();
     let extractedMediaCount = 0;
 
     const resolveAndStoreAnkiImage = async (rawFileName: string): Promise<string | undefined> => {
@@ -281,6 +300,39 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
         return saved.id;
       } catch (err) {
         console.warn(`Skipped unreadable deck media "${cleanName}":`, err);
+        return undefined;
+      }
+    };
+
+    const resolveAndStoreAnkiAudio = async (rawFileName: string): Promise<string | undefined> => {
+      const cleanName = rawFileName.trim();
+      if (!cleanName) return undefined;
+      const cacheKey = cleanName.toLowerCase();
+      const cached = savedAudioIdByFilename.get(cacheKey);
+      if (cached) return cached;
+
+      const zipKey =
+        mediaNameToZipKey.get(cleanName) ||
+        mediaNameToZipKey.get(cacheKey) ||
+        cleanName;
+
+      const zipFile = zip.file(zipKey) || zip.file(cleanName);
+      if (!zipFile) return undefined;
+
+      try {
+        const bytes = await zipFile.async('uint8array');
+        const mime = guessMediaMimeType(cleanName, 'audio');
+        const rawBlob = new Blob([bytes as BlobPart], { type: mime });
+        const saved = await saveMediaBlob(rawBlob, {
+          kind: 'audio',
+          name: cleanName.replace(/\.[^.]+$/, '') || 'Anki Audio',
+          mimeType: mime,
+        });
+        savedAudioIdByFilename.set(cacheKey, saved.id);
+        extractedMediaCount++;
+        return saved.id;
+      } catch (err) {
+        console.warn(`Skipped unreadable deck audio "${cleanName}":`, err);
         return undefined;
       }
     };
@@ -316,6 +368,8 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
 
       const frontImgRefs = extractImageSrcsFromHtml(rawFront);
       const backImgRefs = extractImageSrcsFromHtml(rawBack);
+      const frontSoundRefs = extractSoundRefsFromHtml(rawFront);
+      const backSoundRefs = extractSoundRefsFromHtml(rawBack);
 
       let frontText = sanitizeAnkiFieldToMarkdown(rawFront);
       let backText = sanitizeAnkiFieldToMarkdown(rawBack);
@@ -333,14 +387,39 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       const backImageId = backImgRefs[0]
         ? await resolveAndStoreAnkiImage(backImgRefs[0])
         : undefined;
+      const frontAudioId = frontSoundRefs[0]
+        ? await resolveAndStoreAnkiAudio(frontSoundRefs[0])
+        : undefined;
+      const backAudioId = backSoundRefs[0]
+        ? await resolveAndStoreAnkiAudio(backSoundRefs[0])
+        : undefined;
 
       // Skip totally empty rows
-      if (!frontText && !frontImageId && !backText && !backImageId) {
+      if (
+        !frontText &&
+        !frontImageId &&
+        !frontAudioId &&
+        !backText &&
+        !backImageId &&
+        !backAudioId
+      ) {
         continue;
       }
 
-      const finalFront = frontText || (frontImageId ? 'Identify this diagram / image:' : '(Front)');
-      const finalBack = backText || (backImageId ? 'See attached answer diagram.' : '(No answer)');
+      const finalFront =
+        frontText ||
+        (frontImageId
+          ? 'Identify this diagram / image:'
+          : frontAudioId
+          ? 'Listen to the audio prompt:'
+          : '(Front)');
+      const finalBack =
+        backText ||
+        (backImageId
+          ? 'See attached answer diagram.'
+          : backAudioId
+          ? 'Listen to the answer audio.'
+          : '(No answer)');
 
       const did = noteToDid.get(nid);
       const ankiDeckName = did ? deckNameByDid[did] || '' : '';
@@ -353,6 +432,8 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
         back: finalBack,
         ...(frontImageId ? { frontImageId } : {}),
         ...(backImageId ? { backImageId } : {}),
+        ...(frontAudioId ? { frontAudioId } : {}),
+        ...(backAudioId ? { backAudioId } : {}),
         fsrs: createInitialFsrsState(now),
         interval: 0,
         repetition: 0,

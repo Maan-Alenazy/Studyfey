@@ -20,10 +20,12 @@ import {
   Image as ImageIcon,
   PanelLeftOpen,
   PanelLeftClose,
+  Volume2,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { db } from '../db';
 import { deleteFlashcardMediaBlob } from '../db/flashcardMediaDb';
+import { deleteMediaBlob } from '../utils/mediaStore';
 import type { Deck, Flashcard, FlashcardSourceRef, Note } from '../types';
 import {
   applyFsrsRating,
@@ -57,6 +59,8 @@ import { playChimeSuccess, playTick } from '../utils/sound';
 import { MarkdownWithMath } from '../utils/katex';
 import { formatFlashcardSourceBadge } from '../components/QuickFlashcardModal';
 import { FlashcardSideImage } from '../components/FlashcardImageLightbox';
+import { InlineAudioPlayer } from '../components/InlineAudioPlayer';
+import { OrientationToggleButton } from '../components/OrientationToggleButton';
 import {
   FlashcardEditorModal,
   type FlashcardEditorResult,
@@ -297,10 +301,13 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
     for (const c of remainingCards) {
       if (c.frontImageId) usedIds.add(c.frontImageId);
       if (c.backImageId) usedIds.add(c.backImageId);
+      if (c.frontAudioId) usedIds.add(c.frontAudioId);
+      if (c.backAudioId) usedIds.add(c.backAudioId);
     }
     for (const id of candidateIds) {
       if (id && !usedIds.has(id)) {
         await deleteFlashcardMediaBlob(id).catch(() => {});
+        await deleteMediaBlob(id).catch(() => {});
       }
     }
   };
@@ -334,7 +341,12 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
       setCards(remainingCards);
       if (selectedDeck?.id === id) setSelectedDeck(null);
 
-      const mediaIds = removedCards.flatMap((c) => [c.frontImageId, c.backImageId]);
+      const mediaIds = removedCards.flatMap((c) => [
+        c.frontImageId,
+        c.backImageId,
+        c.frontAudioId,
+        c.backAudioId,
+      ]);
       void cleanupOrphanedMediaIds(mediaIds, remainingCards);
       void cancelDeckFsrsReminders(
         id,
@@ -351,6 +363,8 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
     if (editingCard) {
       const prevFrontId = editingCard.frontImageId;
       const prevBackId = editingCard.backImageId;
+      const prevFrontAudioId = editingCard.frontAudioId;
+      const prevBackAudioId = editingCard.backAudioId;
 
       const updated: Flashcard = {
         ...editingCard,
@@ -358,6 +372,8 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
         back: result.back,
         frontImageId: result.frontImageId,
         backImageId: result.backImageId,
+        frontAudioId: result.frontAudioId,
+        backAudioId: result.backAudioId,
         frontImageDataUrl: result.clearLegacyFrontDataUrl
           ? undefined
           : editingCard.frontImageDataUrl,
@@ -372,6 +388,12 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
       const replacedMedia: Array<string | undefined> = [];
       if (prevFrontId && prevFrontId !== updated.frontImageId) replacedMedia.push(prevFrontId);
       if (prevBackId && prevBackId !== updated.backImageId) replacedMedia.push(prevBackId);
+      if (prevFrontAudioId && prevFrontAudioId !== updated.frontAudioId) {
+        replacedMedia.push(prevFrontAudioId);
+      }
+      if (prevBackAudioId && prevBackAudioId !== updated.backAudioId) {
+        replacedMedia.push(prevBackAudioId);
+      }
       if (replacedMedia.length > 0) {
         void cleanupOrphanedMediaIds(replacedMedia, nextCards);
       }
@@ -385,6 +407,8 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
       back: result.back,
       ...(result.frontImageId ? { frontImageId: result.frontImageId } : {}),
       ...(result.backImageId ? { backImageId: result.backImageId } : {}),
+      ...(result.frontAudioId ? { frontAudioId: result.frontAudioId } : {}),
+      ...(result.backAudioId ? { backAudioId: result.backAudioId } : {}),
       fsrs: createInitialFsrsState(now),
       interval: 0,
       repetition: 0,
@@ -403,7 +427,10 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
     await db.cards.delete(id);
     setCards(remaining);
     if (target) {
-      void cleanupOrphanedMediaIds([target.frontImageId, target.backImageId], remaining);
+      void cleanupOrphanedMediaIds(
+        [target.frontImageId, target.backImageId, target.frontAudioId, target.backAudioId],
+        remaining
+      );
     }
     void cancelCardFsrsReminder(id);
   };
@@ -1070,6 +1097,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
+                  <OrientationToggleButton compact />
                   <button
                     type="button"
                     onClick={() => setCramMode((prev) => !prev)}
@@ -1171,6 +1199,15 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               alt="Flashcard answer diagram"
                             />
                           )}
+                          {activeStudyCard.backAudioId && (
+                            <div className="w-full max-w-md text-left">
+                              <InlineAudioPlayer
+                                mediaId={activeStudyCard.backAudioId}
+                                label="Answer Audio"
+                                compact
+                              />
+                            </div>
+                          )}
                           {activeStudyCard.back && (
                             <div className="w-full">
                               <MarkdownWithMath content={activeStudyCard.back} />
@@ -1185,6 +1222,15 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               legacyDataUrl={activeStudyCard.frontImageDataUrl}
                               alt="Flashcard prompt diagram"
                             />
+                          )}
+                          {activeStudyCard.frontAudioId && (
+                            <div className="w-full max-w-md text-left">
+                              <InlineAudioPlayer
+                                mediaId={activeStudyCard.frontAudioId}
+                                label="Prompt Audio"
+                                compact
+                              />
+                            </div>
                           )}
                           {activeStudyCard.front && (
                             <div className="w-full">
@@ -1309,6 +1355,8 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <OrientationToggleButton compact />
+
                   {/* Pre-Exam Cram Mode Toggle */}
                   <button
                     type="button"
@@ -1594,6 +1642,12 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                                 <span>Diagram</span>
                               </span>
                             )}
+                            {card.frontAudioId && (
+                              <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300">
+                                <Volume2 className="w-2.5 h-2.5" />
+                                <span>Audio</span>
+                              </span>
+                            )}
                           </div>
                           {(card.frontImageId || card.frontImageDataUrl) && (
                             <FlashcardSideImage
@@ -1601,6 +1655,14 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               legacyDataUrl={card.frontImageDataUrl}
                               alt={`Front diagram #${idx + 1}`}
                               compact
+                            />
+                          )}
+                          {card.frontAudioId && (
+                            <InlineAudioPlayer
+                              mediaId={card.frontAudioId}
+                              label="Front Audio"
+                              compact
+                              className="!my-1"
                             />
                           )}
                           {card.front && <MarkdownWithMath content={card.front} />}
@@ -1617,6 +1679,12 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                                 <span>Diagram</span>
                               </span>
                             )}
+                            {card.backAudioId && (
+                              <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300">
+                                <Volume2 className="w-2.5 h-2.5" />
+                                <span>Audio</span>
+                              </span>
+                            )}
                           </div>
                           {(card.backImageId || card.backImageDataUrl) && (
                             <FlashcardSideImage
@@ -1624,6 +1692,14 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               legacyDataUrl={card.backImageDataUrl}
                               alt={`Back diagram #${idx + 1}`}
                               compact
+                            />
+                          )}
+                          {card.backAudioId && (
+                            <InlineAudioPlayer
+                              mediaId={card.backAudioId}
+                              label="Back Audio"
+                              compact
+                              className="!my-1"
                             />
                           )}
                           {card.back && <MarkdownWithMath content={card.back} />}

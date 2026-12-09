@@ -36,11 +36,65 @@ export interface NoteAttachment {
   createdAt: number;
 }
 
+export interface MediaAssetRecord {
+  id: string;
+  kind: 'image' | 'audio';
+  name: string;
+  mimeType: string;
+  size: number;
+  durationMs?: number;
+  blob: Blob;
+  createdAt: number;
+}
+
+export interface SerializedMediaAssetRecord {
+  id: string;
+  kind: 'image' | 'audio';
+  name: string;
+  mimeType: string;
+  size: number;
+  durationMs?: number;
+  dataBase64: string;
+  createdAt: number;
+}
+
+export interface CanvasImageItem {
+  id: string;
+  mediaId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  name?: string;
+  createdAt: number;
+}
+
+export interface CanvasVoicePin {
+  id: string;
+  mediaId: string;
+  x: number;
+  y: number;
+  label: string;
+  durationMs?: number;
+  createdAt: number;
+}
+
 export type NotePaperType = 'grid' | 'lined' | 'dotted' | 'blank';
 export type NoteCanvasMode = 'infinite' | 'paged';
 export type NotePageSize = 'a4' | 'letter' | 'wide';
 export type NotePageBackground = 'dark' | 'light' | 'sepia' | 'paper' | 'cream';
-export type NoteSourceFileType = 'pdf' | 'epub' | 'txt' | 'md' | 'json' | 'csv';
+export type NoteSourceFileType =
+  | 'pdf'
+  | 'epub'
+  | 'txt'
+  | 'md'
+  | 'json'
+  | 'csv'
+  | 'docx'
+  | 'pptx'
+  | 'xlsx'
+  | 'image'
+  | 'audio';
 
 export interface Note {
   id: string;
@@ -61,6 +115,8 @@ export interface Note {
   templateId?: string;
   hideTapeRegions?: HideTapeRegion[];
   attachments?: NoteAttachment[];
+  canvasImages?: CanvasImageItem[];
+  canvasVoicePins?: CanvasVoicePin[];
   createdAt: number;
   updatedAt: number;
 }
@@ -189,6 +245,15 @@ export interface BookHighlight {
   createdAt: number;
 }
 
+export interface BookVoiceNote {
+  id: string;
+  mediaId: string;
+  page: number;
+  label: string;
+  durationMs?: number;
+  createdAt: number;
+}
+
 export interface Book {
   id: string;
   title: string;
@@ -203,6 +268,7 @@ export interface Book {
   lastScrollRatio?: number;
   highlights: BookHighlight[];
   bookmarks: number[];
+  voiceNotes?: BookVoiceNote[];
   createdAt: number;
 }
 
@@ -267,6 +333,8 @@ export interface Flashcard {
   back: string;
   frontImageId?: string;
   backImageId?: string;
+  frontAudioId?: string;
+  backAudioId?: string;
   frontImageDataUrl?: string; // Legacy fallback only; new images store Blobs referenced via frontImageId
   backImageDataUrl?: string; // Legacy fallback only; new images store Blobs referenced via backImageId
   sourceRef?: FlashcardSourceRef;
@@ -353,6 +421,7 @@ export interface FeyNotebookBackup {
     decks: Deck[];
     cards: Flashcard[];
   };
+  mediaBlobs?: SerializedMediaAssetRecord[];
 }
 
 export interface FeyVaultBackup {
@@ -372,6 +441,7 @@ export interface FeyVaultBackup {
   cards: Flashcard[];
   tasks: Task[];
   feynmanSessions: FeynmanSession[];
+  mediaBlobs?: SerializedMediaAssetRecord[];
 }
 
 export type WorkspaceTab =

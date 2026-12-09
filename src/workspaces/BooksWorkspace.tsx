@@ -28,10 +28,20 @@ import {
   PanelLeftOpen,
   PanelLeftClose,
   Archive,
+  Mic,
+  PenTool,
 } from 'lucide-react';
 import { db } from '../db';
 import { hasUserClearedSamples } from '../db/seed';
-import type { Book, BookHighlight, Deck, FeynmanSession, Flashcard, Note } from '../types';
+import type {
+  Book,
+  BookHighlight,
+  BookVoiceNote,
+  Deck,
+  FeynmanSession,
+  Flashcard,
+  Note,
+} from '../types';
 import { MarkdownWithMath } from '../utils/katex';
 import { parseEpubFromBlob, parseEpubFromDataUrl, type ParsedEpub } from '../utils/epubParser';
 import { getFileBlob } from '../db/mediaAndTemplatesDb';
@@ -58,6 +68,11 @@ import {
   saveBookNavSettings,
 } from '../utils/bookNavSettings';
 import type { BookNavMode } from '../types';
+import { OrientationToggleButton } from '../components/OrientationToggleButton';
+import { AudioCaptureControl } from '../components/AudioCaptureControl';
+import { InlineAudioPlayer } from '../components/InlineAudioPlayer';
+import { deleteMediaBlob } from '../utils/mediaStore';
+import { sendPdfBookPageToStylusCanvas } from '../utils/universalImporter';
 
 interface BooksWorkspaceProps {
   initialBookId?: string;
@@ -65,6 +80,7 @@ interface BooksWorkspaceProps {
   refreshTick?: number;
   onNavigateToCards?: (deckId: string) => void;
   onNavigateToNotes?: (noteId: string) => void;
+  onOpenNoteInCanvas?: (noteId: string) => void;
   onNavigateToFeynmanSession?: (sessionId: string) => void;
   onRequestImportFile?: (
     file: File,
@@ -245,6 +261,8 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
   initialBookPage,
   refreshTick,
   onNavigateToCards,
+  onNavigateToNotes,
+  onOpenNoteInCanvas,
   onNavigateToFeynmanSession,
   onRequestImportFile,
 }) => {
@@ -269,6 +287,9 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     typeof window === 'undefined' ? true : window.innerWidth >= 1024
   );
   const [isBookExportOpen, setIsBookExportOpen] = useState(false);
+  const [isVoiceNotesOpen, setIsVoiceNotesOpen] = useState(false);
+  const [voiceNotesScope, setVoiceNotesScope] = useState<'page' | 'all'>('page');
+  const [isSendingToCanvas, setIsSendingToCanvas] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'card' | 'note' | 'highlights'>('card');
 
   const [readerTheme, setReaderTheme] = useState<ReaderTheme>(() => {
@@ -338,6 +359,66 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     },
     []
   );
+
+  const handleAttachBookVoiceNote = async (mediaId: string, label: string) => {
+    if (!selectedBook) return;
+    const page = Math.max(1, selectedBook.currentPage || 1);
+    const nextVoiceNote: BookVoiceNote = {
+      id: `bvn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      page,
+      mediaId,
+      label: label || `${selectedBook.type === 'epub' ? 'Chapter' : 'Page'} ${page} Voice Note`,
+      createdAt: Date.now(),
+    };
+    const nextVoiceNotes = [nextVoiceNote, ...(selectedBook.voiceNotes || [])];
+    await db.books.update(selectedBook.id, { voiceNotes: nextVoiceNotes });
+    const updatedBook: Book = { ...selectedBook, voiceNotes: nextVoiceNotes };
+    setSelectedBook(updatedBook);
+    setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+    showToast(
+      'highlight',
+      `Attached voice note to ${selectedBook.type === 'epub' ? 'Chapter' : 'Page'} ${page}.`
+    );
+  };
+
+  const handleDeleteBookVoiceNote = async (voiceNoteId: string) => {
+    if (!selectedBook) return;
+    const existing = selectedBook.voiceNotes || [];
+    const target = existing.find((v) => v.id === voiceNoteId);
+    const nextVoiceNotes = existing.filter((v) => v.id !== voiceNoteId);
+    await db.books.update(selectedBook.id, { voiceNotes: nextVoiceNotes });
+    const updatedBook: Book = { ...selectedBook, voiceNotes: nextVoiceNotes };
+    setSelectedBook(updatedBook);
+    setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+    if (target) {
+      void deleteMediaBlob(target.mediaId).catch(() => {});
+    }
+  };
+
+  const handleSendCurrentPdfPageToCanvas = async () => {
+    if (!selectedBook || selectedBook.type !== 'pdf' || isSendingToCanvas) return;
+    setIsSendingToCanvas(true);
+    try {
+      const currentPage = Math.max(1, selectedBook.currentPage || 1);
+      const createdNote = await sendPdfBookPageToStylusCanvas(selectedBook, currentPage);
+      showToast(
+        'highlight',
+        `Sent Page ${currentPage} of "${selectedBook.title}" to S-Pen Canvas.`
+      );
+      if (onOpenNoteInCanvas) {
+        onOpenNoteInCanvas(createdNote.id);
+      } else if (onNavigateToNotes) {
+        onNavigateToNotes(createdNote.id);
+      }
+    } catch (err) {
+      showToast(
+        'error',
+        `Could not send PDF page to S-Pen Canvas: ${(err as Error).message}`
+      );
+    } finally {
+      setIsSendingToCanvas(false);
+    }
+  };
 
   // Sync per-book reading theme when switching books
   useEffect(() => {
@@ -1595,6 +1676,59 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                 )}
               </div>
 
+              {/* Send Current PDF Page to S-Pen Canvas for Direct Stylus Annotation */}
+              {selectedBook.type === 'pdf' && (
+                <button
+                  type="button"
+                  disabled={isSendingToCanvas}
+                  onClick={() => void handleSendCurrentPdfPageToCanvas()}
+                  data-testid="send_pdf_page_to_canvas_button"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-accent-500/20 border border-accent-500/45 hover:bg-accent-500/30 text-accent-200 text-xs font-semibold transition disabled:opacity-50"
+                  title="Render current PDF page as an S-Pen Canvas background for direct annotation"
+                >
+                  {isSendingToCanvas ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <PenTool className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden lg:inline">
+                    {isSendingToCanvas ? 'Rendering...' : 'Send Page to Canvas'}
+                  </span>
+                </button>
+              )}
+
+              {/* Voice Notes for Current Page */}
+              {(() => {
+                const allVoiceNotes = selectedBook.voiceNotes || [];
+                const currentPageVoiceCount = allVoiceNotes.filter(
+                  (v) => v.page === (selectedBook.currentPage || 1)
+                ).length;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setIsVoiceNotesOpen((prev) => !prev)}
+                    data-testid="book_voice_notes_button"
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition ${
+                      isVoiceNotesOpen || currentPageVoiceCount > 0
+                        ? 'bg-rose-500/20 border-rose-500/45 text-rose-300'
+                        : 'bg-oled-card border-oled-border hover:bg-oled-hover text-zinc-200 hover:text-white'
+                    }`}
+                    title="Attach or play voice-note annotations on this page"
+                  >
+                    <Mic className="w-3.5 h-3.5" />
+                    <span className="hidden lg:inline">Voice Note</span>
+                    {allVoiceNotes.length > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-rose-500/30 text-[10px] font-mono font-bold">
+                        {currentPageVoiceCount > 0 ? currentPageVoiceCount : allVoiceNotes.length}
+                      </span>
+                    )}
+                  </button>
+                );
+              })()}
+
+              {/* Screen Orientation Toggle */}
+              <OrientationToggleButton compact />
+
               {/* Side capture drawer trigger */}
               <button
                 type="button"
@@ -1610,6 +1744,107 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
               </button>
             </div>
           </header>
+
+          {/* Expandable Book Page Voice Notes Panel */}
+          {isVoiceNotesOpen && (() => {
+            const currentPageNum = selectedBook.currentPage || 1;
+            const unitLabel = selectedBook.type === 'epub' ? 'Chapter' : 'Page';
+            const allVoiceNotes = selectedBook.voiceNotes || [];
+            const pageVoiceNotes = allVoiceNotes.filter((v) => v.page === currentPageNum);
+            const visibleNotes = voiceNotesScope === 'page' ? pageVoiceNotes : allVoiceNotes;
+
+            return (
+              <div className="px-4 py-3 bg-oled-panel/95 border-b border-oled-border z-20 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-rose-300 flex items-center gap-1.5">
+                      <Mic className="w-3.5 h-3.5" />
+                      <span>
+                        Voice Annotations · {unitLabel} {currentPageNum}
+                      </span>
+                    </span>
+                    <div className="flex items-center gap-1 bg-oled-card p-0.5 rounded-lg border border-oled-border text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setVoiceNotesScope('page')}
+                        className={`px-2 py-0.5 rounded-md font-semibold transition ${
+                          voiceNotesScope === 'page'
+                            ? 'bg-brand-500 text-white'
+                            : 'text-oled-muted hover:text-white'
+                        }`}
+                      >
+                        This {unitLabel} ({pageVoiceNotes.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVoiceNotesScope('all')}
+                        className={`px-2 py-0.5 rounded-md font-semibold transition ${
+                          voiceNotesScope === 'all'
+                            ? 'bg-brand-500 text-white'
+                            : 'text-oled-muted hover:text-white'
+                        }`}
+                      >
+                        All ({allVoiceNotes.length})
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <AudioCaptureControl
+                      compact
+                      defaultLabel={`${selectedBook.title.slice(0, 20)} · ${
+                        selectedBook.type === 'epub' ? 'Ch' : 'p.'
+                      }${currentPageNum}`}
+                      onCaptured={(rec) => {
+                        void handleAttachBookVoiceNote(rec.id, rec.name);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setIsVoiceNotesOpen(false)}
+                      className="p-1.5 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover"
+                      aria-label="Close voice notes"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {visibleNotes.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
+                    {visibleNotes.map((vn) => (
+                      <div
+                        key={vn.id}
+                        className="rounded-xl bg-oled-card/80 border border-oled-border p-2 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-oled-muted px-1">
+                          <button
+                            type="button"
+                            onClick={() => handleJumpToPageOrChapter(vn.page)}
+                            className="font-mono font-semibold text-brand-300 hover:underline"
+                          >
+                            {unitLabel} {vn.page}
+                          </button>
+                          <span>{new Date(vn.createdAt).toLocaleDateString()}</span>
+                        </div>
+                        <InlineAudioPlayer
+                          mediaId={vn.mediaId}
+                          label={vn.label}
+                          compact
+                          onDelete={() => void handleDeleteBookVoiceNote(vn.id)}
+                          className="!my-0"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-oled-muted">
+                    No voice notes attached to {unitLabel} {currentPageNum} yet. Record or upload an
+                    audio clip to annotate this page.
+                  </p>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Reader Body + Optional TOC + Side Capture Drawer */}
           <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden relative">
@@ -2222,10 +2457,11 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={() => handleOneTapToFlashcard()}
+                  data-testid="create_flashcard_from_selection_button"
                   className="px-2.5 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold flex items-center gap-1.5 transition shadow-sm"
                 >
                   <Layers className="w-3.5 h-3.5" />
-                  <span>→ SM-2 Flashcard</span>
+                  <span>→ FSRS Flashcard</span>
                 </button>
 
                 <button

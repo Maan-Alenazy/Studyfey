@@ -21,6 +21,8 @@ import {
   openNativeFilePicker,
 } from '../utils/nativeBridge';
 import { FlashcardSideImage } from './FlashcardImageLightbox';
+import { AudioCaptureControl } from './AudioCaptureControl';
+import { InlineAudioPlayer } from './InlineAudioPlayer';
 
 interface QuickSketchPadProps {
   sideLabel: string;
@@ -194,6 +196,8 @@ export interface FlashcardEditorResult {
   back: string;
   frontImageId?: string;
   backImageId?: string;
+  frontAudioId?: string;
+  backAudioId?: string;
   clearLegacyFrontDataUrl?: boolean;
   clearLegacyBackDataUrl?: boolean;
 }
@@ -217,6 +221,8 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
   const [back, setBack] = useState('');
   const [frontImageId, setFrontImageId] = useState<string | undefined>(undefined);
   const [backImageId, setBackImageId] = useState<string | undefined>(undefined);
+  const [frontAudioId, setFrontAudioId] = useState<string | undefined>(undefined);
+  const [backAudioId, setBackAudioId] = useState<string | undefined>(undefined);
   const [legacyFrontDataUrl, setLegacyFrontDataUrl] = useState<string | undefined>(undefined);
   const [legacyBackDataUrl, setLegacyBackDataUrl] = useState<string | undefined>(undefined);
   const [sketchSide, setSketchSide] = useState<'front' | 'back' | null>(null);
@@ -233,6 +239,8 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
     setBack(editingCard?.back || '');
     setFrontImageId(editingCard?.frontImageId);
     setBackImageId(editingCard?.backImageId);
+    setFrontAudioId(editingCard?.frontAudioId);
+    setBackAudioId(editingCard?.backAudioId);
     setLegacyFrontDataUrl(editingCard?.frontImageDataUrl);
     setLegacyBackDataUrl(editingCard?.backImageDataUrl);
     setSketchSide(null);
@@ -309,8 +317,8 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
   };
 
   const canSave =
-    (front.trim().length > 0 || Boolean(frontImageId || legacyFrontDataUrl)) &&
-    (back.trim().length > 0 || Boolean(backImageId || legacyBackDataUrl));
+    (front.trim().length > 0 || Boolean(frontImageId || legacyFrontDataUrl || frontAudioId)) &&
+    (back.trim().length > 0 || Boolean(backImageId || legacyBackDataUrl || backAudioId));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -323,6 +331,8 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
         back: back.trim(),
         frontImageId,
         backImageId,
+        frontAudioId,
+        backAudioId,
         clearLegacyFrontDataUrl: Boolean(editingCard?.frontImageDataUrl && !legacyFrontDataUrl),
         clearLegacyBackDataUrl: Boolean(editingCard?.backImageDataUrl && !legacyBackDataUrl),
       });
@@ -341,7 +351,9 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
     onChange: (next: string) => void,
     imageId: string | undefined,
     legacyUrl: string | undefined,
-    onRemoveImage: () => void
+    onRemoveImage: () => void,
+    audioId: string | undefined,
+    onSetAudioId: (nextId: string | undefined) => void
   ) => {
     const hasImage = Boolean(imageId || legacyUrl);
     return (
@@ -415,12 +427,30 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
           className="w-full bg-oled-bg border border-oled-border rounded-xl p-3 text-xs text-white focus:outline-none focus:border-brand-500 resize-y font-mono"
         />
 
+        {/* Audio Attachment / Voice Recording */}
+        <div className="space-y-1.5 pt-1">
+          <AudioCaptureControl
+            compact
+            defaultLabel={side === 'front' ? 'Front Audio' : 'Back Audio'}
+            onCaptured={(record) => onSetAudioId(record.id)}
+          />
+          {audioId && (
+            <InlineAudioPlayer
+              mediaId={audioId}
+              label={side === 'front' ? 'Front Audio Clip' : 'Back Audio Clip'}
+              compact
+              onDelete={() => onSetAudioId(undefined)}
+              className="!my-1"
+            />
+          )}
+        </div>
+
         <div className="flex items-center justify-between text-[10px] text-oled-muted">
           <span className="flex items-center gap-1">
             <Clipboard className="w-3 h-3 text-brand-400" />
-            <span>Tip: Press Ctrl+V or paste a screenshot/diagram directly in this box</span>
+            <span>Tip: Paste screenshots/diagrams or attach audio clips</span>
           </span>
-          <span>PNG, JPG, WEBP, SVG</span>
+          <span>Image + Audio</span>
         </div>
       </div>
     );
@@ -489,8 +519,8 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
 
           {renderSideEditor(
             'front',
-            'Front (Question / Prompt / Diagram)',
-            'Prompt or equation (e.g. $F = ma$) — or paste/attach a diagram...',
+            'Front (Question / Prompt / Diagram / Audio)',
+            'Prompt or equation (e.g. $F = ma$) — or attach diagram/audio...',
             front,
             setFront,
             frontImageId,
@@ -498,13 +528,15 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
             () => {
               setFrontImageId(undefined);
               setLegacyFrontDataUrl(undefined);
-            }
+            },
+            frontAudioId,
+            setFrontAudioId
           )}
 
           {renderSideEditor(
             'back',
-            'Back (Answer / Labeled Diagram / Derivation)',
-            'Answer, derivation ($$\\int x\\,dx$$), or labeled diagram...',
+            'Back (Answer / Labeled Diagram / Audio)',
+            'Answer, derivation ($$\\int x\\,dx$$), diagram, or pronunciation audio...',
             back,
             setBack,
             backImageId,
@@ -512,7 +544,9 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
             () => {
               setBackImageId(undefined);
               setLegacyBackDataUrl(undefined);
-            }
+            },
+            backAudioId,
+            setBackAudioId
           )}
         </div>
 

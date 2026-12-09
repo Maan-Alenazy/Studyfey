@@ -39,6 +39,8 @@ interface UseNoteCommandsOptions {
   onPaletteNewNote?: () => void;
   onPaletteToggleSidebar?: () => void;
   onPaletteExport?: (format: 'md' | 'pdf') => void;
+  onPaletteInsertImage?: () => void;
+  onPaletteRecordAudio?: () => void;
 }
 
 export function useNoteCommands({
@@ -55,6 +57,8 @@ export function useNoteCommands({
   onPaletteNewNote,
   onPaletteToggleSidebar,
   onPaletteExport,
+  onPaletteInsertImage,
+  onPaletteRecordAudio,
 }: UseNoteCommandsOptions) {
   const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -665,6 +669,20 @@ export function useNoteCommands({
         case 'embed-image':
           prepareEmbedInsert('image');
           break;
+        case 'insert-image-file': {
+          if (saved && saved.triggerStart !== undefined && saved.triggerEnd !== undefined) {
+            replaceRangeInContent(saved.triggerStart, saved.triggerEnd, '', 0, undefined, saved.scrollTop);
+          }
+          onPaletteInsertImage?.();
+          break;
+        }
+        case 'record-audio': {
+          if (saved && saved.triggerStart !== undefined && saved.triggerEnd !== undefined) {
+            replaceRangeInContent(saved.triggerStart, saved.triggerEnd, '', 0, undefined, saved.scrollTop);
+          }
+          onPaletteRecordAudio?.();
+          break;
+        }
         case 'embed-note': {
           onPaletteModeChange?.('split');
           const ta = textareaRef.current;
@@ -827,8 +845,10 @@ export function useNoteCommands({
     insertAtCursorOrEnd,
     noteContent.length,
     onPaletteExport,
+    onPaletteInsertImage,
     onPaletteModeChange,
     onPaletteNewNote,
+    onPaletteRecordAudio,
     onPaletteToggleSidebar,
     replaceRangeInContent,
     selectedNote,

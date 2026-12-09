@@ -50,15 +50,43 @@ export const ImportDestinationModal: React.FC<ImportDestinationModalProps> = ({
 
   const ext = getFileExtension(file.name);
   const isPdfOrEpub = ext === 'pdf' || ext === 'epub';
+  const isPptx = ext === 'pptx';
+  const isXlsx = ext === 'xlsx' || ext === 'xls';
   const aiStatus = getFlashcardAiAvailability();
 
-  const flashcardOptionDesc = isPdfOrEpub
+  const notesOptionTitle = isPptx
+    ? 'Import as Structured Note'
+    : isXlsx
+    ? 'Insert as Markdown Table Note'
+    : 'Notes (Edit & Stylus Annotate)';
+
+  const notesOptionDesc = isPptx
+    ? 'Creates one Markdown section per slide with headings, bullet points, speaker notes, and embedded slide images.'
+    : isXlsx
+    ? 'Converts every spreadsheet sheet into clean Markdown tables inside an editable note.'
+    : isPdfOrEpub
+    ? 'Paginated view with synchronized stylus ink & typed Markdown/KaTeX annotations per page.'
+    : 'Opens directly in the Markdown/KaTeX split editor with stylus ink overlay.';
+
+  const flashcardOptionTitle = isPptx
+    ? 'Generate FSRS Flashcards'
+    : isXlsx
+    ? 'Import First 2 Columns as FSRS Flashcards'
+    : 'Flashcards (FSRS Deck)';
+
+  const flashcardOptionDesc = isPptx
+    ? 'Builds an FSRS deck where each Slide Title = Front and Slide Bullets / Speaker Notes (+ image) = Back.'
+    : isXlsx
+    ? 'Imports Column 1 (Front) and Column 2 (Back) from your sheets into a ready-to-study FSRS deck.'
+    : isPdfOrEpub
     ? aiStatus.available
       ? `Extracts document text and uses ${aiStatus.providerLabel} to generate FSRS flashcards automatically.`
       : 'Extracts text definitions & key sections into an FSRS deck (configure BYOK / Ollama in Settings for AI card generation).'
     : ext === 'csv'
     ? 'Auto-detects comma/semicolon/tab delimiters & headers to build an FSRS flashcard deck.'
     : 'Parses Front/Back pairs (tables, headings, Q:/A:, definitions, or JSON cards) into an FSRS deck.';
+
+  const showBooksOption = !isPptx && !isXlsx;
 
   return (
     <div
@@ -76,9 +104,19 @@ export const ImportDestinationModal: React.FC<ImportDestinationModalProps> = ({
               <FileText className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm font-bold text-white">Smart Import Destination</h2>
+              <h2 className="text-sm font-bold text-white">
+                {isPptx
+                  ? 'Import PowerPoint Slides'
+                  : isXlsx
+                  ? 'Import Excel Spreadsheet'
+                  : 'Open / Import Study File'}
+              </h2>
               <p className="text-[11px] text-oled-muted truncate">
-                Route this file to Notes, Books, or Flashcards
+                {isPptx
+                  ? 'Choose Structured Note or FSRS Flashcards'
+                  : isXlsx
+                  ? 'Choose Markdown Table Note or FSRS Flashcards'
+                  : 'Route this file to Books, Notes, or Flashcards'}
               </p>
             </div>
           </div>
@@ -108,8 +146,35 @@ export const ImportDestinationModal: React.FC<ImportDestinationModalProps> = ({
           </div>
         </div>
 
-        {/* 3-Way Destination Options */}
+        {/* Destination Options */}
         <div className="p-5 space-y-3">
+          {/* Option: Books Reader (highlighted first for PDF & EPUB) */}
+          {showBooksOption && isPdfOrEpub && (
+            <button
+              type="button"
+              disabled={isImporting}
+              onClick={() => onConfirm({ destination: 'books', alsoKeepInBooks: false })}
+              data-testid="import_destination_books"
+              className={`w-full p-3.5 rounded-2xl border text-left flex items-start gap-3 transition disabled:opacity-50 ${
+                defaultDestination === 'books'
+                  ? 'bg-emerald-500/15 border-emerald-500/60 hover:bg-emerald-500/20'
+                  : 'bg-oled-card border-oled-border hover:border-emerald-500/40 hover:bg-oled-hover'
+              }`}
+            >
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-500/35 text-emerald-300 flex items-center justify-center flex-shrink-0">
+                <BookOpen className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <span className="text-sm font-bold text-white block">
+                  Books (Distraction-Free Book Reader)
+                </span>
+                <p className="text-[11px] text-oled-muted mt-0.5 leading-snug">
+                  Saves to your Books shelf with page/chapter nav, zoom, Send Page to S-Pen Canvas, and Flashcards from Selection.
+                </p>
+              </div>
+            </button>
+          )}
+
           {/* Option 1: Open in Notes */}
           <div
             className={`rounded-2xl border transition overflow-hidden ${
@@ -127,6 +192,7 @@ export const ImportDestinationModal: React.FC<ImportDestinationModalProps> = ({
                   alsoKeepInBooks: isPdfOrEpub ? alsoKeepInBooks : false,
                 })
               }
+              data-testid="import_destination_notes"
               className="w-full p-3.5 text-left flex items-start gap-3 hover:bg-brand-500/10 transition disabled:opacity-50"
             >
               <div className="w-9 h-9 rounded-xl bg-brand-500 text-white flex items-center justify-center flex-shrink-0 shadow-sm">
@@ -134,12 +200,10 @@ export const ImportDestinationModal: React.FC<ImportDestinationModalProps> = ({
               </div>
               <div className="min-w-0 flex-1">
                 <span className="text-sm font-bold text-white block">
-                  Notes (Edit &amp; Stylus Annotate)
+                  {notesOptionTitle}
                 </span>
                 <p className="text-[11px] text-oled-muted mt-0.5 leading-snug">
-                  {isPdfOrEpub
-                    ? 'Paginated view with synchronized stylus ink & typed Markdown/KaTeX annotations per page.'
-                    : 'Opens directly in the Markdown/KaTeX split editor with stylus ink overlay.'}
+                  {notesOptionDesc}
                 </p>
               </div>
             </button>
@@ -164,35 +228,39 @@ export const ImportDestinationModal: React.FC<ImportDestinationModalProps> = ({
             )}
           </div>
 
-          {/* Option 2: Add to Books */}
-          <button
-            type="button"
-            disabled={isImporting}
-            onClick={() => onConfirm({ destination: 'books', alsoKeepInBooks: false })}
-            className={`w-full p-3.5 rounded-2xl border text-left flex items-start gap-3 transition disabled:opacity-50 ${
-              defaultDestination === 'books'
-                ? 'bg-emerald-500/10 border-emerald-500/50 hover:bg-emerald-500/15'
-                : 'bg-oled-card border-oled-border hover:border-emerald-500/40 hover:bg-oled-hover'
-            }`}
-          >
-            <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-500/35 text-emerald-300 flex items-center justify-center flex-shrink-0">
-              <BookOpen className="w-4 h-4" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <span className="text-sm font-bold text-white block">
-                Books (Digital Reader HUB)
-              </span>
-              <p className="text-[11px] text-oled-muted mt-0.5 leading-snug">
-                Routes to your Reader Library for distraction-free reading, TOC, bookmarks, and 1-tap highlights.
-              </p>
-            </div>
-          </button>
+          {/* Option 2: Add to Books (for non-PDF/EPUB text files) */}
+          {showBooksOption && !isPdfOrEpub && (
+            <button
+              type="button"
+              disabled={isImporting}
+              onClick={() => onConfirm({ destination: 'books', alsoKeepInBooks: false })}
+              data-testid="import_destination_books"
+              className={`w-full p-3.5 rounded-2xl border text-left flex items-start gap-3 transition disabled:opacity-50 ${
+                defaultDestination === 'books'
+                  ? 'bg-emerald-500/10 border-emerald-500/50 hover:bg-emerald-500/15'
+                  : 'bg-oled-card border-oled-border hover:border-emerald-500/40 hover:bg-oled-hover'
+              }`}
+            >
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-500/35 text-emerald-300 flex items-center justify-center flex-shrink-0">
+                <BookOpen className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <span className="text-sm font-bold text-white block">
+                  Books (Digital Reader HUB)
+                </span>
+                <p className="text-[11px] text-oled-muted mt-0.5 leading-snug">
+                  Routes to your Reader Library for distraction-free reading, TOC, bookmarks, and 1-tap highlights.
+                </p>
+              </div>
+            </button>
+          )}
 
           {/* Option 3: Import as Flashcards */}
           <button
             type="button"
             disabled={isImporting}
             onClick={() => onConfirm({ destination: 'flashcards', alsoKeepInBooks: false })}
+            data-testid="import_destination_flashcards"
             className={`w-full p-3.5 rounded-2xl border text-left flex items-start gap-3 transition disabled:opacity-50 ${
               defaultDestination === 'flashcards'
                 ? 'bg-accent-500/15 border-accent-500/50 hover:bg-accent-500/20'
@@ -205,7 +273,7 @@ export const ImportDestinationModal: React.FC<ImportDestinationModalProps> = ({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-sm font-bold text-white">
-                  Flashcards (FSRS Deck)
+                  {flashcardOptionTitle}
                 </span>
                 {isPdfOrEpub && aiStatus.available && (
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-accent-500/20 border border-accent-400/40 text-[9px] font-bold text-accent-200">

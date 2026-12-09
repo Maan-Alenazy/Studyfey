@@ -30,14 +30,36 @@ import {
 import { saveBlobToDevice } from './nativeBridge';
 
 export const FLASHCARD_ONLY_EXTENSIONS = ['apkg', 'colpkg', 'tsv'] as const;
-export const MULTI_PURPOSE_IMPORT_EXTENSIONS = ['pdf', 'epub', 'txt', 'md', 'json', 'csv'] as const;
+export const MULTI_PURPOSE_IMPORT_EXTENSIONS = [
+  'pdf',
+  'epub',
+  'txt',
+  'md',
+  'markdown',
+  'json',
+  'csv',
+  'docx',
+  'pptx',
+  'xlsx',
+  'xls',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'gif',
+  'mp3',
+  'm4a',
+  'wav',
+  'ogg',
+  'aac',
+] as const;
 export const ALLOWED_IMPORT_EXTENSIONS = [
   ...MULTI_PURPOSE_IMPORT_EXTENSIONS,
   ...FLASHCARD_ONLY_EXTENSIONS,
 ] as const;
 
 export const IMPORT_FILE_ACCEPT =
-  '.pdf,.epub,.txt,.md,.json,.csv,.tsv,.apkg,.colpkg,application/pdf,application/epub+zip,text/plain,text/markdown,application/json,text/csv,text/tab-separated-values,application/octet-stream';
+  '.fey,.apkg,.colpkg,.md,.markdown,.txt,.csv,.tsv,.json,.pdf,.epub,.docx,.pptx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.gif,.mp3,.m4a,.wav,.ogg,.aac,application/pdf,application/epub+zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/plain,text/markdown,application/json,text/csv,text/tab-separated-values,image/*,audio/*,application/octet-stream';
 
 export function isFlashcardOnlyExtension(ext: string): boolean {
   return (FLASHCARD_ONLY_EXTENSIONS as readonly string[]).includes(ext.toLowerCase());
@@ -62,8 +84,8 @@ export function validateImportFile(
   if (!ext || !allowed.includes(ext)) {
     const label = ext ? `.${ext}` : 'unknown format';
     const expected = options.allowBackup
-      ? 'PDF, EPUB, TXT, MD, JSON, CSV, TSV, Deck Package (.apkg/.colpkg), or .fey backup'
-      : 'PDF, EPUB, TXT, MD, JSON, CSV, TSV, or Deck Package (.apkg/.colpkg)';
+      ? 'FEY, APKG, PDF, EPUB, DOCX, PPTX, XLSX, MD, TXT, CSV, TSV, JSON, Image, or Audio'
+      : 'APKG, PDF, EPUB, DOCX, PPTX, XLSX, MD, TXT, CSV, TSV, JSON, Image, or Audio';
     return {
       valid: false,
       ext,
@@ -920,8 +942,8 @@ export async function importFileWithDestination(
     }
   }
 
-  // Text-based formats (.txt, .md, .json, .csv)
-  if (ext === 'md' || ext === 'txt' || ext === 'json' || ext === 'csv') {
+  // Text-based formats (.txt, .md, .markdown, .json, .csv)
+  if (ext === 'md' || ext === 'markdown' || ext === 'txt' || ext === 'json' || ext === 'csv') {
     const rawText = await readFileAsText(file);
 
     if (choice.destination === 'books') {

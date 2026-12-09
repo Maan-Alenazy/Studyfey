@@ -34,10 +34,15 @@ import {
   ZoomOut,
   Crop,
   Layers,
+  ImagePlus,
+  Mic,
+  Move,
 } from 'lucide-react';
 import { db } from '../db';
 import type {
   BookNavMode,
+  CanvasImageItem,
+  CanvasVoicePin,
   FlashcardBoundingBox,
   FlashcardSourceRef,
   HideTapeRegion,
@@ -119,7 +124,19 @@ import {
   translateStroke,
   type PageRect,
 } from '../utils/lassoGeometry';
-import { saveDataUrlToDevice } from '../utils/nativeBridge';
+import {
+  isAndroidNativeBridgeAvailable,
+  openNativeFilePicker,
+  saveDataUrlToDevice,
+} from '../utils/nativeBridge';
+import {
+  deleteMediaBlob,
+  getMediaBlob,
+  saveMediaBlob,
+} from '../utils/mediaStore';
+import { OrientationToggleButton } from '../components/OrientationToggleButton';
+import { AudioCaptureControl } from '../components/AudioCaptureControl';
+import { CanvasMediaOverlay } from '../components/CanvasMediaOverlay';
 import {
   HideTapeOverlay,
   type DraftTapePreview,
@@ -557,6 +574,17 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   const [activeJumpHighlight, setActiveJumpHighlight] =
     useState<FlashcardBoundingBox | null>(null);
   const jumpHighlightTimerRef = useRef<number | null>(null);
+
+  // Canvas reference images (drawn underneath ink) & voice note pins
+  const [canvasImages, setCanvasImages] = useState<CanvasImageItem[]>([]);
+  const canvasImagesRef = useRef<CanvasImageItem[]>([]);
+  const [canvasVoicePins, setCanvasVoicePins] = useState<CanvasVoicePin[]>([]);
+  const [isArrangingImages, setIsArrangingImages] = useState(false);
+  const [isVoicePinPopoverOpen, setIsVoicePinPopoverOpen] = useState(false);
+  const [canvasImagesVersion, setCanvasImagesVersion] = useState(0);
+  const canvasImageInputRef = useRef<HTMLInputElement | null>(null);
+  const loadedCanvasImageMapRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const canvasImageUrlMapRef = useRef<Map<string, string>>(new Map());
 
   // Camera pan & zoom state
   const [camera, setCamera] = useState<CameraState>({ x: 0, y: 0, zoom: 1 });
@@ -1003,6 +1031,22 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         console.warn('Could not load Hide Tape boxes for note', noteId, err);
       }
 
+      let loadedCanvasImages: CanvasImageItem[] = [];
+      let loadedVoicePins: CanvasVoicePin[] = [];
+      try {
+        const noteRecord = await db.notes.get(noteId);
+        if (noteRecord) {
+          if (Array.isArray(noteRecord.canvasImages)) {
+            loadedCanvasImages = noteRecord.canvasImages;
+          }
+          if (Array.isArray(noteRecord.canvasVoicePins)) {
+            loadedVoicePins = noteRecord.canvasVoicePins;
+          }
+        }
+      } catch {
+        // ignore
+      }
+
       if (isMounted) {
         setStrokes(loadedStrokes);
         strokesRef.current = loadedStrokes;
@@ -1010,6 +1054,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         setHistoryRedoStack([]);
         setSelectedStrokeIds(new Set());
         setHideTapeBoxes(loadedBoxes);
+        setCanvasImages(loadedCanvasImages);
+        canvasImagesRef.current = loadedCanvasImages;
+        setCanvasVoicePins(loadedVoicePins);
+        setIsArrangingImages(false);
+        setIsVoicePinPopoverOpen(false);
       }
     };
     committedCacheMetaRef.current = null;
@@ -1021,6 +1070,212 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       isMounted = false;
     };
   }, [noteId, clearActiveLayer]);
+
+  // Keep canvasImagesRef synced and hydrate HTMLImageElements from IndexedDB mediaStore
+  useEffect(() => {
+    canvasImagesRef.current = canvasImages;
+    let cancelled = false;
+    const missing = canvasImages.filter(
+      (item) => item.mediaId && !loadedCanvasImageMapRef.current.has(item.mediaId)
+    );
+    if (missing.length === 0) return;
+
+    void (async () => {
+      let loadedAny = false;
+      for (const item of missing) {
+        const rec = await getMediaBlob(item.mediaId);
+        if (cancelled || !rec || !rec.blob) continue;
+        const url = URL.createObjectURL(rec.blob);
+        canvasImageUrlMapRef.current.set(item.mediaId, url);
+        await new Promise<void>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            if (!cancelled) {
+              loadedCanvasImageMapRef.current.set(item.mediaId, img);
+              loadedAny = true;
+            }
+            resolve();
+          };
+          img.onerror = () => resolve();
+          img.src = url;
+        });
+      }
+      if (!cancelled && loadedAny) {
+        setCanvasImagesVersion((v) => v + 1);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [canvasImages]);
+
+  useEffect(() => {
+    return () => {
+      canvasImageUrlMapRef.current.forEach((url) => URL.revokeObjectURL(url));
+      canvasImageUrlMapRef.current.clear();
+      loadedCanvasImageMapRef.current.clear();
+    };
+  }, []);
+
+  const persistCanvasImages = useCallback(
+    (next: CanvasImageItem[]) => {
+      setCanvasImages(next);
+      canvasImagesRef.current = next;
+      setCanvasImagesVersion((v) => v + 1);
+      void db.notes.update(noteId, { canvasImages: next, updatedAt: Date.now() });
+    },
+    [noteId]
+  );
+
+  const persistCanvasVoicePins = useCallback(
+    (next: CanvasVoicePin[]) => {
+      setCanvasVoicePins(next);
+      void db.notes.update(noteId, { canvasVoicePins: next, updatedAt: Date.now() });
+    },
+    [noteId]
+  );
+
+  const getViewportCenterCanonicalWorld = useCallback((): { x: number; y: number } => {
+    const area = canvasAreaRef.current || containerRef.current;
+    const w = area?.clientWidth || 700;
+    const h = area?.clientHeight || 500;
+    const cam = cameraRef.current;
+    const visWorld = screenToWorld(w * 0.5, h * 0.45, cam);
+    if (canvasMode === 'paged' && notesNavModeRef.current !== 'vertical') {
+      const count = Math.max(1, pageCount || 1);
+      let targetIdx = 0;
+      if (notesNavModeRef.current === 'floating') {
+        targetIdx = Math.min(count - 1, Math.max(0, floatingPageIndexRef.current));
+      } else {
+        const dim = PAGE_DIMENSIONS[pageSize] || PAGE_DIMENSIONS.a4;
+        const centerWorldX = (w / 2 - cam.x) / Math.max(0.1, cam.zoom);
+        const computedIdx = Math.floor((centerWorldX - PAGE_TOP_MARGIN) / (dim.width + PAGE_GAP));
+        targetIdx = Math.min(count - 1, Math.max(0, computedIdx));
+      }
+      const rect = getPageRect(targetIdx, pageSize);
+      return {
+        x: Math.round(rect.x + rect.width * 0.5),
+        y: Math.round(rect.y + rect.height * 0.35),
+      };
+    }
+    return { x: Math.round(visWorld.x), y: Math.round(visWorld.y) };
+  }, [canvasMode, pageSize, pageCount]);
+
+  const handleInsertCanvasImageFile = useCallback(
+    async (file: File) => {
+      try {
+        const saved = await saveMediaBlob(file, {
+          kind: 'image',
+          name: file.name || 'Reference Image',
+          mimeType: file.type || undefined,
+        });
+        const url = URL.createObjectURL(saved.blob);
+        canvasImageUrlMapRef.current.set(saved.id, url);
+        const dims = await new Promise<{ w: number; h: number }>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            loadedCanvasImageMapRef.current.set(saved.id, img);
+            const maxDim = 360;
+            const natW = img.naturalWidth || 320;
+            const natH = img.naturalHeight || 240;
+            const scale = Math.min(1, maxDim / Math.max(natW, natH));
+            resolve({
+              w: Math.max(100, Math.round(natW * scale)),
+              h: Math.max(80, Math.round(natH * scale)),
+            });
+          };
+          img.onerror = () => resolve({ w: 280, h: 200 });
+          img.src = url;
+        });
+
+        const center = getViewportCenterCanonicalWorld();
+        const newItem: CanvasImageItem = {
+          id: `cimg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          mediaId: saved.id,
+          x: Math.round(center.x - dims.w / 2),
+          y: Math.round(center.y - dims.h / 2),
+          width: dims.w,
+          height: dims.h,
+          name: saved.name,
+          createdAt: Date.now(),
+        };
+        persistCanvasImages([...canvasImagesRef.current, newItem]);
+        setIsArrangingImages(true);
+        showCanvasToast('Image added under ink — drag or resize, then tap Done', 2600);
+      } catch (err) {
+        showCanvasToast(
+          `Could not insert image: ${(err as Error)?.message || 'error'}`,
+          2400
+        );
+      }
+    },
+    [getViewportCenterCanonicalWorld, persistCanvasImages, showCanvasToast]
+  );
+
+  const handleTriggerCanvasImagePicker = async () => {
+    if (isAndroidNativeBridgeAvailable()) {
+      try {
+        const picked = await openNativeFilePicker('image/*,.png,.jpg,.jpeg,.webp,.gif');
+        if (picked) {
+          await handleInsertCanvasImageFile(picked);
+        }
+        return;
+      } catch {
+        // fallback to input
+      }
+    }
+    canvasImageInputRef.current?.click();
+  };
+
+  const handleUpdateCanvasImage = useCallback(
+    (id: string, patch: Partial<CanvasImageItem>) => {
+      const next = canvasImagesRef.current.map((img) =>
+        img.id === id ? { ...img, ...patch } : img
+      );
+      persistCanvasImages(next);
+    },
+    [persistCanvasImages]
+  );
+
+  const handleDeleteCanvasImage = useCallback(
+    (id: string) => {
+      const target = canvasImagesRef.current.find((img) => img.id === id);
+      const next = canvasImagesRef.current.filter((img) => img.id !== id);
+      persistCanvasImages(next);
+      if (target?.mediaId) {
+        void deleteMediaBlob(target.mediaId);
+      }
+      if (next.length === 0) setIsArrangingImages(false);
+    },
+    [persistCanvasImages]
+  );
+
+  const handleUpdateCanvasVoicePin = useCallback(
+    (id: string, patch: Partial<CanvasVoicePin>) => {
+      setCanvasVoicePins((prev) => {
+        const next = prev.map((p) => (p.id === id ? { ...p, ...patch } : p));
+        void db.notes.update(noteId, { canvasVoicePins: next, updatedAt: Date.now() });
+        return next;
+      });
+    },
+    [noteId]
+  );
+
+  const handleDeleteCanvasVoicePin = useCallback(
+    (id: string) => {
+      setCanvasVoicePins((prev) => {
+        const target = prev.find((p) => p.id === id);
+        const next = prev.filter((p) => p.id !== id);
+        void db.notes.update(noteId, { canvasVoicePins: next, updatedAt: Date.now() });
+        if (target?.mediaId) {
+          void deleteMediaBlob(target.mediaId);
+        }
+        return next;
+      });
+    },
+    [noteId]
+  );
 
   const safePageCount = Math.max(1, pageCount || 1);
 
@@ -1267,6 +1522,45 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     [canvasMode, pageSize, safePageCount, notesNavMode, floatingPageIndex]
   );
 
+  // Draw reference images directly onto committedCanvas (on top of paper sheet, STRICTLY underneath S-Pen highlighter & ink strokes)
+  const drawCanvasImagesOnCtx = useCallback(
+    (ctx: CanvasRenderingContext2D, dpr: number, cam: CameraState) => {
+      const imgs = canvasImagesRef.current;
+      if (!imgs || imgs.length === 0) return;
+      const mode = notesNavModeRef.current;
+      const activeFloatingIdx = Math.min(
+        safePageCount - 1,
+        Math.max(0, floatingPageIndexRef.current)
+      );
+
+      ctx.save();
+      ctx.setTransform(
+        dpr * cam.zoom,
+        0,
+        0,
+        dpr * cam.zoom,
+        cam.x * dpr,
+        cam.y * dpr
+      );
+      for (const item of imgs) {
+        const el = loadedCanvasImageMapRef.current.get(item.mediaId);
+        if (!el || !el.complete || el.naturalWidth <= 0) continue;
+        let drawX = item.x;
+        let drawY = item.y;
+        if (canvasMode === 'paged' && mode !== 'vertical') {
+          const pIdx = getCanonicalPageIndexForY(item.y, pageSize, safePageCount);
+          if (mode === 'floating' && pIdx !== activeFloatingIdx) continue;
+          const off = getPageVisualOffset(pIdx, pageSize, mode);
+          drawX += off.dx;
+          drawY += off.dy;
+        }
+        ctx.drawImage(el, drawX, drawY, item.width, item.height);
+      }
+      ctx.restore();
+    },
+    [canvasMode, pageSize, safePageCount]
+  );
+
   // Draw Lasso selection bounding box, active freeform lasso polygon, and live eraser radius ring
   const drawToolOverlays = useCallback(
     (
@@ -1451,6 +1745,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       ctx.save();
       applyPagedClipIfNeeded(ctx, dpr, cam);
+      drawCanvasImagesOnCtx(ctx, dpr, cam);
       ctx.drawImage(layers.highlightCanvas, 0, 0);
       ctx.drawImage(layers.inkCanvas, 0, 0);
       ctx.restore();
@@ -1481,6 +1776,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       ensureLayerBuffers,
       drawPagedSheets,
       applyPagedClipIfNeeded,
+      drawCanvasImagesOnCtx,
       drawToolOverlays,
       canvasMode,
       pageSize,
@@ -1490,6 +1786,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       effectivePageBackground,
       autoInvertInk,
       stylusSettings,
+      canvasImagesVersion,
     ]
   );
 
@@ -1579,6 +1876,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         drawPagedSheets(ctx, dpr, cam, viewWidth, viewHeight);
         ctx.save();
         applyPagedClipIfNeeded(ctx, dpr, cam);
+        drawCanvasImagesOnCtx(ctx, dpr, cam);
         ctx.drawImage(layers.highlightCanvas, 0, 0);
         ctx.drawImage(layers.inkCanvas, 0, 0);
         ctx.restore();
@@ -1608,7 +1906,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           stylusSettings: settings,
         });
 
-        // 2. Stamp directly onto committedCanvas (ink sits on top of paper & highlighters)
+        // 2. Stamp directly onto committedCanvas (ink sits on top of paper, images & highlighters)
         ctx.save();
         applyPagedClipIfNeeded(ctx, dpr, cam);
         ctx.setTransform(
@@ -1633,6 +1931,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       applyPagedClipIfNeeded,
       autoInvertInk,
       canvasMode,
+      drawCanvasImagesOnCtx,
       drawPagedSheets,
       effectivePageBackground,
       ensureLayerBuffers,
@@ -4820,6 +5119,68 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
           >
             <Download className="w-4 h-4" />
           </button>
+
+          <div className="h-4 w-[1px] bg-oled-border mx-0.5" />
+
+          {/* Insert Reference Image underneath ink strokes + Arrange toggle */}
+          <button
+            type="button"
+            data-testid="canvas_insert_image_button"
+            onClick={() => void handleTriggerCanvasImagePicker()}
+            className="flex items-center gap-1 px-2 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 text-xs font-semibold transition"
+            title="Insert reference image onto canvas underneath S-Pen ink strokes"
+          >
+            <ImagePlus className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Image</span>
+          </button>
+          <input
+            ref={canvasImageInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) void handleInsertCanvasImageFile(f);
+            }}
+          />
+
+          {canvasImages.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setIsArrangingImages((prev) => !prev)}
+              className={`flex items-center gap-1 px-2 py-1.5 rounded-xl border text-xs font-semibold transition ${
+                isArrangingImages
+                  ? 'bg-emerald-500 border-emerald-400 text-zinc-950 shadow'
+                  : 'bg-oled-bg border-oled-border text-emerald-300 hover:bg-oled-hover'
+              }`}
+              title="Move or resize reference images on canvas"
+            >
+              <Move className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">
+                {isArrangingImages ? 'Done' : 'Arrange'}
+              </span>
+            </button>
+          )}
+
+          {/* Attach Voice-Note Pin onto Canvas */}
+          <button
+            type="button"
+            data-testid="canvas_voice_pin_button"
+            onClick={() => setIsVoicePinPopoverOpen((prev) => !prev)}
+            className={`flex items-center gap-1 px-2 py-1.5 rounded-xl border text-xs font-semibold transition ${
+              isVoicePinPopoverOpen
+                ? 'bg-rose-500 border-rose-400 text-white shadow'
+                : 'bg-rose-500/15 border-rose-500/35 text-rose-300 hover:bg-rose-500/25'
+            }`}
+            title="Pin a recorded or uploaded voice note onto this canvas page"
+          >
+            <Mic className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Voice Pin</span>
+          </button>
+
+          {/* Compact Orientation Lock Toggle (Auto / Landscape / Portrait) */}
+          <OrientationToggleButton />
         </div>
       </div>
 
@@ -4948,6 +5309,68 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             </div>
           </div>
         )}
+
+        {/* Voice-Note Pin Capture Popover */}
+        {isVoicePinPopoverOpen && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute top-3 right-3 z-40 w-72 p-3 rounded-2xl bg-oled-panel/95 border border-rose-500/50 shadow-2xl space-y-2"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                <Mic className="w-3.5 h-3.5 text-rose-400" />
+                Drop Voice-Note Pin
+              </span>
+              <button
+                type="button"
+                onClick={() => setIsVoicePinPopoverOpen(false)}
+                className="p-1 rounded-lg text-oled-muted hover:text-white"
+                aria-label="Close voice pin popover"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <p className="text-[11px] text-oled-muted">
+              Record or attach audio to pin it on Page {currentPageIndex}. Drag the pin anywhere after placing.
+            </p>
+            <AudioCaptureControl
+              defaultLabel={`Page ${currentPageIndex} Voice`}
+              onCaptured={(rec) => {
+                const center = getViewportCenterCanonicalWorld();
+                const newPin: CanvasVoicePin = {
+                  id: `vpin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  mediaId: rec.id,
+                  x: center.x,
+                  y: center.y,
+                  label: rec.name || `Page ${currentPageIndex} Voice`,
+                  durationMs: rec.durationMs,
+                  createdAt: Date.now(),
+                };
+                persistCanvasVoicePins([...canvasVoicePins, newPin]);
+                setIsVoicePinPopoverOpen(false);
+                showCanvasToast('Voice pin placed — tap to play or drag to move', 2200);
+              }}
+            />
+          </div>
+        )}
+
+        {/* Reference Image Transform Handles & Movable Voice-Note Pins Overlay */}
+        <CanvasMediaOverlay
+          images={canvasImages}
+          voicePins={canvasVoicePins}
+          camera={camera}
+          canvasMode={canvasMode}
+          pageSize={pageSize}
+          safePageCount={safePageCount}
+          notesNavMode={notesNavMode}
+          floatingPageIndex={floatingPageIndex}
+          isArrangingImages={isArrangingImages}
+          onFinishArrangingImages={() => setIsArrangingImages(false)}
+          onUpdateImage={handleUpdateCanvasImage}
+          onDeleteImage={handleDeleteCanvasImage}
+          onUpdateVoicePin={handleUpdateCanvasVoicePin}
+          onDeleteVoicePin={handleDeleteCanvasVoicePin}
+        />
 
         {/* Starnote-Style Masking Tape & Occlusion Overlay */}
         <HideTapeOverlay

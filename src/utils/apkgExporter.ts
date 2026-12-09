@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { getFlashcardMediaBlob } from '../db/flashcardMediaDb';
+import { getMediaBlob, mediaExtensionFromMime } from './mediaStore';
 import type { Deck, Flashcard } from '../types';
 import { loadSqlJsOffline } from './apkgImporter';
 import { State } from './fsrs';
@@ -117,6 +118,25 @@ async function resolveCardImageBytes(
     }
   }
 
+  return null;
+}
+
+async function resolveCardAudioBytes(
+  audioId?: string
+): Promise<{ bytes: Uint8Array; ext: string } | null> {
+  if (!audioId) return null;
+  try {
+    const record = await getMediaBlob(audioId);
+    if (record && record.blob) {
+      const buf = await record.blob.arrayBuffer();
+      return {
+        bytes: new Uint8Array(buf),
+        ext: mediaExtensionFromMime(record.mimeType || record.blob.type, 'audio'),
+      };
+    }
+  } catch {
+    // ignore missing audio blob
+  }
   return null;
 }
 
@@ -482,6 +502,28 @@ async function buildAnkiApkgBlob(
         backHtml = backHtml
           ? `<img src="${mediaName}"><br>${backHtml}`
           : `<img src="${mediaName}">`;
+      }
+
+      const frontAudio = await resolveCardAudioBytes(card.frontAudioId);
+      if (frontAudio) {
+        const key = String(mediaCounter++);
+        const mediaName = `studyfey_audio_${key}.${frontAudio.ext}`;
+        mediaMap[key] = mediaName;
+        zip.file(key, frontAudio.bytes);
+        frontHtml = frontHtml
+          ? `${frontHtml}<br>[sound:${mediaName}]`
+          : `[sound:${mediaName}]`;
+      }
+
+      const backAudio = await resolveCardAudioBytes(card.backAudioId);
+      if (backAudio) {
+        const key = String(mediaCounter++);
+        const mediaName = `studyfey_audio_${key}.${backAudio.ext}`;
+        mediaMap[key] = mediaName;
+        zip.file(key, backAudio.bytes);
+        backHtml = backHtml
+          ? `${backHtml}<br>[sound:${mediaName}]`
+          : `[sound:${mediaName}]`;
       }
 
       if (!frontHtml && !backHtml) continue;

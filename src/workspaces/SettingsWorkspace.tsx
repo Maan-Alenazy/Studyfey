@@ -37,6 +37,7 @@ import {
   restoreNotebookFromFey,
   serializeVaultToFeyBundle,
 } from '../utils/feyBackup';
+import { restoreSerializedMediaRecords } from '../utils/mediaStore';
 import {
   loadFeynmanAiPreferences,
   saveFeynmanAiPreferences,
@@ -508,6 +509,10 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
             }
           }
         );
+
+        if (Array.isArray(data.mediaBlobs) && data.mediaBlobs.length > 0) {
+          await restoreSerializedMediaRecords(data.mediaBlobs);
+        }
 
         setStatusMessage({ text: 'Vault restored successfully!', type: 'success' });
         await loadStats();

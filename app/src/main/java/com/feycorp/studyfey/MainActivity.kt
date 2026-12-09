@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
@@ -745,6 +746,19 @@ class MainActivity : ComponentActivity() {
                     mimeTypes.add("text/plain")
                     mimeTypes.add("application/octet-stream")
                 }
+                token == ".docx" || token == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> {
+                    mimeTypes.add("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                    mimeTypes.add("application/octet-stream")
+                }
+                token == ".pptx" || token == "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> {
+                    mimeTypes.add("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+                    mimeTypes.add("application/octet-stream")
+                }
+                token == ".xlsx" || token == ".xls" || token == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" || token == "application/vnd.ms-excel" -> {
+                    mimeTypes.add("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                    mimeTypes.add("application/vnd.ms-excel")
+                    mimeTypes.add("application/octet-stream")
+                }
                 token == ".apkg" || token == ".colpkg" || token == "application/apkg" || token == "application/zip" || token == "application/x-anki-package" -> {
                     mimeTypes.add("application/apkg")
                     mimeTypes.add("application/x-anki-package")
@@ -769,6 +783,9 @@ class MainActivity : ComponentActivity() {
                     mimeTypes.add("application/octet-stream")
                     mimeTypes.add("text/plain")
                 }
+                token == "image/*" -> {
+                    mimeTypes.add("image/*")
+                }
                 token == ".png" || token == "image/png" -> {
                     mimeTypes.add("image/png")
                 }
@@ -778,14 +795,34 @@ class MainActivity : ComponentActivity() {
                 token == ".webp" || token == "image/webp" -> {
                     mimeTypes.add("image/webp")
                 }
+                token == ".gif" || token == "image/gif" -> {
+                    mimeTypes.add("image/gif")
+                }
                 token == ".svg" || token == "image/svg+xml" -> {
                     mimeTypes.add("image/svg+xml")
+                }
+                token == "audio/*" -> {
+                    mimeTypes.add("audio/*")
+                }
+                token == ".mp3" || token == "audio/mpeg" || token == "audio/mp3" -> {
+                    mimeTypes.add("audio/mpeg")
+                }
+                token == ".wav" || token == "audio/wav" || token == "audio/x-wav" -> {
+                    mimeTypes.add("audio/wav")
+                }
+                token == ".m4a" || token == ".aac" || token == "audio/mp4" || token == "audio/aac" -> {
+                    mimeTypes.add("audio/mp4")
+                    mimeTypes.add("audio/aac")
+                }
+                token == ".ogg" || token == ".opus" || token == "audio/ogg" -> {
+                    mimeTypes.add("audio/ogg")
                 }
                 token == ".mp4" || token == "video/mp4" -> {
                     mimeTypes.add("video/mp4")
                 }
-                token == ".webm" || token == "video/webm" -> {
+                token == ".webm" || token == "video/webm" || token == "audio/webm" -> {
                     mimeTypes.add("video/webm")
+                    mimeTypes.add("audio/webm")
                 }
                 token.contains("/") && token != "*/*" -> {
                     mimeTypes.add(token)
@@ -990,6 +1027,10 @@ class MainActivity : ComponentActivity() {
         val ext = when (cleanMime) {
             "application/pdf" -> ".pdf"
             "application/epub+zip", "application/epub" -> ".epub"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> ".docx"
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> ".pptx"
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> ".xlsx"
+            "application/vnd.ms-excel" -> ".xls"
             "application/apkg", "application/x-anki-package" -> ".apkg"
             "text/markdown", "text/x-markdown" -> ".md"
             "text/plain" -> ".txt"
@@ -1000,7 +1041,14 @@ class MainActivity : ComponentActivity() {
             "image/png" -> ".png"
             "image/jpeg" -> ".jpg"
             "image/webp" -> ".webp"
+            "image/gif" -> ".gif"
             "image/svg+xml" -> ".svg"
+            "audio/mpeg", "audio/mp3" -> ".mp3"
+            "audio/wav", "audio/x-wav" -> ".wav"
+            "audio/mp4", "audio/x-m4a" -> ".m4a"
+            "audio/aac" -> ".aac"
+            "audio/ogg" -> ".ogg"
+            "audio/webm" -> ".webm"
             "video/mp4" -> ".mp4"
             "video/webm" -> ".webm"
             else -> ""
@@ -1012,6 +1060,10 @@ class MainActivity : ComponentActivity() {
         return when (name.substringAfterLast('.', "").lowercase()) {
             "pdf" -> "application/pdf"
             "epub" -> "application/epub+zip"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "xls" -> "application/vnd.ms-excel"
             "apkg", "colpkg" -> "application/apkg"
             "csv" -> "text/csv"
             "tsv" -> "text/tab-separated-values"
@@ -1023,7 +1075,13 @@ class MainActivity : ComponentActivity() {
             "png" -> "image/png"
             "jpg", "jpeg" -> "image/jpeg"
             "webp" -> "image/webp"
+            "gif" -> "image/gif"
             "svg" -> "image/svg+xml"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg", "opus" -> "audio/ogg"
             "mp4", "m4v" -> "video/mp4"
             "webm" -> "video/webm"
             else -> "application/octet-stream"
@@ -1598,6 +1656,20 @@ class MainActivity : ComponentActivity() {
                 .put("deckId", target.first)
                 .put("cardId", target.second)
                 .toString()
+        }
+
+        @JavascriptInterface
+        fun setScreenOrientation(mode: String): Boolean {
+            val normalized = mode.trim().lowercase()
+            val targetOrientation = when (normalized) {
+                "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            runOnUiThread {
+                requestedOrientation = targetOrientation
+            }
+            return true
         }
     }
 

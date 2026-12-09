@@ -41,6 +41,7 @@ interface StudyFeyAndroidBridgeApi {
   ): boolean;
   cancelFsrsReminder?(notificationId: number): boolean;
   consumePendingNotificationTarget?(): string;
+  setScreenOrientation?(mode: string): boolean;
 }
 
 declare global {

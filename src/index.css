@@ -544,4 +544,21 @@ html:not(.dark) ::-webkit-scrollbar-thumb:hover {
   color: #7dd3fc !important;
 }
 
+/* Landscape-adaptive 50% / 50% Split & Canvas writing grid */
+.studyfey-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (min-width: 768px), (orientation: landscape) and (min-width: 600px) {
+  .studyfey-split-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+
+html[data-orientation-lock='landscape'] .studyfey-split-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+
 

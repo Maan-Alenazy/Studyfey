@@ -25,6 +25,8 @@ import {
 import { EmbedBlockRenderer, dispatchVideoSeekEvent } from './EmbedBlockRenderer';
 import { BlendedNoteTransclusion } from './BlendedNoteTransclusion';
 import { BlendedImageEmbed } from './BlendedImageEmbed';
+import { InlineMediaImage } from './InlineMediaImage';
+import { InlineAudioPlayer } from './InlineAudioPlayer';
 
 export interface RichNoteRendererProps {
   content: string;
@@ -201,6 +203,8 @@ interface ParsedBlock {
     | 'web'
     | 'video'
     | 'image'
+    | 'media-image'
+    | 'media-audio'
     | 'transclusion'
     | 'toc'
     | 'breadcrumb'
@@ -339,6 +343,36 @@ function parseBlocks(content: string): ParsedBlock[] {
         raw: trimmed,
         lineIndex: i,
         meta: { inside: imageMatch[1] },
+      });
+      i++;
+      continue;
+    }
+
+    // 5b. Offline IndexedDB Markdown Image: ![caption](studyfey-media://<mediaId>)
+    const mediaImgMatch = trimmed.match(/^!\[([^\]]*)\]\(studyfey-media:\/\/([a-zA-Z0-9_-]+)\)$/i);
+    if (mediaImgMatch) {
+      blocks.push({
+        type: 'media-image',
+        raw: trimmed,
+        lineIndex: i,
+        meta: { alt: mediaImgMatch[1] || 'Attached image', mediaId: mediaImgMatch[2] },
+      });
+      i++;
+      continue;
+    }
+
+    // 5c. Offline IndexedDB Audio Note: [[audio:<mediaId>|Label]] or [audio:<mediaId>|Label]
+    const mediaAudioMatch = trimmed.match(
+      /^(?:\[\[audio:([a-zA-Z0-9_-]+)(?:\|([^\]]+))?\]\]|\[audio:([a-zA-Z0-9_-]+)(?:\|([^\]]+))?\])$/i
+    );
+    if (mediaAudioMatch) {
+      const mediaId = mediaAudioMatch[1] || mediaAudioMatch[3];
+      const label = (mediaAudioMatch[2] || mediaAudioMatch[4] || '').trim();
+      blocks.push({
+        type: 'media-audio',
+        raw: trimmed,
+        lineIndex: i,
+        meta: { mediaId, label },
       });
       i++;
       continue;
@@ -555,10 +589,23 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
               );
             }
 
-            // WikiLink [[Note]] or [[Note#Heading]]
+            // WikiLink [[Note]] or [[Note#Heading]] (or inline [[audio:<mediaId>|label]])
             const wikiMatch = tok.match(/^\[\[([^\[\]\n]+)\]\]$/);
             if (wikiMatch) {
               const refText = wikiMatch[1].trim();
+              const inlineAudioMatch = refText.match(/^audio:([a-zA-Z0-9_-]+)(?:\|(.+))?$/i);
+              if (inlineAudioMatch) {
+                return (
+                  <span key={tIdx} className="block my-1.5">
+                    <InlineAudioPlayer
+                      mediaId={inlineAudioMatch[1]}
+                      label={inlineAudioMatch[2]?.trim()}
+                      compact
+                      isLightPaper={isLightPaper}
+                    />
+                  </span>
+                );
+              }
               const parsedRef = parseWikiReference(refText);
               const target = findNoteByTitle(allNotes, parsedRef.noteTitle);
               return (
@@ -792,6 +839,28 @@ export const RichNoteRenderer: React.FC<RichNoteRendererProps> = ({
               key={idx}
               assetId={assetId}
               alt={parsed.params.alt}
+              isLightPaper={isLightPaper}
+            />
+          );
+        }
+
+        if (blk.type === 'media-image' && blk.meta?.mediaId) {
+          return (
+            <InlineMediaImage
+              key={idx}
+              mediaId={blk.meta.mediaId}
+              alt={blk.meta.alt}
+              isLightPaper={isLightPaper}
+            />
+          );
+        }
+
+        if (blk.type === 'media-audio' && blk.meta?.mediaId) {
+          return (
+            <InlineAudioPlayer
+              key={idx}
+              mediaId={blk.meta.mediaId}
+              label={blk.meta.label || undefined}
               isLightPaper={isLightPaper}
             />
           );

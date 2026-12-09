@@ -24,6 +24,7 @@ import {
   Layout,
   LayoutTemplate,
   Link2,
+  Mic,
   Minus,
   Network,
   Search,
@@ -128,6 +129,8 @@ export interface NotePaletteDispatchDetail {
     | 'embed-video'
     | 'embed-image'
     | 'embed-note'
+    | 'insert-image-file'
+    | 'record-audio'
     | 'insert-h1'
     | 'insert-h2'
     | 'insert-h3'
@@ -469,11 +472,31 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         run: () => ensureNotesAndDispatch({ action: 'embed-video' }),
       },
       {
+        id: 'pal-insert-image-file',
+        label: 'Insert Image (Gallery / Camera)',
+        group: 'Media & Embeds',
+        shortcut: '/photo',
+        description: 'Pick or take an offline image stored in IndexedDB',
+        keywords: 'photo gallery camera picture png jpg webp upload image',
+        icon: <ImageIcon className="w-3.5 h-3.5 text-emerald-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'insert-image-file' }),
+      },
+      {
+        id: 'pal-record-audio',
+        label: 'Record / Attach Audio Note',
+        group: 'Media & Embeds',
+        shortcut: '/audio',
+        description: 'Record a voice note or attach an audio file with inline player',
+        keywords: 'audio voice mic record mp3 wav sound lecture',
+        icon: <Mic className="w-3.5 h-3.5 text-rose-400" />,
+        run: () => ensureNotesAndDispatch({ action: 'record-audio' }),
+      },
+      {
         id: 'pal-embed-image',
-        label: 'Image Block',
+        label: 'Image Block (URL or Asset)',
         group: 'Media & Embeds',
         shortcut: '/image',
-        description: 'Insert a local image or diagram stored offline in IndexedDB',
+        description: 'Insert a local image or diagram block',
         keywords: 'photo png jpg webp diagram picture',
         icon: <ImageIcon className="w-3.5 h-3.5 text-emerald-400" />,
         run: () => ensureNotesAndDispatch({ action: 'embed-image' }),

@@ -67,12 +67,11 @@ import {
   toggleAppFullscreen,
 } from './utils/fullscreen';
 import {
-  getFileExtension,
-  IMPORT_FILE_ACCEPT,
-  importFileWithDestination,
-  isFlashcardOnlyExtension,
-  validateImportFile,
-} from './utils/fileExport';
+  classifyUniversalFile,
+  importUniversalFile,
+  isUniversalSupportedFile,
+  UNIVERSAL_IMPORT_ACCEPT,
+} from './utils/universalImporter';
 import {
   cleanupIncomingNativeFile,
   consumePendingNativeImports,
@@ -93,6 +92,7 @@ import {
   maybeRunScheduledAutoBackup,
   VAULT_RESTORED_EVENT,
 } from './utils/vaultBackup';
+import { restoreSavedOrientationOnStartup } from './utils/screenOrientation';
 
 export const App: React.FC = () => {
   // Hash-based routing for 100% reliable local, Vercel, and Capacitor file:// WebView operation
@@ -220,6 +220,10 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('orientationchange', onResize);
   }, []);
 
+  useEffect(() => {
+    restoreSavedOrientationOnStartup();
+  }, []);
+
   const handleToggleFileVault = useCallback(() => {
     if (currentTab !== 'files') {
       setCurrentTab('files');
@@ -304,21 +308,26 @@ export const App: React.FC = () => {
       file: File,
       context?: { folderId?: string | null; defaultDestination?: 'notes' | 'books' | 'flashcards' }
     ) => {
-      const check = validateImportFile(file, { allowBackup: true });
-      if (!check.valid) {
+      if (!isUniversalSupportedFile(file)) {
         showIncomingToast(
-          check.error ||
-            'Unsupported file type. Supported formats: APKG, COLPKG, TSV, CSV, PDF, EPUB, TXT, MD, JSON.',
+          `Unsupported file "${file.name}". Supported: .fey, .apkg, .md, .txt, .csv, .pdf, .epub, .docx, .pptx, .xlsx, images, and audio.`,
           'error'
         );
         return;
       }
 
-      const ext = getFileExtension(file.name);
-      // .fey backups restore directly without asking a destination
-      if (ext === 'fey') {
+      const category = classifyUniversalFile(file.name, file.type);
+
+      // Direct one-step imports: .fey, .docx, images, audio
+      if (
+        category === 'fey' ||
+        category === 'docx' ||
+        category === 'image' ||
+        category === 'audio'
+      ) {
+        setIsAutoImportingFlashcards(file.name);
         try {
-          const result = await importFileWithDestination(
+          const result = await importUniversalFile(
             file,
             { destination: 'notes', alsoKeepInBooks: false },
             { folderId: context?.folderId ?? null, allowBackup: true }
@@ -329,19 +338,28 @@ export const App: React.FC = () => {
             setActiveNoteId(result.note.id);
             setCurrentTab('files');
             window.location.hash = '#/files';
+            if (category === 'image') {
+              window.setTimeout(() => {
+                window.dispatchEvent(
+                  new CustomEvent('studyfey:tour-set-mode', { detail: { mode: 'split' } })
+                );
+              }, 80);
+            }
           }
           showIncomingToast(result.message, 'success');
         } catch (err) {
           showIncomingToast(`Import failed: ${(err as Error).message}`, 'error');
+        } finally {
+          setIsAutoImportingFlashcards(null);
         }
         return;
       }
 
       // Flashcard-only formats (.apkg, .colpkg, .tsv): auto-unpack straight into Flashcards
-      if (isFlashcardOnlyExtension(ext)) {
+      if (category === 'flashcards') {
         setIsAutoImportingFlashcards(file.name);
         try {
-          const result = await importFileWithDestination(
+          const result = await importUniversalFile(
             file,
             { destination: 'flashcards', alsoKeepInBooks: false },
             { folderId: context?.folderId ?? null, allowBackup: true }
@@ -371,10 +389,16 @@ export const App: React.FC = () => {
         return;
       }
 
+      // PDF & EPUB default to the distraction-free Book Reader unless explicitly requested otherwise
+      const smartDefault: 'notes' | 'books' | 'flashcards' =
+        category === 'book'
+          ? context?.defaultDestination ?? 'books'
+          : context?.defaultDestination ?? 'notes';
+
       setPendingImport({
         file,
         folderId: context?.folderId ?? null,
-        defaultDestination: context?.defaultDestination ?? 'notes',
+        defaultDestination: smartDefault,
       });
     },
     [showIncomingToast]
@@ -384,7 +408,7 @@ export const App: React.FC = () => {
     if (!pendingImport || isImportingFile) return;
     setIsImportingFile(true);
     try {
-      const result = await importFileWithDestination(pendingImport.file, choice, {
+      const result = await importUniversalFile(pendingImport.file, choice, {
         folderId: pendingImport.folderId ?? null,
         allowBackup: true,
       });
@@ -432,11 +456,11 @@ export const App: React.FC = () => {
   };
 
   const triggerGlobalImport = async () => {
-    const defaultDest: 'notes' | 'books' | 'flashcards' =
-      currentTab === 'cards' ? 'flashcards' : currentTab === 'books' ? 'books' : 'notes';
+    const defaultDest: 'notes' | 'books' | 'flashcards' | undefined =
+      currentTab === 'cards' ? 'flashcards' : currentTab === 'books' ? 'books' : undefined;
     if (isAndroidNativeBridgeAvailable()) {
       try {
-        const picked = await openNativeFilePicker(IMPORT_FILE_ACCEPT);
+        const picked = await openNativeFilePicker(UNIVERSAL_IMPORT_ACCEPT);
         if (picked) {
           await handleRequestImportFile(picked, { defaultDestination: defaultDest });
         }
@@ -452,8 +476,8 @@ export const App: React.FC = () => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    const defaultDest: 'notes' | 'books' | 'flashcards' =
-      currentTab === 'cards' ? 'flashcards' : currentTab === 'books' ? 'books' : 'notes';
+    const defaultDest: 'notes' | 'books' | 'flashcards' | undefined =
+      currentTab === 'cards' ? 'flashcards' : currentTab === 'books' ? 'books' : undefined;
     void handleRequestImportFile(file, { defaultDestination: defaultDest });
   };
 
@@ -733,7 +757,7 @@ export const App: React.FC = () => {
           }
           return;
         }
-        await handleRequestImportFile(file, { defaultDestination: 'notes' });
+        await handleRequestImportFile(file);
       } catch (err) {
         showIncomingToast(
           `Could not import "${meta.name}": ${(err as Error).message}`,
@@ -849,6 +873,18 @@ export const App: React.FC = () => {
     setTargetBookId(bookId);
     setTargetBookPage(pageNumber);
     handleSelectTab('books');
+  };
+
+  const handleOpenNoteInStylusCanvas = (noteId: string) => {
+    setAttachmentRefreshTick((t) => t + 1);
+    setTargetNoteId(noteId);
+    setActiveNoteId(noteId);
+    handleSelectTab('files');
+    window.setTimeout(() => {
+      window.dispatchEvent(
+        new CustomEvent('studyfey:tour-set-mode', { detail: { mode: 'stylus' } })
+      );
+    }, 100);
   };
 
   if (bootState === 'booting') {
@@ -1013,20 +1049,21 @@ export const App: React.FC = () => {
             <input
               ref={globalImportInputRef}
               type="file"
-              accept={IMPORT_FILE_ACCEPT}
+              accept={UNIVERSAL_IMPORT_ACCEPT}
               onChange={handleGlobalImportFileChange}
               className="sr-only"
             />
 
-            {/* Main Import Button (Smart 3-Way Router + Direct .apkg/.tsv Import) */}
+            {/* Universal Open / Import File Button */}
             <button
               type="button"
               onClick={() => void triggerGlobalImport()}
+              data-testid="open_import_file_button"
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-brand-500/15 border border-brand-500/30 hover:bg-brand-500/25 text-brand-300 text-xs font-semibold transition"
-              title="Import Deck Packages (.apkg/.colpkg), TSV, CSV, PDF, EPUB, TXT, MD, or JSON into Notes, Books, or Flashcards"
+              title="Open / Import Any Study File (.pdf, .epub, .docx, .pptx, .xlsx, .apkg, .csv, .md, .txt, .fey, images, audio)"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">Import</span>
+              <span className="hidden md:inline">Open / Import File</span>
             </button>
 
             {/* Always-Available Interactive Walkthrough Tour Replay Button */}
@@ -1211,6 +1248,7 @@ export const App: React.FC = () => {
               refreshTick={attachmentRefreshTick}
               onNavigateToCards={handleNavigateToCards}
               onNavigateToNotes={handleNavigateToNote}
+              onOpenNoteInCanvas={handleOpenNoteInStylusCanvas}
               onNavigateToFeynmanSession={handleNavigateToFeynmanSession}
               onRequestImportFile={handleRequestImportFile}
             />

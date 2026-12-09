@@ -1,5 +1,11 @@
 import { db } from '../db';
 import { saveBlobToDevice } from './nativeBridge';
+import {
+  extractMediaIdsFromMarkdown,
+  restoreSerializedMediaRecords,
+  serializeAllMediaToRecords,
+  serializeMediaIdsToRecords,
+} from './mediaStore';
 import type {
   Book,
   Deck,
@@ -103,6 +109,26 @@ export async function serializeNotebookToFey(noteId: string): Promise<FeyNoteboo
 
   const matchingDecks = allDecks.filter((d) => linkedDeckIds.has(d.id));
 
+  // Collect all offline media IDs (Markdown images/audio, canvas images/voice pins, flashcards, book voice notes)
+  const referencedMediaIds = new Set<string>(extractMediaIdsFromMarkdown(note.content || ''));
+  (note.canvasImages || []).forEach((img) => {
+    if (img.mediaId) referencedMediaIds.add(img.mediaId);
+  });
+  (note.canvasVoicePins || []).forEach((pin) => {
+    if (pin.mediaId) referencedMediaIds.add(pin.mediaId);
+  });
+  matchingCards.forEach((c) => {
+    if (c.frontImageId) referencedMediaIds.add(c.frontImageId);
+    if (c.backImageId) referencedMediaIds.add(c.backImageId);
+    if (c.frontAudioId) referencedMediaIds.add(c.frontAudioId);
+    if (c.backAudioId) referencedMediaIds.add(c.backAudioId);
+  });
+  (pdfReference?.voiceNotes || []).forEach((vn) => {
+    if (vn.mediaId) referencedMediaIds.add(vn.mediaId);
+  });
+
+  const mediaBlobs = await serializeMediaIdsToRecords(Array.from(referencedMediaIds));
+
   return {
     format: 'studyfey.fey',
     kind: 'notebook',
@@ -125,6 +151,7 @@ export async function serializeNotebookToFey(noteId: string): Promise<FeyNoteboo
       decks: matchingDecks,
       cards: matchingCards,
     },
+    ...(mediaBlobs.length > 0 ? { mediaBlobs } : {}),
   };
 }
 
@@ -162,6 +189,10 @@ export async function restoreNotebookFromFey(raw: unknown): Promise<Note> {
 }
 
 async function restoreSingleNotebookBundle(bundle: FeyNotebookBackup): Promise<Note> {
+  if (Array.isArray(bundle.mediaBlobs) && bundle.mediaBlobs.length > 0) {
+    await restoreSerializedMediaRecords(bundle.mediaBlobs);
+  }
+
   const sourceNote = bundle.notebook;
   const hideTapeRegions: HideTapeRegion[] = Array.isArray(bundle.hideTapeRegions)
     ? bundle.hideTapeRegions
@@ -389,9 +420,25 @@ export async function serializeVaultToFeyBundle(): Promise<FeyVaultBackup> {
     db.feynmanSessions.toArray(),
   ]);
 
-  const notebooks = await Promise.all(
-    notes.map((note) => serializeNotebookToFey(note.id))
-  );
+  const [notebooks, mediaBlobs] = await Promise.all([
+    Promise.all(notes.map((note) => serializeNotebookToFey(note.id))),
+    serializeAllMediaToRecords(),
+  ]);
+
+  // Also include any flashcard media blobs stored in legacy flashcardMediaDb
+  const extraCardMediaIds = new Set<string>();
+  const existingMediaIds = new Set(mediaBlobs.map((m) => m.id));
+  cards.forEach((c) => {
+    if (c.frontImageId && !existingMediaIds.has(c.frontImageId)) extraCardMediaIds.add(c.frontImageId);
+    if (c.backImageId && !existingMediaIds.has(c.backImageId)) extraCardMediaIds.add(c.backImageId);
+    if (c.frontAudioId && !existingMediaIds.has(c.frontAudioId)) extraCardMediaIds.add(c.frontAudioId);
+    if (c.backAudioId && !existingMediaIds.has(c.backAudioId)) extraCardMediaIds.add(c.backAudioId);
+  });
+  const extraCardMedia =
+    extraCardMediaIds.size > 0
+      ? await serializeMediaIdsToRecords(Array.from(extraCardMediaIds))
+      : [];
+  const allMediaBlobs = [...mediaBlobs, ...extraCardMedia];
 
   return {
     format: 'studyfey.fey',
@@ -410,6 +457,7 @@ export async function serializeVaultToFeyBundle(): Promise<FeyVaultBackup> {
     cards,
     tasks,
     feynmanSessions,
+    ...(allMediaBlobs.length > 0 ? { mediaBlobs: allMediaBlobs } : {}),
   };
 }
 
