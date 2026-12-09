@@ -71,9 +71,22 @@ import {
   parseCsvFlashcards,
   type ParsedCardPair,
 } from '../utils/flashcardFileImporter';
+import { importAnkiApkgFile } from '../utils/apkgImporter';
+import {
+  exportAllDecksAsAnkiApkg,
+  exportDeckAsAnkiApkg,
+} from '../utils/apkgExporter';
+import {
+  cancelCardFsrsReminder,
+  cancelDeckFsrsReminders,
+  maybeRequestStudyReminderPermissionsOnCardsOpen,
+  scheduleCardFsrsReminder,
+} from '../utils/fsrsNotifications';
 
 interface CardsWorkspaceProps {
   initialDeckId?: string;
+  initialCardId?: string;
+  onConsumeInitialCard?: () => void;
   autoStartStudyToken?: number;
   refreshTick?: number;
   onNavigateToNote?: (noteId: string) => void;
@@ -88,6 +101,8 @@ interface CardsWorkspaceProps {
 
 export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
   initialDeckId,
+  initialCardId,
+  onConsumeInitialCard,
   autoStartStudyToken,
   refreshTick,
   onNavigateToNote,
@@ -150,6 +165,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
   useEffect(() => {
     const syncSettings = () => setFsrsSettings(loadFsrsSettings());
     window.addEventListener(FSRS_SETTINGS_EVENT, syncSettings);
+    void maybeRequestStudyReminderPermissionsOnCardsOpen();
     return () => window.removeEventListener(FSRS_SETTINGS_EVENT, syncSettings);
   }, []);
 
@@ -202,7 +218,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
         setSelectedDeck(resolvedDeck);
       }
 
-      // If triggered by "Study Deck Now" from the Import Summary modal, launch immediately
+      // If triggered by "Study Deck Now" or an FSRS notification tap, launch directly into that deck & card
       if (
         autoStartStudyToken &&
         autoStartStudyToken !== lastHandledAutoStudyTokenRef.current &&
@@ -211,7 +227,14 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
         lastHandledAutoStudyTokenRef.current = autoStartStudyToken;
         const deckCards = normalizedCards.filter((c) => c.deckId === resolvedDeck!.id);
         const dueQueue = buildDueFsrsQueue(deckCards, resolvedDeck.id, loadFsrsSettings(), now);
-        const queue = dueQueue.length > 0 ? dueQueue : deckCards;
+        let queue = dueQueue.length > 0 ? dueQueue : deckCards;
+        if (initialCardId) {
+          const targetCard = deckCards.find((c) => c.id === initialCardId);
+          if (targetCard) {
+            queue = [targetCard, ...queue.filter((c) => c.id !== targetCard.id)];
+          }
+          onConsumeInitialCard?.();
+        }
         if (queue.length > 0) {
           setStudySessionMode(dueQueue.length > 0 ? 'due' : 'all');
           setStudyQueue(queue);
@@ -226,7 +249,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
     } catch (err) {
       console.warn('Failed to load flashcard data:', err);
     }
-  }, [initialDeckId, autoStartStudyToken]);
+  }, [initialDeckId, initialCardId, onConsumeInitialCard, autoStartStudyToken]);
 
   useEffect(() => {
     void loadData();
@@ -313,6 +336,10 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
 
       const mediaIds = removedCards.flatMap((c) => [c.frontImageId, c.backImageId]);
       void cleanupOrphanedMediaIds(mediaIds, remainingCards);
+      void cancelDeckFsrsReminders(
+        id,
+        removedCards.map((c) => c.id)
+      );
     }
   };
 
@@ -378,6 +405,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
     if (target) {
       void cleanupOrphanedMediaIds([target.frontImageId, target.backImageId], remaining);
     }
+    void cancelCardFsrsReminder(id);
   };
 
   // Import Deck button inside CardsWorkspace
@@ -542,8 +570,27 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
           recordNewCardIntroducedToday(activeStudyCard.deckId);
         }
 
-        // Re-queue intra-day learning / relearning steps (< 20 minutes away) cleanly within session
+        // Schedule (or update by card ID) exact FSRS reminder notification at nextDueMs
         const nextDueMs = updatedCard.fsrs?.due ?? updatedCard.dueDate;
+        const deckTitleForNotif =
+          selectedDeck?.id === updatedCard.deckId
+            ? selectedDeck.title
+            : decks.find((d) => d.id === updatedCard.deckId)?.title || 'Flashcards';
+        const deckCardsForIndex =
+          selectedDeck?.id === updatedCard.deckId
+            ? currentDeckCards
+            : cards.filter((c) => c.deckId === updatedCard.deckId);
+        const cardPos = deckCardsForIndex.findIndex((c) => c.id === updatedCard.id);
+        const cardNumber = cardPos >= 0 ? cardPos + 1 : studyIndex + 1;
+        void scheduleCardFsrsReminder({
+          cardId: updatedCard.id,
+          deckId: updatedCard.deckId,
+          deckTitle: deckTitleForNotif,
+          cardNumber,
+          dueTimestamp: nextDueMs,
+        });
+
+        // Re-queue intra-day learning / relearning steps (< 20 minutes away) cleanly within session
         const isShortLearningStep =
           (updatedCard.fsrs?.state === State.Learning ||
             updatedCard.fsrs?.state === State.Relearning) &&
@@ -593,6 +640,9 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
       studySessionMode,
       onDueQueueComplete,
       selectedDeck,
+      decks,
+      currentDeckCards,
+      cards,
       reviewedCount,
     ]
   );
@@ -625,7 +675,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
   }, [isStudying, studyFinished, activeStudyCard, isFlipped, handleRateCard]);
 
   const handleExportFlashcards = async (
-    format: 'tsv' | 'csv' | 'json',
+    format: 'apkg' | 'tsv' | 'csv' | 'json',
     deckOnly: boolean
   ) => {
     setIsExportMenuOpen(false);
@@ -634,6 +684,22 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
       const targetDecks = deckOnly && selectedDeck ? [selectedDeck] : decks;
       const exportName =
         deckOnly && selectedDeck ? selectedDeck.title : 'studyfey_all_flashcards';
+
+      if (format === 'apkg') {
+        showWorkspaceToast('Building Anki .apkg package...', 2600);
+        const res =
+          deckOnly && selectedDeck
+            ? await exportDeckAsAnkiApkg(selectedDeck, currentDeckCards)
+            : await exportAllDecksAsAnkiApkg(decks, cards);
+        if (!res.cancelled) {
+          showWorkspaceToast(
+            `Exported ${res.count} card${res.count === 1 ? '' : 's'} as ${res.fileName}`,
+            4000
+          );
+        }
+        return;
+      }
+
       const res =
         format === 'tsv'
           ? await exportFlashcardsAsTsv(targetCards, exportName)
@@ -667,6 +733,30 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.apkg') || lowerName.endsWith('.colpkg')) {
+      showWorkspaceToast(`Importing Anki package "${file.name}"...`, 3000);
+      try {
+        const summary = await importAnkiApkgFile(file);
+        await loadData();
+        const refreshedDeck = await db.decks.get(summary.deckId);
+        if (refreshedDeck) {
+          setSelectedDeck(refreshedDeck);
+          setIsStudying(false);
+        }
+        showWorkspaceToast(
+          `Imported ${summary.cardCount} ${summary.cardCount === 1 ? 'card' : 'cards'} into ${summary.deckTitle}`,
+          4500
+        );
+      } catch (err) {
+        showWorkspaceToast(
+          `Anki .apkg import failed: ${(err as Error).message}`,
+          4500
+        );
+      }
+      return;
+    }
 
     try {
       const text = await file.text();
@@ -738,11 +828,11 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
         className="sr-only"
       />
 
-      {/* Dedicated NotebookLM / Anki CSV Flashcards file picker */}
+      {/* Dedicated Anki (.apkg) & NotebookLM/Anki CSV Flashcards file picker */}
       <input
         ref={csvImportInputRef}
         type="file"
-        accept=".csv,.txt"
+        accept=".apkg,.colpkg,.csv,.txt"
         onChange={(e) => void handleCsvFileInputChange(e)}
         className="sr-only"
         data-testid="csv_flashcard_file_input"
@@ -1248,10 +1338,10 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                     type="button"
                     onClick={handleTriggerCsvImport}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 text-xs font-medium transition"
-                    title="Import CSV Flashcards (NotebookLM / Anki)"
+                    title="Import Anki (.apkg) or CSV Flashcards (NotebookLM / Anki)"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
-                    <span>Import CSV</span>
+                    <span>Import .apkg / CSV</span>
                   </button>
 
                   <button
@@ -1303,7 +1393,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                     <RotateCcw className="w-4 h-4" />
                   </button>
 
-                  {/* Export Flashcards Dropdown (.tsv / .csv / .json) */}
+                  {/* Export Flashcards Dropdown (.apkg / .tsv / .csv / .json) */}
                   <div className="relative">
                     <button
                       type="button"
@@ -1313,16 +1403,26 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                           ? 'bg-brand-500/20 border-brand-500 text-brand-300'
                           : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
                       }`}
-                      title="Export Flashcards (.tsv, .csv, .json)"
+                      title="Export Flashcards (.apkg, .tsv, .csv, .json)"
+                      data-testid="export_flashcards_menu_button"
                     >
                       <Download className="w-3.5 h-3.5 text-brand-400" />
                       <span className="hidden md:inline">Export</span>
                     </button>
                     {isExportMenuOpen && (
-                      <div className="absolute right-0 top-10 w-56 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs">
+                      <div className="absolute right-0 top-10 w-60 bg-oled-panel border border-oled-border rounded-xl shadow-2xl p-1.5 z-50 text-xs">
                         <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-oled-muted border-b border-oled-border mb-1">
                           Export Current Deck
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportFlashcards('apkg', true)}
+                          data-testid="export_deck_apkg_button"
+                          className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-emerald-300 font-semibold hover:bg-oled-hover transition text-left"
+                        >
+                          <span>Export .apkg (Anki)</span>
+                          <span className="text-[10px] font-mono text-emerald-400">.apkg</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handleExportFlashcards('tsv', true)}
@@ -1351,6 +1451,14 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                         <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-oled-muted">
                           All Decks
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportFlashcards('apkg', false)}
+                          className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-emerald-300 font-semibold hover:bg-oled-hover transition text-left"
+                        >
+                          <span>All Decks .apkg (Anki)</span>
+                          <span className="text-[10px] font-mono text-emerald-400">.apkg</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handleExportFlashcards('tsv', false)}

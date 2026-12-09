@@ -399,7 +399,31 @@ export function renderIncrementalStrokeSegments(
 
   ctx.save();
 
-  if (tool === 'fountain') {
+  if (tool === 'highlighter') {
+    // Drawn at full opacity onto the dedicated active stroke canvas whose CSS opacity is 0.30,
+    // preventing overlapping segment darkening while requiring zero clearRect calls during pointermove.
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = color;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = baseSize * 4.2;
+
+    for (let i = fromIdx; i < n; i++) {
+      const p0 = i >= 2 ? points[i - 2] : points[0];
+      const p1 = points[i - 1];
+      const p2 = points[i];
+
+      const startX = i === 1 ? p1.x : (p0.x + p1.x) / 2;
+      const startY = i === 1 ? p1.y : (p0.y + p1.y) / 2;
+      const endX = (p1.x + p2.x) / 2;
+      const endY = (p1.y + p2.y) / 2;
+
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.quadraticCurveTo(p1.x, p1.y, endX, endY);
+      ctx.stroke();
+    }
+  } else if (tool === 'fountain') {
     const pStrength = settings.pressureEnabled
       ? Math.min(1, Math.max(0, settings.pressureSensitivity / 100))
       : 0;
@@ -514,7 +538,7 @@ export function renderIncrementalStrokeSegments(
 
 /**
  * Draws an immediate single-point contact dot on `pointerdown` so ink appears
- * on the live desynchronized canvas with zero delay before the first `pointermove`.
+ * on the live active stroke canvas with zero delay before the first `pointermove`.
  */
 export function renderLiveInitialDot(
   ctx: CanvasRenderingContext2D,
@@ -522,7 +546,8 @@ export function renderLiveInitialDot(
   tool: StrokeTool,
   color: string,
   baseSize: number,
-  settings: StylusHandwritingSettings = DEFAULT_STYLUS_SETTINGS
+  settings: StylusHandwritingSettings = DEFAULT_STYLUS_SETTINGS,
+  opaqueHighlighter = false
 ) {
   if (tool === 'eraser') return;
   const radius =
@@ -532,7 +557,8 @@ export function renderLiveInitialDot(
 
   ctx.save();
   ctx.fillStyle = color;
-  ctx.globalAlpha = tool === 'highlighter' ? 0.3 : tool === 'pencil' ? 0.55 : 0.97;
+  ctx.globalAlpha =
+    tool === 'highlighter' ? (opaqueHighlighter ? 1 : 0.3) : tool === 'pencil' ? 0.55 : 0.97;
   ctx.beginPath();
   ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
   ctx.fill();

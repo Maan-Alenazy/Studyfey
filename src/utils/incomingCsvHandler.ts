@@ -1,5 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import type { FlashcardImportSummary } from '../types';
+import { importAnkiApkgFile } from './apkgImporter';
 import {
   deriveDeckTitleFromFilename,
   importCsvTextIntoFlashcards,
@@ -56,6 +57,25 @@ function getCapacitorPlugins(): {
   };
 }
 
+export function isApkgLikeUriOrName(uriOrName: string, mimeType?: string): boolean {
+  const lower = (uriOrName || '').toLowerCase();
+  const cleanPath = lower.split('?')[0].split('#')[0];
+  if (cleanPath.endsWith('.apkg') || cleanPath.endsWith('.colpkg')) {
+    return true;
+  }
+  const mime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (mime === 'application/apkg' || mime === 'application/x-anki-package') {
+    return true;
+  }
+  try {
+    const decoded = decodeURIComponent(lower);
+    if (/\.(apkg|colpkg)(\b|$)/i.test(decoded)) return true;
+  } catch {
+    // ignore malformed percent encoding
+  }
+  return false;
+}
+
 export function isCsvLikeUriOrName(uriOrName: string, mimeType?: string): boolean {
   const lower = (uriOrName || '').toLowerCase();
   const cleanPath = lower.split('?')[0].split('#')[0];
@@ -80,10 +100,18 @@ export function isCsvLikeUriOrName(uriOrName: string, mimeType?: string): boolea
   return false;
 }
 
-export function extractFilenameFromUri(uri: string, fallbackTitle?: string): string {
+export function extractFilenameFromUri(
+  uri: string,
+  fallbackTitle?: string,
+  defaultExt: '.csv' | '.apkg' = '.csv'
+): string {
   if (fallbackTitle && fallbackTitle.trim()) {
     const clean = fallbackTitle.trim();
-    return clean.toLowerCase().endsWith('.csv') ? clean : `${clean}.csv`;
+    const lower = clean.toLowerCase();
+    if (lower.endsWith('.csv') || lower.endsWith('.tsv') || lower.endsWith('.apkg') || lower.endsWith('.colpkg')) {
+      return clean;
+    }
+    return `${clean}${defaultExt}`;
   }
   try {
     const decoded = decodeURIComponent(uri);
@@ -96,17 +124,22 @@ export function extractFilenameFromUri(uri: string, fallbackTitle?: string): str
   } catch {
     // fallback below
   }
-  const fallbackLeaf = (uri || '').split('?')[0].split('/').pop() || 'Imported_Deck.csv';
-  return fallbackLeaf || 'Imported_Deck.csv';
+  const fallbackLeaf = (uri || '').split('?')[0].split('/').pop() || `Imported_Deck${defaultExt}`;
+  return fallbackLeaf || `Imported_Deck${defaultExt}`;
 }
 
-function decodeBase64Utf8(base64: string): string {
-  const binary = atob(base64);
+function decodeBase64ToBytes(base64: string): Uint8Array {
+  const cleaned = base64.includes(',') ? base64.split(',').pop() || '' : base64;
+  const binary = atob(cleaned);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return new TextDecoder('utf-8').decode(bytes);
+  return bytes;
+}
+
+function decodeBase64Utf8(base64: string): string {
+  return new TextDecoder('utf-8').decode(decodeBase64ToBytes(base64));
 }
 
 /**
@@ -150,6 +183,41 @@ async function readTextFromCapacitorUri(uri: string): Promise<string> {
   return await response.text();
 }
 
+async function readBinaryFileFromCapacitorUri(
+  uri: string,
+  filename: string,
+  mimeType: string
+): Promise<File> {
+  const { Filesystem } = getCapacitorPlugins();
+
+  if (Filesystem && typeof Filesystem.readFile === 'function') {
+    try {
+      const res = await Filesystem.readFile({ path: uri });
+      if (res.data instanceof Blob) {
+        return new File([res.data], filename, { type: mimeType, lastModified: Date.now() });
+      }
+      if (typeof res.data === 'string') {
+        const bytes = decodeBase64ToBytes(res.data);
+        return new File([bytes.buffer as ArrayBuffer], filename, {
+          type: mimeType,
+          lastModified: Date.now(),
+        });
+      }
+    } catch {
+      // Fall through to convertFileSrc fetch
+    }
+  }
+
+  const webUrl =
+    typeof Capacitor.convertFileSrc === 'function' ? Capacitor.convertFileSrc(uri) : uri;
+  const response = await fetch(webUrl);
+  if (!response.ok) {
+    throw new Error(`Could not read Anki package URI (HTTP ${response.status}).`);
+  }
+  const blob = await response.blob();
+  return new File([blob], filename, { type: mimeType, lastModified: Date.now() });
+}
+
 export interface IncomingCsvImportCallbacks {
   onImported: (summary: FlashcardImportSummary) => void;
   onError: (message: string) => void;
@@ -157,8 +225,8 @@ export interface IncomingCsvImportCallbacks {
 
 /**
  * Subscribes to Capacitor `App.appUrlOpen`, cold-start `App.getLaunchUrl()`, and `SendIntent`
- * events so StudyFey handles incoming `.csv` `content://` and `file://` URIs seamlessly on
- * Capacitor Android builds as well as StudyFey's native Kotlin WebView bridge.
+ * events so StudyFey handles incoming `.csv` and `.apkg`/`.colpkg` `content://` and `file://`
+ * URIs seamlessly on Capacitor Android builds as well as StudyFey's native Kotlin WebView bridge.
  */
 export function registerCapacitorIncomingCsvListener(
   callbacks: IncomingCsvImportCallbacks
@@ -173,16 +241,22 @@ export function registerCapacitorIncomingCsvListener(
     const uri = (rawUri || '').trim();
     if (!uri || disposed) return;
     if (!uri.startsWith('content://') && !uri.startsWith('file://')) return;
-    if (!isCsvLikeUriOrName(uri, mimeType)) return;
+
+    const isApkg = isApkgLikeUriOrName(uri, mimeType) || isApkgLikeUriOrName(titleHint || '', mimeType);
+    const isCsv = !isApkg && (isCsvLikeUriOrName(uri, mimeType) || isCsvLikeUriOrName(titleHint || '', mimeType));
+    if (!isApkg && !isCsv) return;
 
     const dedupeKey = `${uri}|${titleHint || ''}`;
     if (handledUris.has(dedupeKey)) return;
     handledUris.add(dedupeKey);
 
-    const filename = extractFilenameFromUri(uri, titleHint);
+    const filename = extractFilenameFromUri(uri, titleHint, isApkg ? '.apkg' : '.csv');
     try {
-      const csvText = await readTextFromCapacitorUri(uri);
-      const summary = await importCsvTextIntoFlashcards(csvText, filename);
+      const summary = isApkg
+        ? await importAnkiApkgFile(
+            await readBinaryFileFromCapacitorUri(uri, filename, 'application/apkg')
+          )
+        : await importCsvTextIntoFlashcards(await readTextFromCapacitorUri(uri), filename);
       if (!disposed) {
         callbacks.onImported(summary);
       }

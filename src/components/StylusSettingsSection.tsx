@@ -19,13 +19,14 @@ import {
 } from '../utils/stylusSettings';
 import {
   beautifyCompletedStroke,
+  extractCoalescedPointerEvents,
   initLowLatencyContext,
   resolveEffectivePressure,
   stabilizeIncomingPoint,
 } from '../utils/stylusProcessing';
 import {
   renderIncrementalStrokeSegments,
-  renderPredictedStrokeTip,
+  renderLiveInitialDot,
   renderSingleStroke,
 } from '../utils/inkRenderer';
 import { detectScribbleToErase } from '../utils/scribbleToErase';
@@ -57,19 +58,12 @@ export const StylusSettingsSection: React.FC = () => {
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
-  const activeCommittedRef = useRef<HTMLCanvasElement | null>(null);
 
   const strokesRef = useRef<PreviewStroke[]>([]);
   const activePointsRef = useRef<StrokePoint[]>([]);
   const isDrawingRef = useRef<boolean>(false);
   const activePointerIdRef = useRef<number | null>(null);
   const lastRenderedIdxRef = useRef<number>(0);
-  const predictedDirtyRectRef = useRef<{
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  } | null>(null);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -108,16 +102,7 @@ export const StylusSettingsSection: React.FC = () => {
       activeCtx.setTransform(1, 0, 0, 1, 0, 0);
       activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
     }
-    const committed = activeCommittedRef.current;
-    if (committed) {
-      const cCtx = committed.getContext('2d');
-      if (cCtx) {
-        cCtx.setTransform(1, 0, 0, 1, 0, 0);
-        cCtx.clearRect(0, 0, committed.width, committed.height);
-      }
-    }
     lastRenderedIdxRef.current = 0;
-    predictedDirtyRectRef.current = null;
   }, []);
 
   const redrawBasePad = useCallback(() => {
@@ -159,6 +144,8 @@ export const StylusSettingsSection: React.FC = () => {
     const activeCanvas = activeCanvasRef.current;
     if (!container || !baseCanvas || !activeCanvas) return;
 
+    if (isDrawingRef.current) return;
+
     const rect = container.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const dpr = window.devicePixelRatio || 1;
@@ -170,14 +157,8 @@ export const StylusSettingsSection: React.FC = () => {
     activeCanvas.width = pixelW;
     activeCanvas.height = pixelH;
 
-    if (!activeCommittedRef.current) {
-      activeCommittedRef.current = document.createElement('canvas');
-    }
-    activeCommittedRef.current.width = pixelW;
-    activeCommittedRef.current.height = pixelH;
-
     if (!activeCtxRef.current) {
-      const { ctx, isDesynchronized: desync } = initLowLatencyContext(activeCanvas);
+      const { ctx, isDesynchronized: desync } = initLowLatencyContext(activeCanvas, false);
       activeCtxRef.current = ctx;
       setIsDesynchronized(desync);
     }
@@ -222,7 +203,7 @@ export const StylusSettingsSection: React.FC = () => {
 
     e.preventDefault();
     try {
-      canvas.setPointerCapture(e.pointerId);
+      e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
       // Mobile browsers may throw on setPointerCapture
     }
@@ -245,16 +226,32 @@ export const StylusSettingsSection: React.FC = () => {
       settingsRef.current
     );
 
-    activePointsRef.current = [
-      {
-        x,
-        y,
-        pressure,
-        t: ts,
-        tiltX: (e.nativeEvent as PointerEvent).tiltX,
-        tiltY: (e.nativeEvent as PointerEvent).tiltY,
-      },
-    ];
+    const firstPt: StrokePoint = {
+      x,
+      y,
+      pressure,
+      t: ts,
+      tiltX: (e.nativeEvent as PointerEvent).tiltX,
+      tiltY: (e.nativeEvent as PointerEvent).tiltY,
+    };
+    activePointsRef.current = [firstPt];
+
+    const activeCtx = activeCtxRef.current;
+    if (activeCtx) {
+      const dpr = window.devicePixelRatio || 1;
+      activeCtx.save();
+      activeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      renderLiveInitialDot(
+        activeCtx,
+        firstPt,
+        previewToolRef.current,
+        getPadStrokeColor(),
+        getPadStrokeSize(),
+        settingsRef.current
+      );
+      activeCtx.restore();
+      lastRenderedIdxRef.current = 1;
+    }
 
     const inputLabel =
       e.pointerType === 'pen'
@@ -267,18 +264,17 @@ export const StylusSettingsSection: React.FC = () => {
     if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) return;
     const activeCanvas = activeCanvasRef.current || e.currentTarget;
     const activeCtx = activeCtxRef.current;
-    const committedCanvas = activeCommittedRef.current;
-    const committedCtx = committedCanvas?.getContext('2d') || null;
-    if (!activeCanvas || !activeCtx || !committedCanvas || !committedCtx) return;
+    if (!activeCanvas || !activeCtx) return;
 
     const rect = activeCanvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
     const nativeEvt = e.nativeEvent as PointerEvent;
-    const coalesced =
-      typeof nativeEvt.getCoalescedEvents === 'function'
-        ? nativeEvt.getCoalescedEvents()
-        : [];
-    const eventsToProcess = coalesced.length > 0 ? coalesced : [nativeEvt];
+    const eventsToProcess = extractCoalescedPointerEvents(
+      nativeEvt,
+      e.clientX,
+      e.clientY,
+      e.pointerId
+    );
     const currentSettings = settingsRef.current;
 
     let added = false;
@@ -289,7 +285,7 @@ export const StylusSettingsSection: React.FC = () => {
       const prevPt = activePointsRef.current[activePointsRef.current.length - 1];
       const pressure = resolveEffectivePressure(
         evt.pressure,
-        evt.pointerType,
+        evt.pointerType || e.pointerType,
         x,
         y,
         ts,
@@ -308,109 +304,34 @@ export const StylusSettingsSection: React.FC = () => {
         },
         currentSettings
       );
-      if (!prevPt || Math.hypot(stabilized.x - prevPt.x, stabilized.y - prevPt.y) >= 0.4) {
+      if (!prevPt || Math.hypot(stabilized.x - prevPt.x, stabilized.y - prevPt.y) >= 0.25) {
         activePointsRef.current.push(stabilized);
         added = true;
       }
     }
 
-    // Collect ephemeral 1-frame predicted events (never stored in activePointsRef)
-    const predictedPts: StrokePoint[] = [];
-    if (typeof nativeEvt.getPredictedEvents === 'function') {
-      const lastReal = activePointsRef.current[activePointsRef.current.length - 1];
-      for (const pEvt of nativeEvt.getPredictedEvents()) {
-        predictedPts.push({
-          x: pEvt.clientX - rect.left,
-          y: pEvt.clientY - rect.top,
-          pressure: lastReal?.pressure ?? 0.5,
-          t: pEvt.timeStamp || performance.now(),
-        });
-      }
-    }
-
-    if (!added && predictedPts.length === 0) return;
-
-    // 1. Cleanly restore previous predicted dirty rect
-    const prevDirty = predictedDirtyRectRef.current;
-    if (prevDirty) {
-      activeCtx.setTransform(1, 0, 0, 1, 0, 0);
-      activeCtx.clearRect(prevDirty.x, prevDirty.y, prevDirty.w, prevDirty.h);
-      activeCtx.drawImage(
-        committedCanvas,
-        prevDirty.x,
-        prevDirty.y,
-        prevDirty.w,
-        prevDirty.h,
-        prevDirty.x,
-        prevDirty.y,
-        prevDirty.w,
-        prevDirty.h
-      );
-      predictedDirtyRectRef.current = null;
-    }
+    if (!added) return;
 
     const tool: StrokeTool = previewToolRef.current;
     const color = getPadStrokeColor();
     const size = getPadStrokeSize();
 
-    // 2. Render only newly appended real segments incrementally
+    // Append ONLY newly captured segments incrementally (zero clearRect during pointermove)
     const startIdx = Math.max(1, lastRenderedIdxRef.current);
     if (activePointsRef.current.length > startIdx) {
-      for (const targetCtx of [committedCtx, activeCtx]) {
-        targetCtx.save();
-        targetCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        renderIncrementalStrokeSegments(
-          targetCtx,
-          activePointsRef.current,
-          startIdx,
-          tool,
-          color,
-          size,
-          currentSettings
-        );
-        targetCtx.restore();
-      }
-      lastRenderedIdxRef.current = activePointsRef.current.length;
-    }
-
-    // 3. Draw ephemeral 1-frame predicted tip on activeCtx only
-    if (predictedPts.length > 0 && activePointsRef.current.length >= 1) {
       activeCtx.save();
       activeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      renderPredictedStrokeTip(
+      renderIncrementalStrokeSegments(
         activeCtx,
         activePointsRef.current,
-        predictedPts,
+        startIdx,
         tool,
         color,
         size,
         currentSettings
       );
       activeCtx.restore();
-
-      const lastReal = activePointsRef.current[activePointsRef.current.length - 1];
-      const prevReal =
-        activePointsRef.current.length >= 2
-          ? activePointsRef.current[activePointsRef.current.length - 2]
-          : lastReal;
-      let minX = Math.min(prevReal.x, lastReal.x);
-      let maxX = Math.max(prevReal.x, lastReal.x);
-      let minY = Math.min(prevReal.y, lastReal.y);
-      let maxY = Math.max(prevReal.y, lastReal.y);
-      for (const pp of predictedPts) {
-        if (pp.x < minX) minX = pp.x;
-        if (pp.x > maxX) maxX = pp.x;
-        if (pp.y < minY) minY = pp.y;
-        if (pp.y > maxY) maxY = pp.y;
-      }
-      const padPx = Math.ceil((size * 3.5 + 14) * dpr);
-      const rx = Math.max(0, Math.floor(minX * dpr) - padPx);
-      const ry = Math.max(0, Math.floor(minY * dpr) - padPx);
-      const rx2 = Math.min(activeCanvas.width, Math.ceil(maxX * dpr) + padPx);
-      const ry2 = Math.min(activeCanvas.height, Math.ceil(maxY * dpr) + padPx);
-      if (rx2 > rx && ry2 > ry) {
-        predictedDirtyRectRef.current = { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry };
-      }
+      lastRenderedIdxRef.current = activePointsRef.current.length;
     }
   };
 
@@ -803,7 +724,8 @@ export const StylusSettingsSection: React.FC = () => {
 
             <canvas
               ref={baseCanvasRef}
-              className="absolute inset-0 w-full h-full pointer-events-none"
+              className="absolute inset-0 w-full h-full pointer-events-none touch-none"
+              style={{ touchAction: 'none' }}
             />
             <canvas
               ref={activeCanvasRef}

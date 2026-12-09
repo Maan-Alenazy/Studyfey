@@ -13,10 +13,12 @@ import { getPageAnnotation, savePageAnnotation } from '../db/mediaAndTemplatesDb
 import {
   renderIncrementalStrokeSegments,
   renderLiveInitialDot,
-  renderPredictedStrokeTip,
   renderSingleStroke,
 } from '../utils/inkRenderer';
-import { initLowLatencyContext } from '../utils/stylusProcessing';
+import {
+  extractCoalescedPointerEvents,
+  initLowLatencyContext,
+} from '../utils/stylusProcessing';
 import { loadStylusSettings, type StylusHandwritingSettings } from '../utils/stylusSettings';
 import { detectScribbleToErase } from '../utils/scribbleToErase';
 
@@ -170,21 +172,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveCtxRef = useRef<CanvasRenderingContext2D | null>(null);
-  const predictedCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const predictedCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const lastDrawnIndexRef = useRef<number>(0);
-  const predictedDirtyRectRef = useRef<{
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  } | null>(null);
-  const highlighterDirtyRectRef = useRef<{
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  } | null>(null);
   const activeStylusSettingsRef = useRef<StylusHandwritingSettings>(loadStylusSettings());
 
   const [inView, setInView] = useState(eager);
@@ -399,25 +387,17 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   }, [sourceFileType, epubChapter, zoom, inView]);
 
   const clearLiveLayer = useCallback(() => {
-    inkLayerContainerRef.current?.parentElement?.classList.remove('stylus-active-drawing');
     lastDrawnIndexRef.current = 0;
-    predictedDirtyRectRef.current = null;
-    highlighterDirtyRectRef.current = null;
 
     const liveCanvas = liveCanvasRef.current;
-    const liveCtx = liveCtxRef.current || (liveCanvas ? initLowLatencyContext(liveCanvas).ctx : null);
-    if (liveCanvas && liveCtx) {
-      liveCtxRef.current = liveCtx;
-      liveCtx.setTransform(1, 0, 0, 1, 0, 0);
-      liveCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
-    }
-
-    const predCanvas = predictedCanvasRef.current;
-    const predCtx = predictedCtxRef.current || (predCanvas ? initLowLatencyContext(predCanvas).ctx : null);
-    if (predCanvas && predCtx) {
-      predictedCtxRef.current = predCtx;
-      predCtx.setTransform(1, 0, 0, 1, 0, 0);
-      predCtx.clearRect(0, 0, predCanvas.width, predCanvas.height);
+    const liveCtx = liveCtxRef.current || (liveCanvas ? initLowLatencyContext(liveCanvas, false).ctx : null);
+    if (liveCanvas) {
+      liveCanvas.style.opacity = '1';
+      if (liveCtx) {
+        liveCtxRef.current = liveCtx;
+        liveCtx.setTransform(1, 0, 0, 1, 0, 0);
+        liveCtx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+      }
     }
   }, []);
 
@@ -425,7 +405,6 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   const redrawCommittedCanvas = useCallback(() => {
     const committedCanvas = committedCanvasRef.current;
     const liveCanvas = liveCanvasRef.current;
-    const predCanvas = predictedCanvasRef.current;
     if (!committedCanvas) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -439,23 +418,13 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       committedCanvas.height = pixelH;
     }
 
-    if (liveCanvas) {
+    if (liveCanvas && !isDrawingRef.current) {
       if (liveCanvas.width !== pixelW || liveCanvas.height !== pixelH) {
         liveCanvas.width = pixelW;
         liveCanvas.height = pixelH;
       }
       if (!liveCtxRef.current) {
-        liveCtxRef.current = initLowLatencyContext(liveCanvas).ctx;
-      }
-    }
-
-    if (predCanvas) {
-      if (predCanvas.width !== pixelW || predCanvas.height !== pixelH) {
-        predCanvas.width = pixelW;
-        predCanvas.height = pixelH;
-      }
-      if (!predictedCtxRef.current) {
-        predictedCtxRef.current = initLowLatencyContext(predCanvas).ctx;
+        liveCtxRef.current = initLowLatencyContext(liveCanvas, false).ctx;
       }
     }
 
@@ -477,147 +446,57 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     redrawCommittedCanvas();
   }, [strokes, pageDims, zoom, redrawCommittedCanvas]);
 
-  // Synchronous direct-to-canvas incremental live stroke renderer (invoked directly in pointerdown/pointermove)
-  const renderLiveStrokeIncremental = useCallback(
-    (predicted: StrokePoint[] = []) => {
-      if (!isDrawingRef.current) return;
-      const pts = currentPointsRef.current;
-      const liveCanvas = liveCanvasRef.current;
-      if (!liveCanvas || pts.length === 0) return;
+  // Continuous, zero-clearRect incremental live stroke renderer (invoked directly in pointerdown/pointermove)
+  const renderLiveStrokeIncremental = useCallback(() => {
+    if (!isDrawingRef.current) return;
+    const pts = currentPointsRef.current;
+    const liveCanvas = liveCanvasRef.current;
+    if (!liveCanvas || pts.length === 0) return;
 
-      if (!liveCtxRef.current) {
-        liveCtxRef.current = initLowLatencyContext(liveCanvas).ctx;
+    if (!liveCtxRef.current) {
+      liveCtxRef.current = initLowLatencyContext(liveCanvas, false).ctx;
+    }
+    const liveCtx = liveCtxRef.current;
+    if (!liveCtx || liveCanvas.width <= 0 || liveCanvas.height <= 0) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const scale = zoom * dpr;
+    const tool = activeTool as StrokeTool;
+    const color = tool === 'highlighter' ? highlighterColor : penColor;
+    const size = tool === 'highlighter' ? Math.max(14, strokeSize * 4) : strokeSize;
+    const settings = activeStylusSettingsRef.current;
+
+    const desiredOpacity = tool === 'highlighter' ? '0.3' : '1';
+    if (liveCanvas.style.opacity !== desiredOpacity) {
+      liveCanvas.style.opacity = desiredOpacity;
+    }
+
+    const alreadyDrawn = lastDrawnIndexRef.current;
+    if (alreadyDrawn === 0) {
+      liveCtx.save();
+      liveCtx.setTransform(scale, 0, 0, scale, 0, 0);
+      renderLiveInitialDot(liveCtx, pts[0], tool, color, size, settings, tool === 'highlighter');
+      if (pts.length > 1) {
+        renderIncrementalStrokeSegments(liveCtx, pts, 1, tool, color, size, settings);
       }
-      const liveCtx = liveCtxRef.current;
-      if (!liveCtx || liveCanvas.width <= 0 || liveCanvas.height <= 0) return;
-
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const scale = zoom * dpr;
-      const tool = activeTool as StrokeTool;
-      const color = tool === 'highlighter' ? highlighterColor : penColor;
-      const size = tool === 'highlighter' ? Math.max(14, strokeSize * 4) : strokeSize;
-      const settings = activeStylusSettingsRef.current;
-
-      // Semi-transparent highlighter: clear ONLY the tight previous bounding box (never full canvas)
-      if (tool === 'highlighter') {
-        const prevRect = highlighterDirtyRectRef.current;
-        if (prevRect) {
-          liveCtx.setTransform(1, 0, 0, 1, 0, 0);
-          liveCtx.clearRect(prevRect.x, prevRect.y, prevRect.w, prevRect.h);
-        }
-
-        liveCtx.save();
-        liveCtx.setTransform(scale, 0, 0, scale, 0, 0);
-        if (pts.length === 1) {
-          renderLiveInitialDot(liveCtx, pts[0], 'highlighter', color, size, settings);
-        } else {
-          renderSingleStroke(
-            liveCtx,
-            { points: pts, tool: 'highlighter', color, size },
-            { taperEnd: false, stylusSettings: settings }
-          );
-          if (predicted.length > 0) {
-            renderPredictedStrokeTip(liveCtx, pts, predicted, 'highlighter', color, size, settings);
-          }
-        }
-        liveCtx.restore();
-
-        let minX = pts[0].x;
-        let maxX = pts[0].x;
-        let minY = pts[0].y;
-        let maxY = pts[0].y;
-        for (let i = 1; i < pts.length; i++) {
-          const p = pts[i];
-          if (p.x < minX) minX = p.x;
-          if (p.x > maxX) maxX = p.x;
-          if (p.y < minY) minY = p.y;
-          if (p.y > maxY) maxY = p.y;
-        }
-        for (let i = 0; i < predicted.length; i++) {
-          const pp = predicted[i];
-          if (pp.x < minX) minX = pp.x;
-          if (pp.x > maxX) maxX = pp.x;
-          if (pp.y < minY) minY = pp.y;
-          if (pp.y > maxY) maxY = pp.y;
-        }
-        const padPx = Math.ceil((size * 2.5 + 14) * scale);
-        const rx = Math.max(0, Math.floor(minX * scale) - padPx);
-        const ry = Math.max(0, Math.floor(minY * scale) - padPx);
-        const rx2 = Math.min(liveCanvas.width, Math.ceil(maxX * scale) + padPx);
-        const ry2 = Math.min(liveCanvas.height, Math.ceil(maxY * scale) + padPx);
-        highlighterDirtyRectRef.current =
-          rx2 > rx && ry2 > ry ? { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry } : null;
-        lastDrawnIndexRef.current = pts.length;
-        return;
-      }
-
-      // 1. Clear ONLY the previous ephemeral tip dirty rect on predictedCanvasRef (zero GPU readbacks)
-      const predCanvas = predictedCanvasRef.current;
-      if (predCanvas && !predictedCtxRef.current) {
-        predictedCtxRef.current = initLowLatencyContext(predCanvas).ctx;
-      }
-      const predCtx = predictedCtxRef.current;
-      const prevDirty = predictedDirtyRectRef.current;
-      if (predCtx && prevDirty) {
-        predCtx.setTransform(1, 0, 0, 1, 0, 0);
-        predCtx.clearRect(prevDirty.x, prevDirty.y, prevDirty.w, prevDirty.h);
-        predictedDirtyRectRef.current = null;
-      }
-
-      // 2. Draw ONLY newly arrived real coalesced segments directly onto the live canvas
-      if (pts.length === 1 && lastDrawnIndexRef.current === 0) {
-        liveCtx.save();
-        liveCtx.setTransform(scale, 0, 0, scale, 0, 0);
-        renderLiveInitialDot(liveCtx, pts[0], tool, color, size, settings);
-        liveCtx.restore();
-        lastDrawnIndexRef.current = 1;
-      } else {
-        const startIdx = Math.max(1, lastDrawnIndexRef.current);
-        if (pts.length > startIdx) {
-          liveCtx.save();
-          liveCtx.setTransform(scale, 0, 0, scale, 0, 0);
-          renderIncrementalStrokeSegments(liveCtx, pts, startIdx, tool, color, size, settings);
-          liveCtx.restore();
-          lastDrawnIndexRef.current = pts.length;
-        }
-      }
-
-      // 3. Render final real half-segment + OS predicted lookahead on ephemeral predictedCanvasRef
-      if (predCanvas && predCtx && (pts.length >= 2 || predicted.length > 0)) {
-        const lastReal = pts[pts.length - 1];
-        const prevReal = pts.length >= 2 ? pts[pts.length - 2] : lastReal;
-        const anchorX = (prevReal.x + lastReal.x) * 0.5;
-        const anchorY = (prevReal.y + lastReal.y) * 0.5;
-
-        let minX = Math.min(anchorX, lastReal.x);
-        let maxX = Math.max(anchorX, lastReal.x);
-        let minY = Math.min(anchorY, lastReal.y);
-        let maxY = Math.max(anchorY, lastReal.y);
-        for (let i = 0; i < predicted.length; i++) {
-          const pp = predicted[i];
-          if (pp.x < minX) minX = pp.x;
-          if (pp.x > maxX) maxX = pp.x;
-          if (pp.y < minY) minY = pp.y;
-          if (pp.y > maxY) maxY = pp.y;
-        }
-
-        const padPx = Math.ceil((size * 3.5 + 14) * scale);
-        const rx = Math.max(0, Math.floor(minX * scale) - padPx);
-        const ry = Math.max(0, Math.floor(minY * scale) - padPx);
-        const rx2 = Math.min(predCanvas.width, Math.ceil(maxX * scale) + padPx);
-        const ry2 = Math.min(predCanvas.height, Math.ceil(maxY * scale) + padPx);
-        if (rx2 > rx && ry2 > ry) {
-          predictedDirtyRectRef.current = { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry };
-        }
-
-        predCtx.save();
-        predCtx.setTransform(scale, 0, 0, scale, 0, 0);
-        renderPredictedStrokeTip(predCtx, pts, predicted, tool, color, size, settings);
-        predCtx.restore();
-      }
-    },
-    [activeTool, highlighterColor, penColor, strokeSize, zoom]
-  );
+      liveCtx.restore();
+      lastDrawnIndexRef.current = pts.length;
+    } else if (pts.length > alreadyDrawn) {
+      liveCtx.save();
+      liveCtx.setTransform(scale, 0, 0, scale, 0, 0);
+      renderIncrementalStrokeSegments(
+        liveCtx,
+        pts,
+        Math.max(1, alreadyDrawn),
+        tool,
+        color,
+        size,
+        settings
+      );
+      liveCtx.restore();
+      lastDrawnIndexRef.current = pts.length;
+    }
+  }, [activeTool, highlighterColor, penColor, strokeSize, zoom]);
 
   const toLogicalPoint = (
     clientX: number,
@@ -681,7 +560,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
 
     e.preventDefault();
     try {
-      surface.setPointerCapture(e.pointerId);
+      e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
       // Mobile browsers (Samsung Internet / Chrome) may throw InvalidStateError/NotFoundError
     }
@@ -704,8 +583,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     if (activeTool === 'eraser') {
       applyEraserAtPoint(pt);
     } else {
-      inkLayerContainerRef.current?.parentElement?.classList.add('stylus-active-drawing');
-      renderLiveStrokeIncremental([]);
+      renderLiveStrokeIncremental();
     }
   };
 
@@ -738,17 +616,14 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       return;
     }
 
-    // Collect high-frequency coalesced events directly & draw synchronously onto the desynchronized live canvas
+    // Collect validated high-frequency coalesced events & append synchronously onto liveCanvas (zero clearRect)
     const nativeEvt = e.nativeEvent as PointerEvent;
-    let rawCoalesced: PointerEvent[] = [];
-    try {
-      if (typeof nativeEvt.getCoalescedEvents === 'function') {
-        rawCoalesced = nativeEvt.getCoalescedEvents() || [];
-      }
-    } catch {
-      rawCoalesced = [];
-    }
-    const samples = rawCoalesced.length > 0 ? rawCoalesced : [nativeEvt];
+    const samples = extractCoalescedPointerEvents(
+      nativeEvt,
+      e.clientX,
+      e.clientY,
+      e.pointerId
+    );
     let addedAny = false;
     for (const sEvt of samples) {
       const effType = sEvt.pointerType || e.pointerType;
@@ -759,38 +634,16 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       addedAny = true;
     }
 
-    // Collect ephemeral 1-frame predicted events (never saved)
-    const predictedPts: StrokePoint[] = [];
-    try {
-      if (typeof nativeEvt.getPredictedEvents === 'function') {
-        const rawPredicted = nativeEvt.getPredictedEvents() || [];
-        for (const pEvt of rawPredicted) {
-          predictedPts.push(
-            toLogicalPoint(
-              pEvt.clientX,
-              pEvt.clientY,
-              pEvt.pressure,
-              pEvt.pointerType || e.pointerType,
-              rect
-            )
-          );
-        }
-      }
-    } catch {
-      // Ignore partial Pointer Events Level 3 implementations
-    }
-
-    if (addedAny || predictedPts.length > 0) {
-      renderLiveStrokeIncremental(predictedPts);
+    if (addedAny) {
+      renderLiveStrokeIncremental();
     }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activePointerIdRef.current !== e.pointerId) return;
     activePointerIdRef.current = null;
-    const surface = inkLayerContainerRef.current || e.currentTarget;
     try {
-      surface.releasePointerCapture(e.pointerId);
+      e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // ignore
     }
@@ -810,7 +663,6 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
 
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
-    inkLayerContainerRef.current?.parentElement?.classList.remove('stylus-active-drawing');
 
     if (activeTool === 'eraser') {
       currentPointsRef.current = [];
@@ -884,18 +736,8 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     void persistInk(next);
   };
 
-  const handlePointerLeave = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) return;
-    const surface = inkLayerContainerRef.current || e.currentTarget;
-    let captured = false;
-    try {
-      captured = surface.hasPointerCapture(e.pointerId);
-    } catch {
-      captured = false;
-    }
-    if (!captured) {
-      handlePointerUp(e);
-    }
+  const handlePointerLeave = (_e: React.PointerEvent<HTMLDivElement>) => {
+    // Do not reset or commit an active stroke on stray pointerleave events while pointer capture is active.
   };
 
   // Capture cropped PNG snapshot of the selected region (PDF canvas + stylus ink, or EPUB ink + excerpt)
@@ -1080,8 +922,9 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
               width: `${cssWidth}px`,
               height: `${cssHeight}px`,
               pointerEvents: 'none',
+              touchAction: 'none',
             }}
-            className="absolute inset-0 pointer-events-none"
+            className="absolute inset-0 pointer-events-none touch-none"
           />
           <canvas
             ref={liveCanvasRef}
@@ -1089,17 +932,9 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
               width: `${cssWidth}px`,
               height: `${cssHeight}px`,
               pointerEvents: 'none',
+              touchAction: 'none',
             }}
-            className="absolute inset-0 pointer-events-none"
-          />
-          <canvas
-            ref={predictedCanvasRef}
-            style={{
-              width: `${cssWidth}px`,
-              height: `${cssHeight}px`,
-              pointerEvents: 'none',
-            }}
-            className="absolute inset-0 pointer-events-none"
+            className="absolute inset-0 pointer-events-none touch-none"
           />
         </div>
 

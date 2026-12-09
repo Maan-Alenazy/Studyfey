@@ -13,6 +13,8 @@ declare module 'sql.js' {
 
   export interface SqlJsDatabase {
     exec(sql: string): SqlJsQueryResult[];
+    run(sql: string, params?: Array<number | string | Uint8Array | null>): SqlJsDatabase;
+    export(): Uint8Array;
     close(): void;
   }
 

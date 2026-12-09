@@ -15,7 +15,7 @@ let sqlJsPromise: Promise<SqlJsStatic> | null = null;
  * Loads sql.js 100% offline using the Vite-bundled WebAssembly binary.
  * Fetching the WASM as an ArrayBuffer avoids MIME-type issues in Android WebViewAssetLoader.
  */
-async function loadSqlJsOffline(): Promise<SqlJsStatic> {
+export async function loadSqlJsOffline(): Promise<SqlJsStatic> {
   if (sqlJsPromise) return sqlJsPromise;
   sqlJsPromise = (async () => {
     try {

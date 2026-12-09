@@ -29,6 +29,18 @@ interface StudyFeyAndroidBridgeApi {
   readAutoBackupFile?(fileName: string): string;
   fetchUrlNative?(urlString: string, asBase64: boolean): string;
   openExternalUrl?(urlString: string): boolean;
+  hasNotificationPermission?(): boolean;
+  requestNotificationPermission?(): boolean;
+  scheduleFsrsReminder?(
+    notificationId: number,
+    triggerAtMillis: number,
+    title: string,
+    body: string,
+    deckId: string,
+    cardId: string
+  ): boolean;
+  cancelFsrsReminder?(notificationId: number): boolean;
+  consumePendingNotificationTarget?(): string;
 }
 
 declare global {

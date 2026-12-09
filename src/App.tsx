@@ -81,8 +81,11 @@ import {
   openNativeFilePicker,
   type IncomingNativeFileMeta,
 } from './utils/nativeBridge';
+import { importAnkiApkgFile } from './utils/apkgImporter';
 import { importCsvTextIntoFlashcards } from './utils/flashcardFileImporter';
+import { registerFsrsNotificationTapListener } from './utils/fsrsNotifications';
 import {
+  isApkgLikeUriOrName,
   isCsvLikeUriOrName,
   registerCapacitorIncomingCsvListener,
 } from './utils/incomingCsvHandler';
@@ -106,6 +109,7 @@ export const App: React.FC = () => {
   const [targetBookId, setTargetBookId] = useState<string | undefined>(undefined);
   const [targetBookPage, setTargetBookPage] = useState<number | undefined>(undefined);
   const [targetDeckId, setTargetDeckId] = useState<string | undefined>(undefined);
+  const [targetCardId, setTargetCardId] = useState<string | undefined>(undefined);
   const [autoStartStudyToken, setAutoStartStudyToken] = useState<number>(0);
   const [targetFeynmanSessionId, setTargetFeynmanSessionId] = useState<string | undefined>(undefined);
 
@@ -708,6 +712,16 @@ export const App: React.FC = () => {
       processedIncomingIdsRef.current.add(meta.id);
       try {
         const file = await fetchIncomingNativeFile(meta);
+        if (isApkgLikeUriOrName(meta.name || file.name, meta.mimeType || file.type)) {
+          setIsAutoImportingFlashcards(file.name);
+          try {
+            const summary = await importAnkiApkgFile(file);
+            handleIncomingCsvDeckReady(summary);
+          } finally {
+            setIsAutoImportingFlashcards(null);
+          }
+          return;
+        }
         if (isCsvLikeUriOrName(meta.name || file.name, meta.mimeType || file.type)) {
           setIsAutoImportingFlashcards(file.name);
           try {
@@ -739,6 +753,15 @@ export const App: React.FC = () => {
 
     window.addEventListener('studyfey-incoming-file', handleIncomingEvent);
 
+    const unsubscribeNotifTap = registerFsrsNotificationTapListener(({ deckId, cardId }) => {
+      if (!deckId) return;
+      setTargetDeckId(deckId);
+      setTargetCardId(cardId || undefined);
+      setAutoStartStudyToken(Date.now());
+      setCurrentTab('cards');
+      window.location.hash = '#/cards';
+    });
+
     if (isAndroidNativeBridgeAvailable()) {
       const pending = consumePendingNativeImports();
       if (pending.length > 0) {
@@ -763,6 +786,7 @@ export const App: React.FC = () => {
 
     return () => {
       window.removeEventListener('studyfey-incoming-file', handleIncomingEvent);
+      unsubscribeNotifTap();
       unsubscribeCapacitorCsv();
     };
   }, [bootState, handleIncomingCsvDeckReady, handleRequestImportFile, showIncomingToast]);
@@ -1195,6 +1219,8 @@ export const App: React.FC = () => {
           {currentTab === 'cards' && (
             <CardsWorkspace
               initialDeckId={targetDeckId}
+              initialCardId={targetCardId}
+              onConsumeInitialCard={() => setTargetCardId(undefined)}
               autoStartStudyToken={autoStartStudyToken}
               refreshTick={attachmentRefreshTick}
               onNavigateToNote={handleNavigateToNote}

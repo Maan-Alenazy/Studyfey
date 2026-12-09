@@ -9,17 +9,23 @@ export interface LowLatencyContextResult {
   isDesynchronized: boolean;
 }
 
+function isAndroidWebViewRuntime(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  if ('StudyFeyAndroid' in window) return true;
+  const ua = navigator.userAgent || '';
+  return /Android/i.test(ua);
+}
+
 /**
- * Initializes a low-latency 2D canvas rendering context for the active stylus overlay.
- * Attempts `{ desynchronized: true, alpha: true }` so Chromium/Android WebView can
- * bypass the standard compositor queue and paint live stylus ink directly to the
- * screen buffer, falling back gracefully to `{ alpha: true }` if unsupported.
+ * Initializes a reliable hardware-accelerated 2D canvas rendering context for the active stylus overlay.
+ * Avoids `desynchronized: true` on Android / Android WebView where single-buffered transparent
+ * canvases suffer from mid-stroke buffer wiping, tearing, and vertical scanout artifacts.
  */
 export function initLowLatencyContext(
   canvas: HTMLCanvasElement,
-  allowDesynchronized = true
+  allowDesynchronized = false
 ): LowLatencyContextResult {
-  if (allowDesynchronized) {
+  if (allowDesynchronized && !isAndroidWebViewRuntime()) {
     try {
       const lowLatencyCtx = canvas.getContext('2d', {
         desynchronized: true,
@@ -40,7 +46,7 @@ export function initLowLatencyContext(
         };
       }
     } catch {
-      // Fall through to standard { alpha: true } context on browsers/WebViews that reject desynchronized
+      // Fall through to standard { alpha: true } context
     }
   }
 
@@ -57,6 +63,67 @@ export function initLowLatencyContext(
     ctx: canvas.getContext('2d'),
     isDesynchronized: false,
   };
+}
+
+/**
+ * Safely extracts high-frequency coalesced pointer events (`e.getCoalescedEvents?.() ?? [e]`)
+ * while filtering out bogus Android WebView sub-events (e.g., `(0, 0)` coordinates, NaN values,
+ * or foreign `pointerId` entries) that cause disconnected vertical spikes on S-Pen drags.
+ */
+export function extractCoalescedPointerEvents(
+  nativeEvt: PointerEvent,
+  parentClientX: number,
+  parentClientY: number,
+  parentPointerId: number
+): PointerEvent[] {
+  let rawCoalesced: PointerEvent[] = [];
+  try {
+    if (typeof nativeEvt.getCoalescedEvents === 'function') {
+      rawCoalesced = nativeEvt.getCoalescedEvents() || [];
+    }
+  } catch {
+    rawCoalesced = [];
+  }
+
+  if (rawCoalesced.length === 0) {
+    return [nativeEvt];
+  }
+
+  const parentFarFromOrigin =
+    Math.abs(parentClientX) > 4 || Math.abs(parentClientY) > 4;
+  const valid: PointerEvent[] = [];
+
+  for (const evt of rawCoalesced) {
+    if (!evt) continue;
+    if (!Number.isFinite(evt.clientX) || !Number.isFinite(evt.clientY)) continue;
+    // Reject Android WebView / S-Pen coalesced sub-events that sporadically report (0, 0)
+    if (evt.clientX === 0 && evt.clientY === 0 && parentFarFromOrigin) continue;
+    // Reject sub-events belonging to a different active pointer (allow 0 because some WebViews omit pointerId on coalesced events)
+    if (
+      typeof evt.pointerId === 'number' &&
+      evt.pointerId !== 0 &&
+      evt.pointerId !== parentPointerId
+    ) {
+      continue;
+    }
+    valid.push(evt);
+  }
+
+  if (valid.length === 0) {
+    return [nativeEvt];
+  }
+
+  // Ensure the final parent event coordinate is always included so the stroke tip never lags behind
+  const last = valid[valid.length - 1];
+  if (
+    Number.isFinite(parentClientX) &&
+    Number.isFinite(parentClientY) &&
+    Math.hypot(parentClientX - last.clientX, parentClientY - last.clientY) > 1
+  ) {
+    valid.push(nativeEvt);
+  }
+
+  return valid;
 }
 
 /**

@@ -58,6 +58,7 @@ import {
   type CameraState,
 } from '../utils/canvasGeometry';
 import {
+  renderIncrementalStrokeSegments,
   renderLiveInitialDot,
   renderSingleStroke,
 } from '../utils/inkRenderer';
@@ -68,6 +69,7 @@ import {
 } from '../utils/stylusSettings';
 import {
   beautifyCompletedStroke,
+  extractCoalescedPointerEvents,
   initLowLatencyContext,
   resolveEffectivePressure,
   stabilizeIncomingPoint,
@@ -300,15 +302,6 @@ function safeReleasePointerCapture(el: Element | null | undefined, pointerId: nu
   }
 }
 
-function safeHasPointerCapture(el: Element | null | undefined, pointerId: number): boolean {
-  if (!el || typeof el.hasPointerCapture !== 'function') return false;
-  try {
-    return el.hasPointerCapture(pointerId);
-  } catch {
-    return false;
-  }
-}
-
 function makePlainStrokePoint(
   x: number,
   y: number,
@@ -397,12 +390,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const isDesynchronizedRef = useRef<boolean>(false);
-  const activeDirtyRectRef = useRef<{
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  } | null>(null);
+  const lastRenderedActiveIdxRef = useRef<number>(0);
   const committedCacheMetaRef = useRef<{
     width: number;
     height: number;
@@ -968,19 +956,21 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   }, []);
 
   const clearActiveLayer = useCallback(() => {
-    canvasAreaRef.current?.classList.remove('stylus-active-drawing');
     const activeCanvas = activeCanvasRef.current;
     if (activeCanvas && !activeCtxRef.current) {
-      const res = initLowLatencyContext(activeCanvas, true);
+      const res = initLowLatencyContext(activeCanvas, false);
       activeCtxRef.current = res.ctx;
       isDesynchronizedRef.current = res.isDesynchronized;
     }
     const activeCtx = activeCtxRef.current;
-    if (activeCanvas && activeCtx) {
-      activeCtx.setTransform(1, 0, 0, 1, 0, 0);
-      activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
+    if (activeCanvas) {
+      activeCanvas.style.opacity = '1';
+      if (activeCtx) {
+        activeCtx.setTransform(1, 0, 0, 1, 0, 0);
+        activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
+      }
     }
-    activeDirtyRectRef.current = null;
+    lastRenderedActiveIdxRef.current = 0;
   }, []);
 
   // Load strokes & Hide Tape boxes for note from IndexedDB (with web-safe localStorage fallback)
@@ -1658,16 +1648,17 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
     if (!activeCtxRef.current) {
-      const res = initLowLatencyContext(activeCanvas, true);
+      const res = initLowLatencyContext(activeCanvas, false);
       activeCtxRef.current = res.ctx;
       isDesynchronizedRef.current = res.isDesynchronized;
     }
     const activeCtx = activeCtxRef.current;
     if (!activeCtx) return;
     const dpr = window.devicePixelRatio || 1;
+    activeCanvas.style.opacity = '1';
     activeCtx.setTransform(1, 0, 0, 1, 0, 0);
     activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
-    activeDirtyRectRef.current = null;
+    lastRenderedActiveIdxRef.current = 0;
 
     const lassoPts = lassoPathRef.current;
     const eraserCursor = eraserCursorRef.current;
@@ -1738,17 +1729,17 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     activeCtx.restore();
   }, []);
 
-  // Low-latency synchronous single-stroke renderer on the dedicated desynchronized activeCanvas.
-  // Clears ONLY the tight dirty bounding rect of the active stroke and redraws it with smooth
-  // quadratic Bezier midpoint interpolation + pressure-sensitive width scaling (never touches committedCanvas).
+  // Continuous, zero-clearRect incremental single-stroke renderer on the dedicated activeCanvas.
+  // Appends ONLY newly captured coalesced segments onto the active stroke path during pointermove
+  // (never clears activeCanvas mid-stroke and never touches committedCanvas until pointerup).
   const renderIncrementalActiveStroke = useCallback(
-    (cam: CameraState, predictedWorldPts: StrokePoint[] = []) => {
+    (cam: CameraState) => {
       const activeCanvas = activeCanvasRef.current;
       if (!activeCanvas || activeCanvas.width <= 0 || activeCanvas.height <= 0) {
         return;
       }
       if (!activeCtxRef.current) {
-        const res = initLowLatencyContext(activeCanvas, true);
+        const res = initLowLatencyContext(activeCanvas, false);
         activeCtxRef.current = res.ctx;
         isDesynchronizedRef.current = res.isDesynchronized;
       }
@@ -1774,13 +1765,6 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       const effCamX = cam.x + pageOff.dx * cam.zoom;
       const effCamY = cam.y + pageOff.dy * cam.zoom;
 
-      // 1. Clear ONLY the previous tight bounding box on activeCanvas (zero GPU readback, never clears full screen unnecessarily)
-      const prevDirty = activeDirtyRectRef.current;
-      if (prevDirty) {
-        activeCtx.setTransform(1, 0, 0, 1, 0, 0);
-        activeCtx.clearRect(prevDirty.x, prevDirty.y, prevDirty.w, prevDirty.h);
-      }
-
       const liveColor =
         tool === 'highlighter'
           ? currentColor
@@ -1791,11 +1775,13 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
               tool
             );
 
-      // 2. Build render points (real coalesced samples + optional ephemeral 1-frame lookahead tip)
-      const renderPts =
-        predictedWorldPts.length > 0 ? [...pts, ...predictedWorldPts] : pts;
+      const desiredOpacity = tool === 'highlighter' ? '0.3' : '1';
+      if (activeCanvas.style.opacity !== desiredOpacity) {
+        activeCanvas.style.opacity = desiredOpacity;
+      }
 
-      // 3. Draw ONLY this active stroke using quadratic Bezier midpoint curves + smooth pressure scaling
+      const alreadyRendered = lastRenderedActiveIdxRef.current;
+
       activeCtx.save();
       applyPagedClipIfNeeded(activeCtx, dpr, cam);
       activeCtx.setTransform(
@@ -1806,43 +1792,43 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         effCamX * dpr,
         effCamY * dpr
       );
-      if (renderPts.length === 1) {
-        renderLiveInitialDot(activeCtx, renderPts[0], tool, liveColor, strokeSize, settings);
-      } else {
-        renderSingleStroke(
-          activeCtx,
-          { points: renderPts, tool, color: liveColor, size: strokeSize },
-          { taperEnd: false, stylusSettings: settings, livePreview: true }
-        );
-      }
-      activeCtx.restore();
 
-      // 4. Compute tight physical-pixel dirty rect for the next pointermove clear
-      let minX = renderPts[0].x;
-      let maxX = renderPts[0].x;
-      let minY = renderPts[0].y;
-      let maxY = renderPts[0].y;
-      for (let i = 1; i < renderPts.length; i++) {
-        const p = renderPts[i];
-        if (p.x < minX) minX = p.x;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.y > maxY) maxY = p.y;
+      if (alreadyRendered === 0) {
+        renderLiveInitialDot(
+          activeCtx,
+          pts[0],
+          tool,
+          liveColor,
+          strokeSize,
+          settings,
+          tool === 'highlighter'
+        );
+        if (pts.length > 1) {
+          renderIncrementalStrokeSegments(
+            activeCtx,
+            pts,
+            1,
+            tool,
+            liveColor,
+            strokeSize,
+            settings
+          );
+        }
+        lastRenderedActiveIdxRef.current = pts.length;
+      } else if (pts.length > alreadyRendered) {
+        renderIncrementalStrokeSegments(
+          activeCtx,
+          pts,
+          Math.max(1, alreadyRendered),
+          tool,
+          liveColor,
+          strokeSize,
+          settings
+        );
+        lastRenderedActiveIdxRef.current = pts.length;
       }
-      const padWorld = tool === 'highlighter' ? strokeSize * 4.5 + 14 : strokeSize * 2.8 + 12;
-      const padPx = Math.ceil(padWorld * cam.zoom * dpr);
-      const rx = Math.max(0, Math.floor((minX * cam.zoom + effCamX) * dpr) - padPx);
-      const ry = Math.max(0, Math.floor((minY * cam.zoom + effCamY) * dpr) - padPx);
-      const rx2 = Math.min(
-        activeCanvas.width,
-        Math.ceil((maxX * cam.zoom + effCamX) * dpr) + padPx
-      );
-      const ry2 = Math.min(
-        activeCanvas.height,
-        Math.ceil((maxY * cam.zoom + effCamY) * dpr) + padPx
-      );
-      activeDirtyRectRef.current =
-        rx2 > rx && ry2 > ry ? { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry } : null;
+
+      activeCtx.restore();
     },
     [
       activeTool,
@@ -1862,7 +1848,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         return;
       }
       if (!activeCtxRef.current) {
-        const res = initLowLatencyContext(activeCanvas, true);
+        const res = initLowLatencyContext(activeCanvas, false);
         activeCtxRef.current = res.ctx;
         isDesynchronizedRef.current = res.isDesynchronized;
       }
@@ -1870,9 +1856,10 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       if (!activeCtx) return;
 
       const dpr = window.devicePixelRatio || 1;
+      activeCanvas.style.opacity = '1';
       activeCtx.setTransform(1, 0, 0, 1, 0, 0);
       activeCtx.clearRect(0, 0, activeCanvas.width, activeCanvas.height);
-      activeDirtyRectRef.current = null;
+      lastRenderedActiveIdxRef.current = 0;
 
       const previewPts = generateShapePoints(shape, strokeSize, 0.5);
       const rawColor = tool === 'highlighter' ? highlighterColor : inkColor;
@@ -1963,7 +1950,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
         snappedShapeRef.current = detected;
         snappedShapeToolRef.current = tool;
-        activeDirtyRectRef.current = null;
+        lastRenderedActiveIdxRef.current = 0;
         renderSnappedShapePreview(detected, tool, cameraRef.current);
         showCanvasToast(`Snapped: ${getShapeLabel(detected)} · Drag to adjust`, 2100);
       }, SHAPE_HOLD_DURATION_MS);
@@ -1977,6 +1964,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     const activeCanvas = activeCanvasRef.current;
     const area = canvasAreaRef.current || containerRef.current;
     if (!canvas || !area) return;
+
+    // Never resize/wipe canvas buffers mid-stroke while S-Pen or pointer is actively writing
+    if (isDrawingRef.current) return;
 
     const rect = area.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
@@ -2002,11 +1992,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
         activeCanvas.height = pixelH;
       }
       if (!activeCtxRef.current) {
-        const { ctx, isDesynchronized } = initLowLatencyContext(activeCanvas, true);
+        const { ctx, isDesynchronized } = initLowLatencyContext(activeCanvas, false);
         activeCtxRef.current = ctx;
         isDesynchronizedRef.current = isDesynchronized;
       }
-      if (activeChanged && !isDrawingRef.current) {
+      if (activeChanged) {
         clearActiveLayer();
       }
     }
@@ -2544,7 +2534,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       activeStrokePageOffsetRef.current = { dx: 0, dy: 0 };
     }
 
-    safeSetPointerCapture(canvas, e.pointerId);
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
 
     // 8. Dual Eraser Modes: Stroke Eraser (whole-stroke delete) vs Precision Eraser (segment clip/split)
     if (activeTool === 'eraser') {
@@ -2586,7 +2576,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // 10. Ink Stroke Start (buffered strictly as plain serializable points in currentStrokeRef)
+    // 10. Continuous Ink Stroke Start on activeCanvas (zero clearRect during subsequent pointermove)
     cancelShapeHoldTimer();
     snappedShapeRef.current = null;
     isDrawingRef.current = true;
@@ -2613,8 +2603,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       nativeEvt?.tiltY
     );
     currentStrokeRef.current = [firstPt];
-    canvasAreaRef.current?.classList.add('stylus-active-drawing');
-    renderIncrementalActiveStroke(cameraRef.current, []);
+    renderIncrementalActiveStroke(cameraRef.current);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2885,19 +2874,15 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // Accumulate plain serializable stroke points in currentStrokeRef (with safe coalesced-event enrichment)
+    // Accumulate continuous high-frequency S-Pen points via validated getCoalescedEvents()
     e.preventDefault();
     const nativeEvt = e.nativeEvent as PointerEvent;
-    let rawCoalesced: PointerEvent[] = [];
-    try {
-      if (typeof nativeEvt.getCoalescedEvents === 'function') {
-        rawCoalesced = nativeEvt.getCoalescedEvents() || [];
-      }
-    } catch {
-      rawCoalesced = [];
-    }
-    const eventsToProcess: PointerEvent[] =
-      rawCoalesced.length > 0 ? rawCoalesced : [nativeEvt];
+    const eventsToProcess = extractCoalescedPointerEvents(
+      nativeEvt,
+      e.clientX,
+      e.clientY,
+      e.pointerId
+    );
     const settings = stylusSettingsRef.current;
 
     const appendPointerSample = (
@@ -2960,7 +2945,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
 
       if (
         !prevPt ||
-        Math.hypot(finalPt.x - prevPt.x, finalPt.y - prevPt.y) >= 0.35
+        Math.hypot(finalPt.x - prevPt.x, finalPt.y - prevPt.y) >= 0.2
       ) {
         currentStrokeRef.current.push(finalPt);
         return true;
@@ -2971,7 +2956,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     let addedAny = false;
     let processedAnySample = false;
     for (const evt of eventsToProcess) {
-      // Chromium / Samsung Internet coalesced sub-events sometimes omit pointerType ('') — inherit parent pointerType
+      // Chromium / Samsung WebView coalesced sub-events sometimes omit pointerType ('') — inherit parent pointerType
       const effectiveType = evt.pointerType || e.pointerType;
       if (isLargePalmContact({ pointerType: effectiveType, width: evt.width, height: evt.height })) {
         continue;
@@ -3010,41 +2995,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       }
     }
 
-    // Collect ephemeral 1-frame predicted pointer events (NEVER pushed to currentStrokeRef or saved to IndexedDB)
-    const predictedWorldPts: StrokePoint[] = [];
-    try {
-      if (typeof nativeEvt.getPredictedEvents === 'function') {
-        const rawPredicted = nativeEvt.getPredictedEvents() || [];
-        const lastReal =
-          currentStrokeRef.current[currentStrokeRef.current.length - 1];
-        for (const pEvt of rawPredicted) {
-          const effType = pEvt.pointerType || e.pointerType;
-          if (isLargePalmContact({ pointerType: effType, width: pEvt.width, height: pEvt.height })) {
-            continue;
-          }
-          const rawPVis = screenToWorld(pEvt.clientX - rect.left, pEvt.clientY - rect.top, cam);
-          const rawPWorld = { x: rawPVis.x - activePageOff.dx, y: rawPVis.y - activePageOff.dy };
-          const clampedPWorld =
-            canvasMode === 'paged' && activeStrokePageRectRef.current
-              ? clampPointToRect(rawPWorld.x, rawPWorld.y, activeStrokePageRectRef.current)
-              : rawPWorld;
-          predictedWorldPts.push(
-            makePlainStrokePoint(
-              clampedPWorld.x,
-              clampedPWorld.y,
-              lastReal?.pressure ?? 0.5,
-              pEvt.timeStamp || performance.now()
-            )
-          );
-        }
-      }
-    } catch {
-      // Ignore partial Pointer Events Level 3 implementations
-    }
-
-    // Synchronous direct-to-canvas incremental draw inside pointermove (zero rAF lag!)
-    if (addedAny || predictedWorldPts.length > 0) {
-      renderIncrementalActiveStroke(cam, predictedWorldPts);
+    // Synchronous continuous-path append directly onto activeCanvas (zero clearRect, zero rAF throttling)
+    if (addedAny) {
+      renderIncrementalActiveStroke(cam);
     }
 
     // Track stationary hold (450ms) at end of pen stroke for geometric shape snapping
@@ -3085,10 +3038,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     []
   );
 
-  // Fail-safe shared commit pipeline for freehand ink & snapped shapes (invoked on pointerup, pointercancel, pointerleave & window pointerup)
+  // Fail-safe shared commit pipeline for freehand ink & snapped shapes (invoked on pointerup / pointercancel / window pointerup)
   const commitActiveInkStroke = useCallback(async () => {
     cancelShapeHoldTimer();
-    canvasAreaRef.current?.classList.remove('stylus-active-drawing');
     isDrawingRef.current = false;
     activeDrawPointerIdRef.current = null;
     activeStrokePageRectRef.current = null;
@@ -3302,8 +3254,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
   }, []);
 
   const handlePointerUp = async (e: React.PointerEvent<HTMLDivElement>) => {
-    const canvas = canvasAreaRef.current || e.currentTarget;
-    safeReleasePointerCapture(canvas, e.pointerId);
+    safeReleasePointerCapture(e.currentTarget, e.pointerId);
 
     if (mousePanPointerIdRef.current === e.pointerId) {
       mousePanPointerIdRef.current = null;
@@ -3564,7 +3515,39 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
       return;
     }
 
-    // Finalize ink stroke / snapped shape via unified fail-safe commit helper
+    // Capture final pointerup lift coordinate if valid so the stroke finishes cleanly right at lift-off
+    if (
+      !snappedShapeRef.current &&
+      Number.isFinite(e.clientX) &&
+      Number.isFinite(e.clientY) &&
+      !(e.clientX === 0 && e.clientY === 0)
+    ) {
+      const surface = canvasAreaRef.current || e.currentTarget;
+      if (surface) {
+        const rect = surface.getBoundingClientRect();
+        const cam = cameraRef.current;
+        const activePageOff = activeStrokePageOffsetRef.current;
+        const rawVis = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, cam);
+        const rawWorld = { x: rawVis.x - activePageOff.dx, y: rawVis.y - activePageOff.dy };
+        const clamped =
+          canvasMode === 'paged' && activeStrokePageRectRef.current
+            ? clampPointToRect(rawWorld.x, rawWorld.y, activeStrokePageRectRef.current)
+            : rawWorld;
+        const prevPt = currentStrokeRef.current[currentStrokeRef.current.length - 1];
+        if (!prevPt || Math.hypot(clamped.x - prevPt.x, clamped.y - prevPt.y) >= 0.35) {
+          currentStrokeRef.current.push(
+            makePlainStrokePoint(
+              clamped.x,
+              clamped.y,
+              prevPt?.pressure ?? 0.5,
+              Number.isFinite(e.timeStamp) && e.timeStamp > 0 ? e.timeStamp : performance.now()
+            )
+          );
+        }
+      }
+    }
+
+    // Finalize ink stroke / snapped shape: commit to committedCanvas, then clear activeCanvas
     await commitActiveInkStroke();
   };
 
@@ -3644,28 +3627,9 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
     }
   };
 
-  const handlePointerLeave = (e: React.PointerEvent<HTMLDivElement>) => {
-    const canvas = canvasAreaRef.current || e.currentTarget;
-    // If pointer capture failed or isn't held on a mobile browser and the stylus leaves the canvas mid-stroke, commit safely
-    if (
-      isDrawingRef.current &&
-      activeDrawPointerIdRef.current === e.pointerId &&
-      !safeHasPointerCapture(canvas, e.pointerId) &&
-      (currentStrokeRef.current.length >= 1 ||
-        snappedShapeRef.current) &&
-      activeTool !== 'eraser' &&
-      activeTool !== 'lasso' &&
-      activeTool !== 'hidetape' &&
-      activeTool !== 'clipcard'
-    ) {
-      if (e.pointerId === activePenPointerIdRef.current) {
-        activePenPointerIdRef.current = null;
-        lastPenUpTimeRef.current = performance.now();
-      }
-      void commitActiveInkStroke();
-      return;
-    }
-
+  const handlePointerLeave = (_e: React.PointerEvent<HTMLDivElement>) => {
+    // Never reset, clear, or prematurely commit an active stroke on stray pointerleave events while drawing.
+    // Only clear the hover eraser cursor ring when idle.
     if (!isDrawingRef.current && eraserCursorRef.current) {
       eraserCursorRef.current = null;
       drawActiveToolOverlay(cameraRef.current);

@@ -3,6 +3,9 @@ package com.feycorp.studyfey
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlarmManager
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -101,6 +104,7 @@ class MainActivity : ComponentActivity() {
     private val incomingFileMap = ConcurrentHashMap<String, File>()
     private val stagedExports = ConcurrentHashMap<String, StagedExport>()
     private var activeExportToken: String? = null
+    private var pendingNotificationTarget: Pair<String, String>? = null
 
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -113,6 +117,19 @@ class MainActivity : ComponentActivity() {
             } else {
                 req.deny()
             }
+        }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        val payload = JSONObject().put("granted", isGranted).toString()
+        runOnUiThread {
+            if (!::webView.isInitialized) return@runOnUiThread
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('studyfey-notification-permission', { detail: $payload }));",
+                null
+            )
         }
     }
 
@@ -644,6 +661,17 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+
+        // Handle tap on an FSRS flashcard review notification
+        val notifDeckId = intent.getStringExtra(FsrsReminderReceiver.EXTRA_DECK_ID)
+        val notifCardId = intent.getStringExtra(FsrsReminderReceiver.EXTRA_CARD_ID)
+        if (!notifDeckId.isNullOrBlank()) {
+            intent.removeExtra(FsrsReminderReceiver.EXTRA_DECK_ID)
+            intent.removeExtra(FsrsReminderReceiver.EXTRA_CARD_ID)
+            enqueueOrDispatchNotificationTarget(notifDeckId, notifCardId.orEmpty())
+            return
+        }
+
         val action = intent.action ?: return
 
         when (action) {
@@ -674,6 +702,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun enqueueOrDispatchNotificationTarget(deckId: String, cardId: String) {
+        if (isWebReady && ::webView.isInitialized) {
+            val payload = JSONObject()
+                .put("deckId", deckId)
+                .put("cardId", cardId)
+                .toString()
+            runOnUiThread {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('studyfey-open-flashcard', { detail: $payload }));",
+                    null
+                )
+            }
+        } else {
+            pendingNotificationTarget = Pair(deckId, cardId)
+        }
+    }
+
     private fun buildOpenDocumentIntent(acceptCsv: String, allowMultiple: Boolean): Intent {
         val tokens = acceptCsv
             .split(",")
@@ -700,7 +745,9 @@ class MainActivity : ComponentActivity() {
                     mimeTypes.add("text/plain")
                     mimeTypes.add("application/octet-stream")
                 }
-                token == ".apkg" || token == ".colpkg" || token == "application/zip" || token == "application/x-anki-package" -> {
+                token == ".apkg" || token == ".colpkg" || token == "application/apkg" || token == "application/zip" || token == "application/x-anki-package" -> {
+                    mimeTypes.add("application/apkg")
+                    mimeTypes.add("application/x-anki-package")
                     mimeTypes.add("application/zip")
                     mimeTypes.add("application/octet-stream")
                     mimeTypes.add("application/x-zip-compressed")
@@ -943,6 +990,7 @@ class MainActivity : ComponentActivity() {
         val ext = when (cleanMime) {
             "application/pdf" -> ".pdf"
             "application/epub+zip", "application/epub" -> ".epub"
+            "application/apkg", "application/x-anki-package" -> ".apkg"
             "text/markdown", "text/x-markdown" -> ".md"
             "text/plain" -> ".txt"
             "text/html" -> ".html"
@@ -964,7 +1012,7 @@ class MainActivity : ComponentActivity() {
         return when (name.substringAfterLast('.', "").lowercase()) {
             "pdf" -> "application/pdf"
             "epub" -> "application/epub+zip"
-            "apkg", "colpkg" -> "application/zip"
+            "apkg", "colpkg" -> "application/apkg"
             "csv" -> "text/csv"
             "tsv" -> "text/tab-separated-values"
             "md", "markdown" -> "text/markdown"
@@ -984,8 +1032,9 @@ class MainActivity : ComponentActivity() {
 
     private fun normalizeExportMimeType(fileName: String, rawMime: String?): String {
         val ext = fileName.substringAfterLast('.', "").lowercase()
-        // Use application/octet-stream for .fey so Android's Save-As dialog preserves the .fey extension
-        if (ext == "fey") return "application/octet-stream"
+        // Use application/octet-stream for .fey and .apkg/.colpkg so Android's Save-As dialog
+        // preserves the exact file extension instead of appending .zip
+        if (ext == "fey" || ext == "apkg" || ext == "colpkg") return "application/octet-stream"
         val cleaned = rawMime?.substringBefore(';')?.trim()?.lowercase().orEmpty()
         if (cleaned.isNotEmpty() && cleaned != "*/*") {
             return cleaned
@@ -1040,12 +1089,25 @@ class MainActivity : ComponentActivity() {
                 queued = pendingImports.toList()
                 pendingImports.clear()
             }
-            if (queued.isNotEmpty()) {
+            val queuedNotif = pendingNotificationTarget
+            pendingNotificationTarget = null
+
+            if (queued.isNotEmpty() || queuedNotif != null) {
                 runOnUiThread {
                     queued.forEach { item ->
                         val payload = item.toJson().toString()
                         webView.evaluateJavascript(
                             "window.dispatchEvent(new CustomEvent('studyfey-incoming-file', { detail: $payload }));",
+                            null
+                        )
+                    }
+                    if (queuedNotif != null) {
+                        val payload = JSONObject()
+                            .put("deckId", queuedNotif.first)
+                            .put("cardId", queuedNotif.second)
+                            .toString()
+                        webView.evaluateJavascript(
+                            "window.dispatchEvent(new CustomEvent('studyfey-open-flashcard', { detail: $payload }));",
                             null
                         )
                     }
@@ -1418,6 +1480,124 @@ class MainActivity : ComponentActivity() {
                 launchExternalBrowser(uri)
             }
             return true
+        }
+
+        @JavascriptInterface
+        fun hasNotificationPermission(): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        }
+
+        @JavascriptInterface
+        fun requestNotificationPermission(): Boolean {
+            FsrsReminderReceiver.ensureNotificationChannel(this@MainActivity)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                return true
+            }
+            if (hasNotificationPermission()) {
+                return true
+            }
+            runOnUiThread {
+                try {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: Exception) {
+                    // ignore launch failure
+                }
+            }
+            return false
+        }
+
+        @JavascriptInterface
+        fun scheduleFsrsReminder(
+            notificationId: Int,
+            triggerAtMillis: Long,
+            title: String,
+            body: String,
+            deckId: String,
+            cardId: String
+        ): Boolean {
+            return try {
+                FsrsReminderReceiver.ensureNotificationChannel(this@MainActivity)
+                val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                    ?: return false
+
+                val receiverIntent = Intent(this@MainActivity, FsrsReminderReceiver::class.java).apply {
+                    putExtra(FsrsReminderReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+                    putExtra(FsrsReminderReceiver.EXTRA_TITLE, title)
+                    putExtra(FsrsReminderReceiver.EXTRA_BODY, body)
+                    putExtra(FsrsReminderReceiver.EXTRA_DECK_ID, deckId)
+                    putExtra(FsrsReminderReceiver.EXTRA_CARD_ID, cardId)
+                }
+                val pendingIntent = PendingIntent.getBroadcast(
+                    this@MainActivity,
+                    notificationId,
+                    receiverIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+
+                val safeTriggerAt = maxOf(triggerAtMillis, System.currentTimeMillis() + 1000L)
+                val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    alarmManager.canScheduleExactAlarms()
+                } else {
+                    true
+                }
+
+                if (canExact) {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        safeTriggerAt,
+                        pendingIntent
+                    )
+                } else {
+                    alarmManager.setAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        safeTriggerAt,
+                        pendingIntent
+                    )
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelFsrsReminder(notificationId: Int): Boolean {
+            return try {
+                val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                val receiverIntent = Intent(this@MainActivity, FsrsReminderReceiver::class.java)
+                val existing = PendingIntent.getBroadcast(
+                    this@MainActivity,
+                    notificationId,
+                    receiverIntent,
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+                )
+                if (existing != null) {
+                    alarmManager?.cancel(existing)
+                    existing.cancel()
+                }
+                val notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                notifManager?.cancel(notificationId)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun consumePendingNotificationTarget(): String {
+            val target = pendingNotificationTarget ?: return ""
+            pendingNotificationTarget = null
+            return JSONObject()
+                .put("deckId", target.first)
+                .put("cardId", target.second)
+                .toString()
         }
     }
 

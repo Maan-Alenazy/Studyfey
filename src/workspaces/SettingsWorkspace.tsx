@@ -65,6 +65,7 @@ import {
   importExternalStudyFile,
   validateImportFile,
 } from '../utils/fileExport';
+import { exportAllDecksAsAnkiApkg } from '../utils/apkgExporter';
 import {
   isAndroidNativeBridgeAvailable,
   openNativeFilePicker,
@@ -1530,7 +1531,22 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
                   <Layers className="w-3.5 h-3.5 text-accent-400" />
                   <span>Flashcards</span>
                 </div>
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runCategoryExport('Anki Package (.apkg)', async () => {
+                        const [allDecks, allCards] = await Promise.all([
+                          db.decks.toArray(),
+                          db.cards.toArray(),
+                        ]);
+                        return exportAllDecksAsAnkiApkg(allDecks, allCards);
+                      })
+                    }
+                    className="px-2 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-[11px] font-semibold transition"
+                  >
+                    .apkg
+                  </button>
                   <button
                     type="button"
                     onClick={() => void runCategoryExport('Flashcards (.tsv)', () => exportFlashcardsAsTsv())}

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Brain, RotateCcw, Sliders, X } from 'lucide-react';
+import { Bell, Brain, RotateCcw, Sliders, X } from 'lucide-react';
 import {
   DEFAULT_FSRS_SETTINGS,
   FSRS_SETTINGS_EVENT,
@@ -7,6 +7,15 @@ import {
   saveFsrsSettings,
   type FsrsSettings,
 } from '../utils/fsrs';
+import {
+  cancelAllFsrsReminders,
+  getStudyReminderPermissionStatus,
+  loadStudyRemindersEnabled,
+  requestStudyReminderPermissions,
+  saveStudyRemindersEnabled,
+  STUDY_REMINDERS_EVENT,
+  type ReminderPermissionStatus,
+} from '../utils/fsrsNotifications';
 
 interface FsrsSettingsControlsProps {
   compact?: boolean;
@@ -18,11 +27,23 @@ export const FsrsSettingsControls: React.FC<FsrsSettingsControlsProps> = ({
   onChanged,
 }) => {
   const [settings, setSettings] = useState<FsrsSettings>(() => loadFsrsSettings());
+  const [remindersEnabled, setRemindersEnabled] = useState<boolean>(() =>
+    loadStudyRemindersEnabled()
+  );
+  const [permissionStatus, setPermissionStatus] =
+    useState<ReminderPermissionStatus>('prompt');
+  const [isRequestingPerm, setIsRequestingPerm] = useState(false);
 
   useEffect(() => {
     const sync = () => setSettings(loadFsrsSettings());
+    const syncReminders = () => setRemindersEnabled(loadStudyRemindersEnabled());
     window.addEventListener(FSRS_SETTINGS_EVENT, sync);
-    return () => window.removeEventListener(FSRS_SETTINGS_EVENT, sync);
+    window.addEventListener(STUDY_REMINDERS_EVENT, syncReminders);
+    void getStudyReminderPermissionStatus().then(setPermissionStatus);
+    return () => {
+      window.removeEventListener(FSRS_SETTINGS_EVENT, sync);
+      window.removeEventListener(STUDY_REMINDERS_EVENT, syncReminders);
+    };
   }, []);
 
   const update = (patch: Partial<FsrsSettings>) => {
@@ -31,10 +52,76 @@ export const FsrsSettingsControls: React.FC<FsrsSettingsControlsProps> = ({
     onChanged?.(next);
   };
 
+  const handleToggleStudyReminders = async () => {
+    if (isRequestingPerm) return;
+    const next = !remindersEnabled;
+    if (next) {
+      setIsRequestingPerm(true);
+      try {
+        const granted = await requestStudyReminderPermissions();
+        const latestStatus = await getStudyReminderPermissionStatus();
+        setPermissionStatus(latestStatus);
+        saveStudyRemindersEnabled(true);
+        setRemindersEnabled(true);
+        if (!granted && latestStatus === 'denied') {
+          // Keep preference saved so reminders resume once allowed in Android settings
+        }
+      } finally {
+        setIsRequestingPerm(false);
+      }
+    } else {
+      saveStudyRemindersEnabled(false);
+      setRemindersEnabled(false);
+      await cancelAllFsrsReminders();
+    }
+  };
+
   const retentionPercent = Math.round(settings.desiredRetention * 100);
 
   return (
     <div className="space-y-4">
+      {/* Exact FSRS Study Reminders Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-oled-card border border-oled-border">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-bold text-white flex items-center gap-1.5">
+            <Bell className="w-3.5 h-3.5 text-brand-400 flex-shrink-0" />
+            <span>Study Reminders</span>
+            {remindersEnabled && permissionStatus === 'granted' && (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300">
+                Active
+              </span>
+            )}
+            {remindersEnabled && permissionStatus === 'denied' && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-semibold text-amber-300">
+                Allow in System Settings
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-oled-muted mt-0.5">
+            Send exact on-time notifications when a rated FSRS card becomes due (1m, 6m, 10m, or multi-day reviews), even while idle.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={remindersEnabled}
+          aria-label="Toggle Study Reminders"
+          disabled={isRequestingPerm}
+          onClick={() => void handleToggleStudyReminders()}
+          data-testid="study_reminders_toggle"
+          className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors disabled:opacity-60 ${
+            remindersEnabled ? 'bg-brand-500' : 'bg-zinc-600'
+          }`}
+        >
+          <span
+            className="inline-block h-4 w-4 rounded-full bg-white shadow transition-transform"
+            style={{
+              transform: remindersEnabled ? 'translateX(22px)' : 'translateX(4px)',
+            }}
+          />
+        </button>
+      </div>
+
       {/* Target Retention Slider (80% - 97%, default 90%) */}
       <div className="p-3.5 rounded-xl bg-oled-card border border-oled-border space-y-2.5">
         <div className="flex items-center justify-between gap-2">
