@@ -40,6 +40,7 @@ import { FilesWorkspace } from './workspaces/FilesWorkspace';
 import { MindWorkspace } from './workspaces/MindWorkspace';
 import { BooksWorkspace } from './workspaces/BooksWorkspace';
 import { CardsWorkspace } from './workspaces/CardsWorkspace';
+import { ExamsWorkspace } from './workspaces/ExamsWorkspace';
 import { TasksWorkspace } from './workspaces/TasksWorkspace';
 import { FeynmanWorkspace } from './workspaces/FeynmanWorkspace';
 import { SettingsWorkspace } from './workspaces/SettingsWorkspace';
@@ -88,12 +89,13 @@ import {
   VAULT_RESTORED_EVENT,
 } from './utils/vaultBackup';
 import { restoreSavedOrientationOnStartup } from './utils/screenOrientation';
+import { importExamFromFeyQuizText } from './utils/examImportExport';
 
 export const App: React.FC = () => {
   // Hash-based routing for 100% reliable local, Vercel, and Capacitor file:// WebView operation
   const [currentTab, setCurrentTab] = useState<WorkspaceTab>(() => {
     const hash = window.location.hash.replace('#/', '').replace('#', '');
-    if (['files', 'mind', 'books', 'cards', 'tasks', 'feynman', 'settings'].includes(hash)) {
+    if (['files', 'mind', 'books', 'cards', 'exams', 'tasks', 'feynman', 'settings'].includes(hash)) {
       return hash as WorkspaceTab;
     }
     return 'files';
@@ -309,9 +311,30 @@ export const App: React.FC = () => {
 
       if (category === 'unsupported') {
         showIncomingToast(
-          `Unsupported file "${file.name}". Supported: .fey, .apkg, .md, .txt, .csv, .pdf, .epub, .docx, .pptx, .xlsx, images, and audio.`,
+          `Unsupported file "${file.name}". Supported: .fey, .feyquiz, .apkg, .md, .txt, .csv, .pdf, .epub, .docx, .pptx, .xlsx, images, and audio.`,
           'error'
         );
+        return;
+      }
+
+      // Direct one-step import for StudyFey `.feyquiz` offline exam archives
+      if (category === 'feyquiz') {
+        setIsAutoImportingFlashcards(file.name);
+        try {
+          const text = await file.text();
+          const { exam: importedExam } = await importExamFromFeyQuizText(text, file.name);
+          setAttachmentRefreshTick((t) => t + 1);
+          setCurrentTab('exams');
+          window.location.hash = '#/exams';
+          showIncomingToast(
+            `Imported exam "${importedExam.title}" (${importedExam.questions.length} questions).`,
+            'success'
+          );
+        } catch (err) {
+          showIncomingToast(`Exam import failed: ${(err as Error).message}`, 'error');
+        } finally {
+          setIsAutoImportingFlashcards(null);
+        }
         return;
       }
 
@@ -587,7 +610,7 @@ export const App: React.FC = () => {
     // 2. Hash routing sync
     const handleHashChange = () => {
       const hash = window.location.hash.replace('#/', '').replace('#', '');
-      if (['files', 'mind', 'books', 'cards', 'tasks', 'feynman', 'settings'].includes(hash)) {
+      if (['files', 'mind', 'books', 'cards', 'exams', 'tasks', 'feynman', 'settings'].includes(hash)) {
         setCurrentTab(hash as WorkspaceTab);
       }
     };
@@ -1028,6 +1051,8 @@ export const App: React.FC = () => {
                 ? 'Digital Textbook Reader'
                 : currentTab === 'cards'
                 ? 'FSRS Spaced Repetition'
+                : currentTab === 'exams'
+                ? 'Offline Exam Simulator'
                 : currentTab === 'tasks'
                 ? 'Study Kanban Board'
                 : currentTab === 'settings'
@@ -1281,6 +1306,13 @@ export const App: React.FC = () => {
                   `Finished all ${count} due card${count === 1 ? '' : 's'} in "${deckTitle}".`
                 )
               }
+            />
+          )}
+
+          {currentTab === 'exams' && (
+            <ExamsWorkspace
+              refreshTick={attachmentRefreshTick}
+              onNavigateToDeck={handleNavigateToCards}
             />
           )}
 

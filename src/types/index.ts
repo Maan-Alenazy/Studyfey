@@ -449,6 +449,7 @@ export type WorkspaceTab =
   | 'mind'
   | 'books'
   | 'cards'
+  | 'exams'
   | 'tasks'
   | 'feynman'
   | 'settings';
@@ -457,3 +458,5 @@ export type MascotCelebrationReason =
   | 'sm2_due_done'
   | 'feynman_gap_cleared'
   | 'focus_timer_done';
+
+export * from './exam';

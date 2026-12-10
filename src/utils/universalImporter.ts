@@ -42,6 +42,7 @@ export const OFFICE_IMPORT_EXTENSIONS = ['docx', 'pptx', 'xlsx', 'xls'] as const
 
 export const UNIVERSAL_IMPORT_ACCEPT = [
   '.fey',
+  '.feyquiz',
   '.apkg',
   '.colpkg',
   '.md',
@@ -83,6 +84,7 @@ export const UNIVERSAL_IMPORT_ACCEPT = [
 
 export type UniversalFileCategory =
   | 'fey'
+  | 'feyquiz'
   | 'flashcards'
   | 'book'
   | 'docx'
@@ -98,6 +100,7 @@ export function classifyUniversalFile(fileName: string, mimeType = ''): Universa
   const mime = (mimeType || '').toLowerCase();
 
   if (ext === 'fey') return 'fey';
+  if (ext === 'feyquiz') return 'feyquiz';
   if (isFlashcardOnlyExtension(ext)) return 'flashcards';
   if (ext === 'pdf' || ext === 'epub' || mime === 'application/pdf' || mime.includes('epub')) {
     return 'book';
@@ -156,6 +159,7 @@ const EXT_TO_MIME: Record<string, string> = {
   apkg: 'application/apkg',
   colpkg: 'application/apkg',
   fey: 'application/json',
+  feyquiz: 'application/json',
   pdf: 'application/pdf',
   epub: 'application/epub+zip',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -490,6 +494,14 @@ export async function detectAndNormalizeStudyFile(
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
         try {
           const parsed = JSON.parse(trimmed);
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            (parsed as Record<string, unknown>).format === 'studyfey.feyquiz'
+          ) {
+            return finalize('feyquiz', 'feyquiz', EXT_TO_MIME.feyquiz, 'json-vault');
+          }
           if (isStudyFeyVaultJsonObject(parsed)) {
             return finalize('fey', 'fey', EXT_TO_MIME.fey, 'json-vault');
           }

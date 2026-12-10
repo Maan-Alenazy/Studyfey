@@ -4,6 +4,7 @@ import {
   Brain,
   BookOpen,
   Layers,
+  GraduationCap,
   CheckSquare,
   Sparkles,
   Settings,
@@ -41,6 +42,7 @@ export const NavigationRail: React.FC<NavigationRailProps> = ({
     { id: 'mind', label: 'My Mind', icon: Brain, tourId: 'nav-graph' },
     { id: 'books', label: 'Books', icon: BookOpen, tourId: 'nav-books' },
     { id: 'cards', label: 'Cards', icon: Layers, tourId: 'nav-cards' },
+    { id: 'exams', label: 'Exams', icon: GraduationCap, tourId: 'nav-exams' },
     { id: 'tasks', label: 'Tasks', icon: CheckSquare },
     { id: 'feynman', label: 'Feynman', icon: Sparkles, tourId: 'nav-feynman' },
   ];
@@ -178,6 +180,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     { id: 'mind', label: 'Mind', icon: Brain, tourId: 'nav-graph' },
     { id: 'books', label: 'Books', icon: BookOpen, tourId: 'nav-books' },
     { id: 'cards', label: 'Cards', icon: Layers, tourId: 'nav-cards' },
+    { id: 'exams', label: 'Exams', icon: GraduationCap, tourId: 'nav-exams' },
     { id: 'tasks', label: 'Tasks', icon: CheckSquare },
     { id: 'feynman', label: 'Feynman', icon: Sparkles, tourId: 'nav-feynman' },
   ];

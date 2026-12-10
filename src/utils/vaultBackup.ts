@@ -14,6 +14,12 @@ import {
   listAllFlashcardMediaBlobs,
 } from '../db/flashcardMediaDb';
 import {
+  bulkPutAttempts,
+  bulkPutExams,
+  listAllAttemptsRaw,
+  listAllExamsRaw,
+} from '../db/examsStore';
+import {
   isAndroidNativeBridgeAvailable,
   saveBlobToDevice,
 } from './nativeBridge';
@@ -21,6 +27,8 @@ import { restoreNotebookFromFey } from './feyBackup';
 import type {
   Book,
   Deck,
+  Exam,
+  ExamAttempt,
   FeynmanSession,
   FileBlobRecord,
   Flashcard,
@@ -97,6 +105,8 @@ export interface StudyFeyVaultSnapshot {
     feynmanSessions: FeynmanSession[];
     templates: NoteTemplate[];
     pageAnnotations: PageAnnotationRecord[];
+    exams?: Exam[];
+    examAttempts?: ExamAttempt[];
     fileBlobs?: SerializedFileBlob[];
     flashcardMediaBlobs?: SerializedFileBlob[];
   };
@@ -289,6 +299,10 @@ export async function buildVaultSnapshot(options?: {
     listAllTemplatesRaw().catch(() => [] as NoteTemplate[]),
     listAllPageAnnotations().catch(() => [] as PageAnnotationRecord[]),
   ]);
+  const [exams, examAttempts] = await Promise.all([
+    listAllExamsRaw().catch(() => [] as Exam[]),
+    listAllAttemptsRaw().catch(() => [] as ExamAttempt[]),
+  ]);
 
   // Keep compact snapshots fast by stripping embedded base64 binaries from PDF/EPUB books unless requested
   const books: Book[] = rawBooks.map((book) => {
@@ -380,6 +394,8 @@ export async function buildVaultSnapshot(options?: {
       feynmanSessions,
       templates,
       pageAnnotations,
+      exams,
+      examAttempts,
       ...(serializedBlobs ? { fileBlobs: serializedBlobs } : {}),
       ...(serializedFlashcardMedia ? { flashcardMediaBlobs: serializedFlashcardMedia } : {}),
     },
@@ -918,6 +934,10 @@ export async function restoreVaultSnapshot(
   const pageAnnotations = Array.isArray(payload.pageAnnotations)
     ? (payload.pageAnnotations as PageAnnotationRecord[])
     : null;
+  const exams = Array.isArray(payload.exams) ? (payload.exams as Exam[]) : null;
+  const examAttempts = Array.isArray(payload.examAttempts)
+    ? (payload.examAttempts as ExamAttempt[])
+    : null;
   const fileBlobs = Array.isArray(payload.fileBlobs)
     ? (payload.fileBlobs as SerializedFileBlob[])
     : null;
@@ -996,6 +1016,12 @@ export async function restoreVaultSnapshot(
   }
   if (pageAnnotations) {
     await bulkPutPageAnnotations(pageAnnotations, mode === 'replace');
+  }
+  if (exams) {
+    await bulkPutExams(exams, mode === 'replace');
+  }
+  if (examAttempts) {
+    await bulkPutAttempts(examAttempts, mode === 'replace');
   }
   if (fileBlobs && fileBlobs.length > 0) {
     const reconstructed: FileBlobRecord[] = fileBlobs
