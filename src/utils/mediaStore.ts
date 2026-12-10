@@ -263,13 +263,38 @@ export async function getMediaBlob(mediaId: string): Promise<MediaAssetRecord | 
 export async function findAudioBlobByFilename(filename: string): Promise<MediaAssetRecord | null> {
   const clean = (filename || '').trim().toLowerCase();
   if (!clean) return null;
-  const stem = clean.replace(/\.[^.]+$/, '');
+  const base = clean.split('/').pop() || clean;
+  const stem = base.replace(/\.[^.]+$/, '');
   try {
     const allAudio = await mediaStoreDb.mediaAssets.where('kind').equals('audio').toArray();
     return (
       allAudio.find((rec) => {
         const recName = (rec.name || '').trim().toLowerCase();
-        return recName === clean || (stem && recName === stem);
+        const recBase = recName.split('/').pop() || recName;
+        return recName === clean || recBase === base || (stem && recBase === stem);
+      }) || null
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Looks up an image asset in `StudyFeyMediaStoreDB` by its original Anki filename
+ * (case-insensitive) for resolving `<img src="filename.png">` tags in flashcards.
+ */
+export async function findImageBlobByFilename(filename: string): Promise<MediaAssetRecord | null> {
+  const clean = (filename || '').trim().toLowerCase();
+  if (!clean) return null;
+  const base = clean.split('/').pop() || clean;
+  const stem = base.replace(/\.[^.]+$/, '');
+  try {
+    const allImages = await mediaStoreDb.mediaAssets.where('kind').equals('image').toArray();
+    return (
+      allImages.find((rec) => {
+        const recName = (rec.name || '').trim().toLowerCase();
+        const recBase = recName.split('/').pop() || recName;
+        return recName === clean || recBase === base || (stem && recBase === stem);
       }) || null
     );
   } catch {
@@ -386,7 +411,7 @@ export async function restoreSerializedMediaRecords(
       });
       // Mirror image IDs that belong to flashcards into flashcardMediaDb so FlashcardImageView finds them instantly
       if (item.kind === 'image' && item.id.startsWith('fcimg-')) {
-        await saveFlashcardMediaBlob(blob, item.name || item.id, item.id);
+        await saveFlashcardMediaBlob(blob, item.name || item.id, mimeType, item.id);
       }
       restored++;
     } catch {
@@ -400,17 +425,17 @@ export async function restoreSerializedMediaRecords(
 }
 
 /**
- * Extracts all `studyfey-media://<id>` and `[[audio:<id>...]]` media IDs from a Markdown string.
+ * Extracts all `media://<id>`, `studyfey-media://<id>`, and `[[audio:<id>...]]` media IDs from a Markdown string.
  */
 export function extractMediaIdsFromMarkdown(markdown: string): string[] {
   if (!markdown) return [];
   const ids = new Set<string>();
-  const imgRegex = /studyfey-media:\/\/([a-zA-Z0-9_-]+)/g;
+  const imgRegex = /(?:studyfey-)?media:\/\/([a-zA-Z0-9_-]+)/gi;
   let m: RegExpExecArray | null;
   while ((m = imgRegex.exec(markdown)) !== null) {
     if (m[1]) ids.add(m[1]);
   }
-  const audRegex = /\[\[audio:([a-zA-Z0-9_-]+)(?:\|[^\]]*)?\]\]/g;
+  const audRegex = /\[\[audio:([a-zA-Z0-9_-]+)(?:\|[^\]]*)?\]\]/gi;
   while ((m = audRegex.exec(markdown)) !== null) {
     if (m[1]) ids.add(m[1]);
   }

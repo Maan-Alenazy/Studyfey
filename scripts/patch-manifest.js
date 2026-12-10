@@ -47,7 +47,36 @@ const OPEN_WITH_INTENT_FILTERS = `            ${START_MARKER}
             </intent-filter>
             ${END_MARKER}`;
 
+const REQUIRED_AUDIO_PERMISSIONS = [
+  'android.permission.RECORD_AUDIO',
+  'android.permission.MODIFY_AUDIO_SETTINGS',
+];
+
+function ensureUsesPermissions(xml) {
+  let updated = xml;
+  const missing = REQUIRED_AUDIO_PERMISSIONS.filter(
+    (perm) => !new RegExp(`android:name\\s*=\\s*"${perm.replace(/\./g, '\\.')}"`).test(updated)
+  );
+  if (missing.length === 0) return updated;
+
+  const permLines = missing
+    .map((perm) => `    <uses-permission android:name="${perm}" />`)
+    .join('\n');
+
+  if (/<uses-permission\b[^>]*\/>/.test(updated)) {
+    updated = updated.replace(
+      /(<uses-permission\b[^>]*\/>)(?![\s\S]*<uses-permission\b)/,
+      `$1\n${permLines}`
+    );
+  } else {
+    updated = updated.replace(/(<application\b)/, `${permLines}\n\n    $1`);
+  }
+  return updated;
+}
+
 function patchManifestContent(xml) {
+  xml = ensureUsesPermissions(xml);
+
   // Match the <activity ... MainActivity ...> ... </activity> block
   const activityRegex =
     /(<activity\b[^>]*android:name="(?:[^"]*\.)?MainActivity"[^>]*>)([\s\S]*?)(<\/activity>)/;

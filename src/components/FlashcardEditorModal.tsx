@@ -12,10 +12,13 @@ import {
 import type { Flashcard } from '../types';
 import {
   compressAndSaveFlashcardImage,
+  dataUrlToBlob,
   extractImageFromClipboardEvent,
   FLASHCARD_IMAGE_ACCEPT,
   isSupportedFlashcardImage,
 } from '../utils/flashcardMedia';
+import { saveFlashcardMediaBlob } from '../db/flashcardMediaDb';
+import { saveMediaBlob } from '../utils/mediaStore';
 import {
   isAndroidNativeBridgeAvailable,
   openNativeFilePicker,
@@ -27,13 +30,13 @@ import { RichCardContent } from './RichCardContent';
 
 interface QuickSketchPadProps {
   sideLabel: string;
-  onSaveBlob: (blob: Blob) => void;
+  onSaveSketch: (dataUrl: string) => void;
   onCancel: () => void;
 }
 
 const QuickSketchPad: React.FC<QuickSketchPadProps> = ({
   sideLabel,
-  onSaveBlob,
+  onSaveSketch,
   onCancel,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -52,19 +55,20 @@ const QuickSketchPad: React.FC<QuickSketchPadProps> = ({
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   }, []);
 
-  const getCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const getCoordsFromClient = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
     return {
-      x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width,
-      y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height,
+      x: ((clientX - rect.left) / Math.max(1, rect.width)) * canvas.width,
+      y: ((clientY - rect.top) / Math.max(1, rect.height)) * canvas.height,
     };
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     drawingRef.current = true;
-    const pt = getCoords(e);
+    const pt = getCoordsFromClient(e.clientX, e.clientY);
     lastPointRef.current = pt;
     const ctx = canvasRef.current?.getContext('2d');
     if (ctx) {
@@ -81,16 +85,30 @@ const QuickSketchPad: React.FC<QuickSketchPadProps> = ({
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext('2d');
     if (!ctx) return;
-    const pt = getCoords(e);
+
+    const nativeEvent = e.nativeEvent as PointerEvent;
+    const events =
+      typeof nativeEvent.getCoalescedEvents === 'function'
+        ? nativeEvent.getCoalescedEvents()
+        : [nativeEvent];
+    const samples = events.length > 0 ? events : [nativeEvent];
+
     ctx.strokeStyle = penColor;
-    ctx.lineWidth = penSize * (e.pointerType === 'pen' ? 0.7 + (e.pressure || 0.5) * 0.8 : 1);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.beginPath();
     ctx.moveTo(lastPointRef.current.x, lastPointRef.current.y);
-    ctx.lineTo(pt.x, pt.y);
+
+    let last = lastPointRef.current;
+    for (const sample of samples) {
+      const pt = getCoordsFromClient(sample.clientX, sample.clientY);
+      ctx.lineWidth =
+        penSize * (sample.pointerType === 'pen' ? 0.7 + (sample.pressure || 0.5) * 0.8 : 1);
+      ctx.lineTo(pt.x, pt.y);
+      last = pt;
+    }
     ctx.stroke();
-    lastPointRef.current = pt;
+    lastPointRef.current = last;
     setHasInk(true);
   };
 
@@ -111,13 +129,10 @@ const QuickSketchPad: React.FC<QuickSketchPadProps> = ({
   const handleAttach = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.toBlob(
-      (blob) => {
-        if (blob) onSaveBlob(blob);
-      },
-      'image/webp',
-      0.9
-    );
+    const dataUrl = canvas.toDataURL('image/png');
+    if (dataUrl && dataUrl.startsWith('data:image/')) {
+      onSaveSketch(dataUrl);
+    }
   };
 
   return (
@@ -183,9 +198,10 @@ const QuickSketchPad: React.FC<QuickSketchPadProps> = ({
           type="button"
           disabled={!hasInk}
           onClick={handleAttach}
-          className="px-3 py-1 rounded-lg bg-brand-500 hover:bg-brand-600 disabled:opacity-40 text-white text-[11px] font-semibold"
+          data-testid="quick_sketch_save_button"
+          className="px-3.5 py-1.5 min-h-[36px] rounded-lg bg-brand-500 hover:bg-brand-600 disabled:opacity-40 text-white text-[11px] font-semibold shadow-sm transition"
         >
-          Attach Sketch
+          Save / Attach Sketch
         </button>
       </div>
     </div>
@@ -197,6 +213,8 @@ export interface FlashcardEditorResult {
   back: string;
   frontImageId?: string;
   backImageId?: string;
+  frontImageDataUrl?: string;
+  backImageDataUrl?: string;
   frontAudioId?: string;
   backAudioId?: string;
   clearLegacyFrontDataUrl?: boolean;
@@ -226,6 +244,8 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
   const [backAudioId, setBackAudioId] = useState<string | undefined>(undefined);
   const [legacyFrontDataUrl, setLegacyFrontDataUrl] = useState<string | undefined>(undefined);
   const [legacyBackDataUrl, setLegacyBackDataUrl] = useState<string | undefined>(undefined);
+  const [frontPreviewDataUrl, setFrontPreviewDataUrl] = useState<string | undefined>(undefined);
+  const [backPreviewDataUrl, setBackPreviewDataUrl] = useState<string | undefined>(undefined);
   const [sketchSide, setSketchSide] = useState<'front' | 'back' | null>(null);
   const [busySide, setBusySide] = useState<'front' | 'back' | null>(null);
   const [saving, setSaving] = useState(false);
@@ -244,6 +264,8 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
     setBackAudioId(editingCard?.backAudioId);
     setLegacyFrontDataUrl(editingCard?.frontImageDataUrl);
     setLegacyBackDataUrl(editingCard?.backImageDataUrl);
+    setFrontPreviewDataUrl(undefined);
+    setBackPreviewDataUrl(undefined);
     setSketchSide(null);
     setBusySide(null);
     setSaving(false);
@@ -257,15 +279,68 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
     setErrorMsg(null);
     try {
       const saved = await compressAndSaveFlashcardImage(blob, fileName);
+      // Mirror into unified mediaStore so all views resolve consistently
+      void saveMediaBlob(saved.blob, {
+        id: saved.id,
+        kind: 'image',
+        name: saved.name,
+        mimeType: saved.mimeType,
+      }).catch(() => {
+        // flashcardMediaDb copy already persisted
+      });
       if (side === 'front') {
         setFrontImageId(saved.id);
         setLegacyFrontDataUrl(undefined);
+        setFrontPreviewDataUrl(undefined);
       } else {
         setBackImageId(saved.id);
         setLegacyBackDataUrl(undefined);
+        setBackPreviewDataUrl(undefined);
       }
     } catch (err) {
       setErrorMsg((err as Error).message || 'Could not process attached image.');
+    } finally {
+      setBusySide(null);
+    }
+  };
+
+  const attachSketchDataUrlToSide = async (side: 'front' | 'back', dataUrl: string) => {
+    setSketchSide(null);
+    setErrorMsg(null);
+    // Show instant thumbnail preview inside the modal immediately
+    if (side === 'front') {
+      setFrontPreviewDataUrl(dataUrl);
+      setLegacyFrontDataUrl(undefined);
+    } else {
+      setBackPreviewDataUrl(dataUrl);
+      setLegacyBackDataUrl(undefined);
+    }
+
+    setBusySide(side);
+    try {
+      const pngBlob = dataUrlToBlob(dataUrl);
+      const fileName = `quick-sketch-${side}-${Date.now()}.png`;
+      const saved = await saveMediaBlob(pngBlob, {
+        kind: 'image',
+        name: fileName,
+        mimeType: 'image/png',
+      });
+      await saveFlashcardMediaBlob(pngBlob, fileName, 'image/png', saved.id).catch(() => {
+        // useFlashcardImageUrl also resolves directly from mediaStore
+      });
+      if (side === 'front') {
+        setFrontImageId(saved.id);
+      } else {
+        setBackImageId(saved.id);
+      }
+    } catch (err) {
+      // Keep dataUrl fallback so the sketch still previews and saves even if IndexedDB fails
+      if (side === 'front') {
+        setLegacyFrontDataUrl(dataUrl);
+      } else {
+        setLegacyBackDataUrl(dataUrl);
+      }
+      console.warn('Quick-sketch IndexedDB fallback:', err);
     } finally {
       setBusySide(null);
     }
@@ -318,8 +393,10 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
   };
 
   const canSave =
-    (front.trim().length > 0 || Boolean(frontImageId || legacyFrontDataUrl || frontAudioId)) &&
-    (back.trim().length > 0 || Boolean(backImageId || legacyBackDataUrl || backAudioId));
+    (front.trim().length > 0 ||
+      Boolean(frontImageId || legacyFrontDataUrl || frontPreviewDataUrl || frontAudioId)) &&
+    (back.trim().length > 0 ||
+      Boolean(backImageId || legacyBackDataUrl || backPreviewDataUrl || backAudioId));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -332,10 +409,16 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
         back: back.trim(),
         frontImageId,
         backImageId,
+        frontImageDataUrl: !frontImageId ? legacyFrontDataUrl || frontPreviewDataUrl : undefined,
+        backImageDataUrl: !backImageId ? legacyBackDataUrl || backPreviewDataUrl : undefined,
         frontAudioId,
         backAudioId,
-        clearLegacyFrontDataUrl: Boolean(editingCard?.frontImageDataUrl && !legacyFrontDataUrl),
-        clearLegacyBackDataUrl: Boolean(editingCard?.backImageDataUrl && !legacyBackDataUrl),
+        clearLegacyFrontDataUrl: Boolean(
+          editingCard?.frontImageDataUrl && !legacyFrontDataUrl && !frontPreviewDataUrl
+        ),
+        clearLegacyBackDataUrl: Boolean(
+          editingCard?.backImageDataUrl && !legacyBackDataUrl && !backPreviewDataUrl
+        ),
       });
       onClose();
     } catch (err) {
@@ -352,11 +435,12 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
     onChange: (next: string) => void,
     imageId: string | undefined,
     legacyUrl: string | undefined,
+    previewDataUrl: string | undefined,
     onRemoveImage: () => void,
     audioId: string | undefined,
     onSetAudioId: (nextId: string | undefined) => void
   ) => {
-    const hasImage = Boolean(imageId || legacyUrl);
+    const hasImage = Boolean(imageId || legacyUrl || previewDataUrl);
     return (
       <div className="space-y-2 p-3.5 rounded-2xl bg-oled-card/70 border border-oled-border">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -393,22 +477,44 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
           <QuickSketchPad
             sideLabel={side === 'front' ? 'Front' : 'Back'}
             onCancel={() => setSketchSide(null)}
-            onSaveBlob={(blob) => {
-              setSketchSide(null);
-              void attachBlobToSide(side, blob, `quick-sketch-${side}-${Date.now()}.webp`);
+            onSaveSketch={(dataUrl) => {
+              void attachSketchDataUrlToSide(side, dataUrl);
             }}
           />
         )}
 
         {hasImage && (
-          <div className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-oled-bg border border-oled-border">
-            <FlashcardSideImage
-              imageId={imageId}
-              legacyDataUrl={legacyUrl}
-              alt={`${label} attached diagram`}
-              compact
-              lazy={false}
-            />
+          <div
+            data-testid={`${side}_image_preview_card`}
+            className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-oled-bg border border-oled-border"
+          >
+            <div className="relative inline-flex items-center">
+              {previewDataUrl ? (
+                <img
+                  src={previewDataUrl}
+                  alt={`${label} sketch preview`}
+                  className="max-h-28 max-w-[220px] object-contain rounded-lg border border-zinc-700 bg-white block"
+                />
+              ) : (
+                <FlashcardSideImage
+                  imageId={imageId}
+                  legacyDataUrl={legacyUrl}
+                  alt={`${label} attached diagram`}
+                  compact
+                  lazy={false}
+                />
+              )}
+              <button
+                type="button"
+                onClick={onRemoveImage}
+                aria-label={`Remove ${side} image`}
+                title="Remove image"
+                data-testid={`remove_${side}_image_x`}
+                className="absolute -top-2 -right-2 w-6 h-6 rounded-full bg-zinc-900/95 border border-red-400/60 text-red-300 hover:bg-red-500 hover:text-white flex items-center justify-center shadow-md transition"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
             <button
               type="button"
               onClick={onRemoveImage}
@@ -536,9 +642,11 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
             setFront,
             frontImageId,
             legacyFrontDataUrl,
+            frontPreviewDataUrl,
             () => {
               setFrontImageId(undefined);
               setLegacyFrontDataUrl(undefined);
+              setFrontPreviewDataUrl(undefined);
             },
             frontAudioId,
             setFrontAudioId
@@ -552,9 +660,11 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
             setBack,
             backImageId,
             legacyBackDataUrl,
+            backPreviewDataUrl,
             () => {
               setBackImageId(undefined);
               setLegacyBackDataUrl(undefined);
+              setBackPreviewDataUrl(undefined);
             },
             backAudioId,
             setBackAudioId

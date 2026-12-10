@@ -152,7 +152,8 @@ function isDefaultNoteTitle(title: string): boolean {
 
 function extractFirstH1Heading(markdown: string): string | null {
   if (!markdown) return null;
-  const lines = markdown.split(/\r?\n/);
+  const cleaned = markdown.replace(/^\uFEFF/, '');
+  const lines = cleaned.split(/\r?\n/);
   let inFence = false;
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -163,7 +164,10 @@ function extractFirstH1Heading(markdown: string): string | null {
     if (inFence) continue;
     const match = rawLine.match(/^\s*#\s+(.+?)\s*#*$/);
     if (match && match[1]) {
-      const heading = match[1].trim();
+      const heading = match[1]
+        .replace(/^\*\*(.+)\*\*$/, '$1')
+        .replace(/^__(.+)__$/, '$1')
+        .trim();
       if (heading && !isDefaultNoteTitle(heading)) {
         return heading;
       }
@@ -540,7 +544,28 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const refreshData = async () => {
     try {
       const fList = await db.folders.toArray();
-      const nList = await db.notes.toArray();
+      const rawNotes = await db.notes.toArray();
+
+      // Immediately sync any default-titled note whose content starts with a real `# H1` heading
+      const notesToPersist: NoteType[] = [];
+      const nList = rawNotes.map((n) => {
+        if (isDefaultNoteTitle(n.title)) {
+          const derived = extractFirstH1Heading(n.content);
+          if (derived) {
+            const updated: NoteType = { ...n, title: derived, updatedAt: Date.now() };
+            notesToPersist.push(updated);
+            return updated;
+          }
+        }
+        return n;
+      });
+
+      if (notesToPersist.length > 0) {
+        void db.notes.bulkPut(notesToPersist).catch((err) => {
+          console.warn('Failed to persist auto-synced H1 note titles:', err);
+        });
+      }
+
       setFolders(fList);
       setNotes(nList);
 
@@ -559,6 +584,9 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
         const refreshed = nList.find((n) => n.id === selectedNote.id);
         if (refreshed) {
           setSelectedNote(refreshed);
+          if (isDefaultNoteTitle(noteTitle) && !isDefaultNoteTitle(refreshed.title)) {
+            setNoteTitle(refreshed.title);
+          }
         }
       }
     } catch (err) {
@@ -600,10 +628,27 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const selectNote = (note: NoteType) => {
     pendingPersistRef.current?.();
     pendingPersistRef.current = null;
-    setSelectedNote(note);
-    setNoteTitle(note.title);
-    isTitleAutoSyncEnabledRef.current = isDefaultNoteTitle(note.title);
+    const isDefault = isDefaultNoteTitle(note.title);
+    const derivedOnOpen = isDefault ? extractFirstH1Heading(note.content) : null;
+    const effectiveTitle = derivedOnOpen || note.title;
+    const resolvedNote: NoteType =
+      derivedOnOpen && derivedOnOpen !== note.title
+        ? { ...note, title: derivedOnOpen, updatedAt: Date.now() }
+        : note;
+
+    setSelectedNote(resolvedNote);
+    setNoteTitle(effectiveTitle);
+    isTitleAutoSyncEnabledRef.current = isDefault;
     setNoteContent(note.content);
+
+    if (derivedOnOpen && derivedOnOpen !== note.title) {
+      setNotes((prev) =>
+        prev.map((n) => (n.id === resolvedNote.id ? resolvedNote : n))
+      );
+      void db.notes.put(resolvedNote).catch((err) => {
+        console.warn('Failed to persist H1 title on note open:', err);
+      });
+    }
     setPaperType(note.paperType || 'grid');
     setCanvasMode(note.canvasMode || 'infinite');
     setPageCount(Math.max(1, note.pageCount || 1));
@@ -622,9 +667,10 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     }
   };
 
-  // Auto-sync untitled note title from the first `# H1` heading until user manually edits the title input
+  // Auto-sync untitled note title from the first `# H1` heading both on initial load and while editing
   useEffect(() => {
-    if (!selectedNote || !isTitleAutoSyncEnabledRef.current) return;
+    if (!selectedNote) return;
+    if (!isTitleAutoSyncEnabledRef.current && !isDefaultNoteTitle(noteTitle)) return;
     const derivedTitle = extractFirstH1Heading(noteContent);
     if (!derivedTitle || derivedTitle === noteTitle) return;
     setNoteTitle(derivedTitle);
@@ -838,8 +884,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
         name: file.name || 'image.png',
         mimeType: file.type || undefined,
       });
-      const caption = (file.name || 'Image').replace(/\.[^.]+$/, '').replace(/[\[\]]/g, '') || 'Image';
-      insertTokenAtCaret(`![${caption}](studyfey-media://${saved.id})`);
+      const caption = (file.name || 'image').replace(/\.[^.]+$/, '').replace(/[\[\]]/g, '') || 'image';
+      insertTokenAtCaret(`![${caption}](media://${saved.id})`);
       showFeyNotice(`Inserted image "${caption}" offline.`, 'success');
     } catch (err) {
       showFeyNotice(`Could not insert image: ${(err as Error)?.message || 'error'}`, 'error');
@@ -1964,11 +2010,11 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 type="button"
                 data-testid="note_insert_image_button"
                 onClick={() => void triggerInsertNoteImage()}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 font-semibold transition"
+                className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 font-semibold transition"
                 title="Insert Image from gallery, camera, or clipboard paste (stored offline)"
               >
                 <ImageIcon className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Image</span>
+                <span>Image</span>
               </button>
               <input
                 ref={noteImageInputRef}
@@ -1987,19 +2033,19 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                   type="button"
                   data-testid="note_record_audio_button"
                   onClick={() => setIsNoteAudioPopoverOpen((prev) => !prev)}
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-semibold transition ${
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] rounded-lg border font-semibold transition ${
                     isNoteAudioPopoverOpen
-                      ? 'bg-rose-500 text-white shadow'
-                      : 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300'
+                      ? 'bg-rose-500 border-rose-400 text-white shadow'
+                      : 'bg-rose-500/15 border-rose-500/30 hover:bg-rose-500/25 text-rose-300'
                   }`}
                   title="Record or attach an offline audio clip into this note"
                 >
                   <Mic className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Audio</span>
+                  <span>Audio</span>
                 </button>
 
                 {isNoteAudioPopoverOpen && (
-                  <div className="absolute right-0 sm:left-0 top-9 z-40 w-72 p-3 rounded-2xl bg-oled-panel border border-oled-border shadow-2xl space-y-2">
+                  <div className="absolute right-0 sm:left-0 top-10 z-40 w-72 p-3 rounded-2xl bg-oled-panel border border-oled-border shadow-2xl space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-white flex items-center gap-1.5">
                         <Mic className="w-3.5 h-3.5 text-rose-400" />
@@ -2018,7 +2064,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                       defaultLabel={noteTitle ? `${noteTitle} Audio` : 'Voice Note'}
                       onCaptured={(rec) => {
                         const cleanLabel = (rec.name || 'Audio Note').replace(/[\[\]|]/g, '');
-                        insertTokenAtCaret(`[[audio:${rec.id}|${cleanLabel}]]`);
+                        insertTokenAtCaret(`![audio: ${cleanLabel}](media://${rec.id})`);
                         setIsNoteAudioPopoverOpen(false);
                         showFeyNotice(`Attached audio "${cleanLabel}" offline.`, 'success');
                       }}

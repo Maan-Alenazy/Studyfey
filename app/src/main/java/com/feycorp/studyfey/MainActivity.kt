@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -111,6 +112,34 @@ class MainActivity : ComponentActivity() {
     private var activeExportToken: String? = null
     private var pendingNotificationTarget: Pair<String, String>? = null
 
+    private fun grantWebAudioPermission(request: PermissionRequest) {
+        runOnUiThread {
+            try {
+                val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (audioManager != null &&
+                    audioManager.mode != AudioManager.MODE_IN_CALL &&
+                    audioManager.mode != AudioManager.MODE_IN_COMMUNICATION
+                ) {
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                }
+            } catch (_: Exception) {
+                // Best-effort AudioManager normalization
+            }
+            try {
+                val audioResources = request.resources
+                    .filter { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+                    .toTypedArray()
+                if (audioResources.isNotEmpty()) {
+                    request.grant(audioResources)
+                } else {
+                    request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                }
+            } catch (_: Exception) {
+                // Request may have already been canceled by WebView
+            }
+        }
+    }
+
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted ->
@@ -118,9 +147,15 @@ class MainActivity : ComponentActivity() {
         pendingPermissionRequest = null
         if (req != null) {
             if (isGranted) {
-                req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                grantWebAudioPermission(req)
             } else {
-                req.deny()
+                runOnUiThread {
+                    try {
+                        req.deny()
+                    } catch (_: Exception) {
+                        // ignore
+                    }
+                }
             }
         }
     }
@@ -455,7 +490,13 @@ class MainActivity : ComponentActivity() {
                 override fun onPermissionRequest(request: PermissionRequest) {
                     val wantsAudio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
                     if (!wantsAudio) {
-                        request.deny()
+                        runOnUiThread {
+                            try {
+                                request.deny()
+                            } catch (_: Exception) {
+                                // ignore
+                            }
+                        }
                         return
                     }
                     val hasAudioPermission = ContextCompat.checkSelfPermission(
@@ -464,11 +505,23 @@ class MainActivity : ComponentActivity() {
                     ) == PackageManager.PERMISSION_GRANTED
 
                     if (hasAudioPermission) {
-                        request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                        grantWebAudioPermission(request)
                     } else {
-                        pendingPermissionRequest?.deny()
-                        pendingPermissionRequest = request
-                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        runOnUiThread {
+                            try {
+                                pendingPermissionRequest?.deny()
+                            } catch (_: Exception) {
+                                // ignore
+                            }
+                            pendingPermissionRequest = request
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                }
+
+                override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                    if (request != null && pendingPermissionRequest === request) {
+                        pendingPermissionRequest = null
                     }
                 }
 

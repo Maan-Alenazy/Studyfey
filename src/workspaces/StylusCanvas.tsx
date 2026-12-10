@@ -5127,11 +5127,11 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             type="button"
             data-testid="canvas_insert_image_button"
             onClick={() => void handleTriggerCanvasImagePicker()}
-            className="flex items-center gap-1 px-2 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 text-xs font-semibold transition"
+            className="flex items-center gap-1 px-2.5 py-1.5 min-h-[34px] rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 text-xs font-semibold transition"
             title="Insert reference image onto canvas underneath S-Pen ink strokes"
           >
             <ImagePlus className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">Image</span>
+            <span className="hidden sm:inline">Image</span>
           </button>
           <input
             ref={canvasImageInputRef}
@@ -5149,7 +5149,7 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
             <button
               type="button"
               onClick={() => setIsArrangingImages((prev) => !prev)}
-              className={`flex items-center gap-1 px-2 py-1.5 rounded-xl border text-xs font-semibold transition ${
+              className={`flex items-center gap-1 px-2 py-1.5 min-h-[34px] rounded-xl border text-xs font-semibold transition ${
                 isArrangingImages
                   ? 'bg-emerald-500 border-emerald-400 text-zinc-950 shadow'
                   : 'bg-oled-bg border-oled-border text-emerald-300 hover:bg-oled-hover'
@@ -5157,26 +5157,26 @@ export const StylusCanvas: React.FC<StylusCanvasProps> = ({
               title="Move or resize reference images on canvas"
             >
               <Move className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">
+              <span className="hidden sm:inline">
                 {isArrangingImages ? 'Done' : 'Arrange'}
               </span>
             </button>
           )}
 
-          {/* Attach Voice-Note Pin onto Canvas */}
+          {/* Attach Playable Audio Pin onto Canvas */}
           <button
             type="button"
             data-testid="canvas_voice_pin_button"
             onClick={() => setIsVoicePinPopoverOpen((prev) => !prev)}
-            className={`flex items-center gap-1 px-2 py-1.5 rounded-xl border text-xs font-semibold transition ${
+            className={`flex items-center gap-1 px-2.5 py-1.5 min-h-[34px] rounded-xl border text-xs font-semibold transition ${
               isVoicePinPopoverOpen
                 ? 'bg-rose-500 border-rose-400 text-white shadow'
                 : 'bg-rose-500/15 border-rose-500/35 text-rose-300 hover:bg-rose-500/25'
             }`}
-            title="Pin a recorded or uploaded voice note onto this canvas page"
+            title="Record or attach a playable audio pin onto this canvas page"
           >
             <Mic className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">Voice Pin</span>
+            <span className="hidden sm:inline">Audio</span>
           </button>
 
           {/* Compact Orientation Lock Toggle (Auto / Landscape / Portrait) */}

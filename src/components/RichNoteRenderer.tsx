@@ -348,15 +348,31 @@ function parseBlocks(content: string): ParsedBlock[] {
       continue;
     }
 
-    // 5b. Offline IndexedDB Markdown Image: ![caption](studyfey-media://<mediaId>)
-    const mediaImgMatch = trimmed.match(/^!\[([^\]]*)\]\(studyfey-media:\/\/([a-zA-Z0-9_-]+)\)$/i);
-    if (mediaImgMatch) {
-      blocks.push({
-        type: 'media-image',
-        raw: trimmed,
-        lineIndex: i,
-        meta: { alt: mediaImgMatch[1] || 'Attached image', mediaId: mediaImgMatch[2] },
-      });
+    // 5b. Offline IndexedDB Markdown Image or Audio:
+    // ![image](media://<mediaId>), ![caption](studyfey-media://<mediaId>), or ![audio](media://<mediaId>)
+    const mediaEmbedMatch = trimmed.match(
+      /^!\[([^\]]*)\]\((?:studyfey-)?media:\/\/([a-zA-Z0-9_-]+)\)$/i
+    );
+    if (mediaEmbedMatch) {
+      const rawAlt = (mediaEmbedMatch[1] || '').trim();
+      const mediaId = mediaEmbedMatch[2];
+      const audioAltMatch = rawAlt.match(/^audio(?:\s*[:|-]\s*(.*))?$/i);
+      if (audioAltMatch || mediaId.toLowerCase().startsWith('aud-')) {
+        const label = (audioAltMatch?.[1] || (audioAltMatch ? '' : rawAlt) || '').trim();
+        blocks.push({
+          type: 'media-audio',
+          raw: trimmed,
+          lineIndex: i,
+          meta: { mediaId, label },
+        });
+      } else {
+        blocks.push({
+          type: 'media-image',
+          raw: trimmed,
+          lineIndex: i,
+          meta: { alt: rawAlt || 'Attached image', mediaId },
+        });
+      }
       i++;
       continue;
     }

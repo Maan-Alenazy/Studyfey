@@ -75,20 +75,98 @@ export const AudioCaptureControl: React.FC<AudioCaptureControlProps> = ({
     };
   }, []);
 
+  const acquireMicrophoneStream = async (): Promise<MediaStream> => {
+    const constraintAttempts: MediaStreamConstraints[] = [
+      { audio: true },
+      {
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      },
+      {
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1,
+        },
+      },
+    ];
+
+    let lastError: unknown = null;
+    for (let i = 0; i < constraintAttempts.length; i++) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(constraintAttempts[i]);
+      } catch (err) {
+        lastError = err;
+        const errName = (err as { name?: string })?.name || '';
+        const errMsg = (err as { message?: string })?.message || '';
+        // Do not retry if the user explicitly denied microphone permission
+        if (
+          errName === 'NotAllowedError' ||
+          errName === 'PermissionDeniedError' ||
+          errName === 'SecurityError' ||
+          /permission denied/i.test(errMsg)
+        ) {
+          throw err;
+        }
+        const shouldRetry =
+          errName === 'NotReadableError' ||
+          errName === 'OverconstrainedError' ||
+          errName === 'AbortError' ||
+          /could not start audio source|audio source|device in use/i.test(errMsg);
+        if (!shouldRetry || i === constraintAttempts.length - 1) {
+          throw err;
+        }
+      }
+    }
+    throw lastError ?? new Error('Unable to access microphone.');
+  };
+
+  const formatMicrophoneError = (err: unknown): string => {
+    const errName = (err as { name?: string })?.name || '';
+    const errMsg = (err as { message?: string })?.message || '';
+    if (
+      errName === 'NotAllowedError' ||
+      errName === 'PermissionDeniedError' ||
+      errName === 'SecurityError' ||
+      /permission denied/i.test(errMsg)
+    ) {
+      return 'Microphone permission was denied. Enable Microphone access for StudyFey in Android Settings, or tap Attach Audio.';
+    }
+    if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+      return 'No microphone was detected on this device. Use Attach Audio to add a clip instead.';
+    }
+    if (
+      errName === 'NotReadableError' ||
+      /could not start audio source|audio source|device in use/i.test(errMsg)
+    ) {
+      return 'Could not start microphone (another app may be using it, or Android blocked mic capture). Close other audio apps, check StudyFey Microphone permission, or use Attach Audio.';
+    }
+    return errMsg || 'Microphone access failed. Allow microphone permission or tap Attach Audio.';
+  };
+
   const handleStartRecording = async () => {
     setErrorMsg(null);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setErrorMsg('Microphone recording is not supported on this device. Use Upload Audio instead.');
+      setErrorMsg('Microphone recording is not supported on this device. Use Attach Audio instead.');
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await acquireMicrophoneStream();
       streamRef.current = stream;
       chunksRef.current = [];
       const mimeType = pickSupportedAudioMime();
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      let recorder: MediaRecorder;
+      try {
+        recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
@@ -142,10 +220,7 @@ export const AudioCaptureControl: React.FC<AudioCaptureControlProps> = ({
     } catch (err) {
       stopTracks();
       setIsRecording(false);
-      setErrorMsg(
-        (err as Error)?.message ||
-          'Microphone permission denied. Allow microphone access or upload an audio file.'
-      );
+      setErrorMsg(formatMicrophoneError(err));
     }
   };
 

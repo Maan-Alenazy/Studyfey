@@ -5,12 +5,14 @@ import { Loader2, Pause, Play, Volume2 } from 'lucide-react';
 import {
   type AudioAvailabilityIndex,
   findAudioBlobByFilename,
+  findImageBlobByFilename,
   getAudioAvailabilityIndex,
   getMediaBlob,
   isAudioPresentInIndex,
   peekAudioAvailabilityIndexSync,
   subscribeAudioAvailabilityChanges,
 } from '../utils/mediaStore';
+import { getFlashcardMediaBlob } from '../db/flashcardMediaDb';
 
 export interface LazyCardAudioButtonProps {
   mediaId?: string;
@@ -135,6 +137,147 @@ export const LazyCardAudioButton: React.FC<LazyCardAudioButtonProps> = React.mem
 
 LazyCardAudioButton.displayName = 'LazyCardAudioButton';
 
+interface LazyCardInlineImageProps {
+  mediaId?: string;
+  filename?: string;
+  directSrc?: string;
+  alt?: string;
+  compact?: boolean;
+}
+
+const LazyCardInlineImage: React.FC<LazyCardInlineImageProps> = React.memo(
+  ({ mediaId, filename, directSrc, alt = 'Card diagram', compact = false }) => {
+    const [resolvedUrl, setResolvedUrl] = useState<string | null>(directSrc || null);
+    const [failed, setFailed] = useState(false);
+
+    useEffect(() => {
+      if (directSrc) {
+        setResolvedUrl(directSrc);
+        setFailed(false);
+        return;
+      }
+
+      let active = true;
+      let objectUrl: string | null = null;
+
+      void (async () => {
+        try {
+          let blob: Blob | null = null;
+          if (mediaId) {
+            const mediaRec = await getMediaBlob(mediaId);
+            blob = mediaRec?.blob ?? null;
+            if (!blob) {
+              const fcRec = await getFlashcardMediaBlob(mediaId);
+              blob = fcRec?.blob ?? null;
+            }
+          } else if (filename) {
+            const mediaRec = await findImageBlobByFilename(filename);
+            blob = mediaRec?.blob ?? null;
+          }
+
+          if (!active) return;
+          if (!blob || blob.size === 0) {
+            setFailed(true);
+            return;
+          }
+          objectUrl = URL.createObjectURL(blob);
+          setResolvedUrl(objectUrl);
+          setFailed(false);
+        } catch {
+          if (active) setFailed(true);
+        }
+      })();
+
+      return () => {
+        active = false;
+        if (objectUrl) {
+          URL.revokeObjectURL(objectUrl);
+        }
+      };
+    }, [mediaId, filename, directSrc]);
+
+    if (failed || !resolvedUrl) return null;
+
+    return (
+      <div className="my-2 flex justify-center">
+        <img
+          src={resolvedUrl}
+          alt={alt}
+          loading="lazy"
+          onError={() => setFailed(true)}
+          className={`max-w-full rounded-xl border border-white/10 object-contain bg-black/30 ${
+            compact ? 'max-h-36' : 'max-h-60'
+          }`}
+        />
+      </div>
+    );
+  }
+);
+
+LazyCardInlineImage.displayName = 'LazyCardInlineImage';
+
+function stripAnkiFlagLines(text: string): string {
+  if (!text) return '';
+  const isFlagAssignmentLine = (line: string): boolean =>
+    /^(?:c\d+\s*=\s*\d+[,\s;]*)+$/i.test(line);
+  const isTrailingBinaryFlagLine = (line: string): boolean =>
+    /^[01,\s;|]+$/.test(line) ||
+    /^(?:true|false|yes|no)(?:[,\s;|]+(?:true|false|yes|no))*$/i.test(line);
+
+  const lines = text.split(/\r?\n/).filter((rawLine) => {
+    const t = rawLine.trim();
+    if (!t) return true;
+    return !isFlagAssignmentLine(t);
+  });
+
+  while (lines.length > 0) {
+    const lastTrimmed = lines[lines.length - 1].trim();
+    if (!lastTrimmed) {
+      lines.pop();
+      continue;
+    }
+    const precedingRealLines = lines
+      .slice(0, -1)
+      .filter((l) => {
+        const t = l.trim();
+        return t.length > 0 && t !== '---' && t !== '***';
+      });
+    if (precedingRealLines.length > 0 && isTrailingBinaryFlagLine(lastTrimmed)) {
+      lines.pop();
+      while (lines.length > 0 && !lines[lines.length - 1].trim()) {
+        lines.pop();
+      }
+      if (
+        lines.length > 0 &&
+        (lines[lines.length - 1].trim() === '---' || lines[lines.length - 1].trim() === '***')
+      ) {
+        lines.pop();
+      }
+      continue;
+    }
+    break;
+  }
+
+  return lines.join('\n').trim();
+}
+
+/**
+ * Fallback cleanup for any legacy/pre-imported cards that still contain raw
+ * unexpanded `{{cN::answer::hint}}` or `[cN::answer::hint]` cloze brackets.
+ */
+function unwrapStrayClozeBrackets(text: string): string {
+  if (!text || (!text.includes('::') && !/(?:\{\{|\[)c\d+::/i.test(text))) return text;
+  let current = text;
+  for (let pass = 0; pass < 8; pass++) {
+    const next = current
+      .replace(/\{\{c\d+::([\s\S]*?)(?:::([\s\S]*?))?\}\}/gi, (_, ans) => String(ans || '').trim())
+      .replace(/\[c\d+::([\s\S]*?)(?:::([\s\S]*?))?\]/gi, (_, ans) => String(ans || '').trim());
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
 function decodeCommonEntities(input: string, forMath = false): string {
   if (!input) return '';
   let out = input
@@ -207,10 +350,12 @@ function renderKatexHtml(expr: string, displayMode: boolean): string {
 }
 
 interface ParsedRichPiece {
-  kind: 'html' | 'audio';
+  kind: 'html' | 'audio' | 'image';
   html?: string;
   mediaId?: string;
   filename?: string;
+  directSrc?: string;
+  alt?: string;
 }
 
 const ALLOWED_CARD_HTML_TAGS = [
@@ -257,8 +402,12 @@ function buildRichCardPieces(
 ): ParsedRichPiece[] {
   if (!rawContent) return [];
 
+  // Stage 0: Strip trailing Anki metadata flag lines (`c1=1, c2=0`, `0, 1`) and any stray unexpanded cloze brackets
+  const cleanedRaw = unwrapStrayClozeBrackets(stripAnkiFlagLines(rawContent));
+  if (!cleanedRaw) return [];
+
   // Stage 1: Decode entities & convert Anki MathJax delimiters \(...\) and \[...\] (including multiline)
-  let working = decodeCommonEntities(rawContent, false)
+  let working = decodeCommonEntities(cleanedRaw, false)
     .replace(/\\\[([\s\S]*?)\\\]/g, (_, expr) => `\n$$${decodeCommonEntities(String(expr || ''), true).trim()}$$\n`)
     .replace(/\\\(([\s\S]*?)\\\)/g, (_, expr) => {
       const cleaned = decodeCommonEntities(String(expr || ''), true)
@@ -294,6 +443,64 @@ function buildRichCardPieces(
     const idx = audioTokens.push(entry) - 1;
     return `@@SFAUDIO_${idx}@@`;
   };
+
+  const imageTokens: Array<{
+    mediaId?: string;
+    filename?: string;
+    directSrc?: string;
+    alt?: string;
+  }> = [];
+  const stashImage = (entry: {
+    mediaId?: string;
+    filename?: string;
+    directSrc?: string;
+    alt?: string;
+  }): string => {
+    const idx = imageTokens.push(entry) - 1;
+    return `@@SFIMG_${idx}@@`;
+  };
+
+  // Markdown media links: ![audio...](media://id) -> audio button; ![alt](media://id) -> inline image
+  working = working.replace(
+    /!\[([^\]]*)\]\((?:studyfey-media|media):\/\/([a-zA-Z0-9_-]+)\)/gi,
+    (_, rawAlt, rawId) => {
+      const alt = String(rawAlt || '').trim();
+      const mediaId = String(rawId || '').trim();
+      if (!mediaId) return '';
+      if (/^audio(?::|\b)/i.test(alt) || mediaId.startsWith('aud-')) {
+        if (audioIndex && !isAudioPresentInIndex(audioIndex, { mediaId })) {
+          return '';
+        }
+        return audioIndex ? stashAudio({ mediaId }) : '';
+      }
+      return stashImage({ mediaId, alt: alt || 'Card diagram' });
+    }
+  );
+
+  // Resolve inline `<img src="...">` tags from mediaStore (by filename or media:// ID) or direct URL
+  working = working.replace(/<img\b([^>]*)>/gi, (_, rawAttrs) => {
+    const attrs = String(rawAttrs || '');
+    const srcMatch = attrs.match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+    const altMatch = attrs.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const rawSrc = (srcMatch?.[1] || srcMatch?.[2] || srcMatch?.[3] || '').trim();
+    const alt = (altMatch?.[1] || altMatch?.[2] || 'Card diagram').trim();
+    if (!rawSrc) return '';
+
+    const mediaScheme = rawSrc.match(/^(?:studyfey-media|media):\/\/([a-zA-Z0-9_-]+)$/i);
+    if (mediaScheme) {
+      return stashImage({ mediaId: mediaScheme[1], alt });
+    }
+    if (/^(?:https?:\/\/|data:image\/)/i.test(rawSrc)) {
+      return stashImage({ directSrc: rawSrc, alt });
+    }
+    let decodedFilename = rawSrc;
+    try {
+      decodedFilename = decodeURIComponent(rawSrc);
+    } catch {
+      // keep raw
+    }
+    return stashImage({ filename: decodedFilename, alt });
+  });
 
   working = working.replace(
     /\[\[audio:([a-zA-Z0-9_-]+)(?:\|[^\]]*)?\]\]/gi,
@@ -525,10 +732,10 @@ function buildRichCardPieces(
     return entry ? renderKatexHtml(entry.expr, entry.displayMode) : '';
   });
 
-  // Split by audio placeholders so each audio clip renders as a real interactive React button
+  // Split by audio & inline image placeholders so each renders as a real interactive/lazy React component
   const pieces: ParsedRichPiece[] = [];
-  const audioSplitRegex = /(@@SFAUDIO_\d+@@)/g;
-  const parts = withKatex.split(audioSplitRegex);
+  const tokenSplitRegex = /(@@SF(?:AUDIO|IMG)_\d+@@)/g;
+  const parts = withKatex.split(tokenSplitRegex);
 
   for (const part of parts) {
     if (!part) continue;
@@ -542,12 +749,26 @@ function buildRichCardPieces(
           filename: audioInfo.filename,
         });
       }
-    } else {
-      const hasVisibleText = part.replace(/<[^>]+>/g, '').trim().length > 0;
-      const hasVisualElement = /<(?:img|hr|svg|math)\b|class="[^"]*katex/i.test(part);
-      if (hasVisibleText || hasVisualElement) {
-        pieces.push({ kind: 'html', html: part });
+      continue;
+    }
+    const imgMatch = part.match(/^@@SFIMG_(\d+)@@$/);
+    if (imgMatch) {
+      const imgInfo = imageTokens[Number(imgMatch[1])];
+      if (imgInfo) {
+        pieces.push({
+          kind: 'image',
+          mediaId: imgInfo.mediaId,
+          filename: imgInfo.filename,
+          directSrc: imgInfo.directSrc,
+          alt: imgInfo.alt,
+        });
       }
+      continue;
+    }
+    const hasVisibleText = part.replace(/<[^>]+>/g, '').trim().length > 0;
+    const hasVisualElement = /<(?:img|hr|svg|math)\b|class="[^"]*katex/i.test(part);
+    if (hasVisibleText || hasVisualElement) {
+      pieces.push({ kind: 'html', html: part });
     }
   }
 
@@ -566,7 +787,12 @@ export interface RichCardContentProps {
  */
 export const RichCardContent: React.FC<RichCardContentProps> = React.memo(
   ({ content, compact = false, className = '' }) => {
-    const hasAudioTokens = Boolean(content && (/\[sound:/i.test(content) || /\[\[audio:/i.test(content)));
+    const hasAudioTokens = Boolean(
+      content &&
+        (/\[sound:/i.test(content) ||
+          /\[\[audio:/i.test(content) ||
+          /!\[audio[^\]]*\]\((?:studyfey-media|media):\/\//i.test(content))
+    );
     const [audioIndex, setAudioIndex] = useState<AudioAvailabilityIndex | null>(() =>
       hasAudioTokens ? peekAudioAvailabilityIndexSync() : null
     );
@@ -615,6 +841,18 @@ export const RichCardContent: React.FC<RichCardContentProps> = React.memo(
                 key={`aud-${idx}-${piece.mediaId || piece.filename || idx}`}
                 mediaId={piece.mediaId}
                 filename={piece.filename}
+                compact={compact}
+              />
+            );
+          }
+          if (piece.kind === 'image') {
+            return (
+              <LazyCardInlineImage
+                key={`img-${idx}-${piece.mediaId || piece.filename || piece.directSrc || idx}`}
+                mediaId={piece.mediaId}
+                filename={piece.filename}
+                directSrc={piece.directSrc}
+                alt={piece.alt}
                 compact={compact}
               />
             );

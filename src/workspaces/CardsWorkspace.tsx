@@ -382,12 +382,18 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
         backImageId: result.backImageId,
         frontAudioId: result.frontAudioId,
         backAudioId: result.backAudioId,
-        frontImageDataUrl: result.clearLegacyFrontDataUrl
-          ? undefined
-          : editingCard.frontImageDataUrl,
-        backImageDataUrl: result.clearLegacyBackDataUrl
-          ? undefined
-          : editingCard.backImageDataUrl,
+        frontImageDataUrl:
+          result.frontImageDataUrl !== undefined
+            ? result.frontImageDataUrl
+            : result.clearLegacyFrontDataUrl
+              ? undefined
+              : editingCard.frontImageDataUrl,
+        backImageDataUrl:
+          result.backImageDataUrl !== undefined
+            ? result.backImageDataUrl
+            : result.clearLegacyBackDataUrl
+              ? undefined
+              : editingCard.backImageDataUrl,
       };
       await db.cards.put(updated);
       const nextCards = cards.map((c) => (c.id === updated.id ? updated : c));
@@ -415,6 +421,8 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
       back: result.back,
       ...(result.frontImageId ? { frontImageId: result.frontImageId } : {}),
       ...(result.backImageId ? { backImageId: result.backImageId } : {}),
+      ...(result.frontImageDataUrl ? { frontImageDataUrl: result.frontImageDataUrl } : {}),
+      ...(result.backImageDataUrl ? { backImageDataUrl: result.backImageDataUrl } : {}),
       ...(result.frontAudioId ? { frontAudioId: result.frontAudioId } : {}),
       ...(result.backAudioId ? { backAudioId: result.backAudioId } : {}),
       fsrs: createInitialFsrsState(now),
