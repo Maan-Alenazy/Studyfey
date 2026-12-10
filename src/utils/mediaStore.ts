@@ -18,6 +18,100 @@ class StudyFeyMediaStoreDatabase extends Dexie {
 
 export const mediaStoreDb = new StudyFeyMediaStoreDatabase();
 
+export interface AudioAvailabilityIndex {
+  ids: Set<string>;
+  names: Set<string>;
+}
+
+let cachedAudioIndex: AudioAvailabilityIndex | null = null;
+let audioIndexPromise: Promise<AudioAvailabilityIndex> | null = null;
+const audioIndexListeners = new Set<() => void>();
+
+function invalidateAudioAvailabilityCache(): void {
+  cachedAudioIndex = null;
+  audioIndexPromise = null;
+  audioIndexListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export function subscribeAudioAvailabilityChanges(listener: () => void): () => void {
+  audioIndexListeners.add(listener);
+  return () => {
+    audioIndexListeners.delete(listener);
+  };
+}
+
+export function peekAudioAvailabilityIndexSync(): AudioAvailabilityIndex | null {
+  return cachedAudioIndex;
+}
+
+/**
+ * Loads a lightweight, deduplicated in-memory index of audio IDs and filenames
+ * currently stored in `StudyFeyMediaStoreDB` (no Blob URLs or `<audio>` elements created).
+ */
+export async function getAudioAvailabilityIndex(): Promise<AudioAvailabilityIndex> {
+  if (cachedAudioIndex) return cachedAudioIndex;
+  if (audioIndexPromise) return audioIndexPromise;
+
+  audioIndexPromise = (async () => {
+    const ids = new Set<string>();
+    const names = new Set<string>();
+    try {
+      const allAudio = await mediaStoreDb.mediaAssets.where('kind').equals('audio').toArray();
+      for (const rec of allAudio) {
+        const byteSize = rec.size || rec.blob?.size || 0;
+        if (byteSize <= 0) continue;
+        if (rec.id) ids.add(rec.id);
+        const rawName = (rec.name || '').trim().toLowerCase();
+        if (rawName) {
+          names.add(rawName);
+          const base = rawName.split('/').pop() || rawName;
+          names.add(base);
+          const stem = base.replace(/\.[^.]+$/, '');
+          if (stem) names.add(stem);
+          try {
+            const decoded = decodeURIComponent(base).toLowerCase();
+            names.add(decoded);
+            const decodedStem = decoded.replace(/\.[^.]+$/, '');
+            if (decodedStem) names.add(decodedStem);
+          } catch {
+            // keep raw
+          }
+        }
+      }
+    } catch {
+      // return empty index on IndexedDB error
+    }
+    const built: AudioAvailabilityIndex = { ids, names };
+    cachedAudioIndex = built;
+    audioIndexPromise = null;
+    return built;
+  })();
+
+  return audioIndexPromise;
+}
+
+export function isAudioPresentInIndex(
+  index: AudioAvailabilityIndex | null,
+  ref: { mediaId?: string; filename?: string }
+): boolean {
+  if (!index) return false;
+  if (ref.mediaId) {
+    return index.ids.has(ref.mediaId);
+  }
+  const clean = (ref.filename || '').trim().toLowerCase();
+  if (!clean) return false;
+  const base = clean.split('/').pop() || clean;
+  if (index.names.has(clean) || index.names.has(base)) return true;
+  const stem = base.replace(/\.[^.]+$/, '');
+  return Boolean(stem && index.names.has(stem));
+}
+
 export function makeMediaId(kind: 'image' | 'audio'): string {
   const prefix = kind === 'audio' ? 'aud' : 'img';
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -123,6 +217,9 @@ export async function saveMediaBlob(
   };
 
   await mediaStoreDb.mediaAssets.put(record);
+  if (record.kind === 'audio') {
+    invalidateAudioAvailabilityCache();
+  }
   return record;
 }
 
@@ -184,6 +281,7 @@ export async function deleteMediaBlob(mediaId: string): Promise<void> {
   if (!mediaId) return;
   try {
     await mediaStoreDb.mediaAssets.delete(mediaId);
+    invalidateAudioAvailabilityCache();
   } catch {
     // ignore
   }
@@ -294,6 +392,9 @@ export async function restoreSerializedMediaRecords(
     } catch {
       // ignore malformed record
     }
+  }
+  if (restored > 0) {
+    invalidateAudioAvailabilityCache();
   }
   return restored;
 }

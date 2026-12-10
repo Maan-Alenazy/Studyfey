@@ -1,8 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import katex from 'katex';
-import { Loader2, Pause, Play, Volume2, VolumeX } from 'lucide-react';
-import { findAudioBlobByFilename, getMediaBlob } from '../utils/mediaStore';
+import { Loader2, Pause, Play, Volume2 } from 'lucide-react';
+import {
+  type AudioAvailabilityIndex,
+  findAudioBlobByFilename,
+  getAudioAvailabilityIndex,
+  getMediaBlob,
+  isAudioPresentInIndex,
+  peekAudioAvailabilityIndexSync,
+  subscribeAudioAvailabilityChanges,
+} from '../utils/mediaStore';
 
 export interface LazyCardAudioButtonProps {
   mediaId?: string;
@@ -90,15 +98,7 @@ export const LazyCardAudioButton: React.FC<LazyCardAudioButtonProps> = React.mem
     };
 
     if (status === 'error') {
-      return (
-        <span
-          onClick={(e) => e.stopPropagation()}
-          className="inline-flex items-center gap-1 px-2.5 py-1 mx-1 rounded-full bg-zinc-800/80 border border-zinc-700 text-[11px] text-oled-muted align-middle"
-        >
-          <VolumeX className="w-3 h-3 opacity-70" />
-          <span>Audio unavailable</span>
-        </span>
-      );
+      return null;
     }
 
     return (
@@ -221,6 +221,8 @@ const ALLOWED_CARD_HTML_TAGS = [
   'i',
   'em',
   'u',
+  's',
+  'del',
   'sub',
   'sup',
   'ul',
@@ -249,7 +251,10 @@ const ALLOWED_CARD_HTML_ATTR = ['class', 'src', 'alt', 'title', 'data-testid'];
  * 5. Sanitize safe HTML (`<p>`, `<br>`, `<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<sub>`, `<sup>`,
  *    `<ul>`, `<ol>`, `<li>`, `<img>`) via DOMPurify and inject rendered KaTeX formulas.
  */
-function buildRichCardPieces(rawContent: string): ParsedRichPiece[] {
+function buildRichCardPieces(
+  rawContent: string,
+  audioIndex: AudioAvailabilityIndex | null
+): ParsedRichPiece[] {
   if (!rawContent) return [];
 
   // Stage 1: Decode entities & convert Anki MathJax delimiters \(...\) and \[...\] (including multiline)
@@ -277,11 +282,13 @@ function buildRichCardPieces(rawContent: string): ParsedRichPiece[] {
   };
 
   working = working.replace(/\$\$([\s\S]*?)\$\$/g, (_, expr) => stashMath(String(expr || ''), true));
-  working = working.replace(/(?<!\\)\$([^$\n]+?)\$/g, (_, expr) =>
+  working = working.replace(/(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (_, expr) =>
     stashMath(String(expr || ''), false)
   );
 
-  // Stage 4 (token extraction): Replace `[[audio:<mediaId>|...]]` and `[sound:filename]` with split markers
+  // Stage 4 (token extraction): Replace `[[audio:<mediaId>|...]]` and case-insensitive `[sound:filename]`.
+  // Render a compact Play Audio button only when the audio file exists in mediaStore;
+  // strip missing [sound:...] tags cleanly so broken .mp3 filenames never clutter card text.
   const audioTokens: Array<{ mediaId?: string; filename?: string }> = [];
   const stashAudio = (entry: { mediaId?: string; filename?: string }): string => {
     const idx = audioTokens.push(entry) - 1;
@@ -289,8 +296,15 @@ function buildRichCardPieces(rawContent: string): ParsedRichPiece[] {
   };
 
   working = working.replace(
-    /\[\[audio:([a-zA-Z0-9_-]+)(?:\|[^\]]*)?\]\]/g,
-    (_, id) => stashAudio({ mediaId: String(id).trim() })
+    /\[\[audio:([a-zA-Z0-9_-]+)(?:\|[^\]]*)?\]\]/gi,
+    (_, id) => {
+      const mediaId = String(id).trim();
+      if (!mediaId) return '';
+      if (audioIndex && !isAudioPresentInIndex(audioIndex, { mediaId })) {
+        return '';
+      }
+      return audioIndex ? stashAudio({ mediaId }) : '';
+    }
   );
   working = working.replace(/\[sound:([^\]]+)\]/gi, (_, rawName) => {
     let decoded = String(rawName || '').trim();
@@ -299,7 +313,11 @@ function buildRichCardPieces(rawContent: string): ParsedRichPiece[] {
     } catch {
       // keep raw
     }
-    return decoded ? stashAudio({ filename: decoded }) : '';
+    if (!decoded) return '';
+    if (!audioIndex || !isAudioPresentInIndex(audioIndex, { filename: decoded })) {
+      return '';
+    }
+    return stashAudio({ filename: decoded });
   });
 
   // Convert cloze tokens `[[cloze-blank:...]]`, `[[cloze-reveal:...]]`, and literal `[...]`
@@ -357,8 +375,9 @@ function buildRichCardPieces(rawContent: string): ParsedRichPiece[] {
 
   working = replaceClozeTokens(working);
 
-  // Stage 3: Convert Markdown **bold**, *italic*, _italic_, `code`, dividers, headings, lists outside math
-  // Protect existing HTML tags while transforming Markdown syntax
+  // Stage 3: Convert Markdown **bold**, *italic*, _italic_, ~~strikethrough~~, `code`, dividers,
+  // headings, and lists strictly outside KaTeX math blocks (which are stashed as @@SFMATH_N@@).
+  // Protect existing HTML tags while transforming Markdown syntax.
   const htmlTagPlaceholders: string[] = [];
   const stashHtmlTag = (tag: string): string => {
     const idx = htmlTagPlaceholders.push(tag) - 1;
@@ -366,8 +385,37 @@ function buildRichCardPieces(rawContent: string): ParsedRichPiece[] {
   };
   working = working.replace(/<\/?[a-zA-Z][^>]*>/g, (tag) => stashHtmlTag(tag));
 
-  // Decode any remaining &lt; / &gt; / &amp; in plain text safely (now that real HTML tags are stashed)
-  // Note: keep &lt; / &gt; escaped so literal `<` / `>` in plain text doesn't get parsed as HTML by DOMPurify!
+  // Protect inline `code` spans before applying bold/italic/strikethrough regexes
+  const inlineCodePlaceholders: string[] = [];
+  const stashInlineCode = (code: string): string => {
+    const idx = inlineCodePlaceholders.push(code) - 1;
+    return `@@SFCODE_${idx}@@`;
+  };
+  working = working.replace(/`([^`\n]+?)`/g, (_, code) =>
+    stashInlineCode(
+      `<code class="px-1.5 py-0.5 rounded bg-zinc-800 text-brand-300 font-mono text-xs">${code}</code>`
+    )
+  );
+
+  // Convert ***bold italic*** and **bold** before line splitting so bold spans containing
+  // single asterisks, math tokens, HTML placeholders, or single line breaks always render as <strong>.
+  working = working.replace(
+    /(?<!\*)\*\*\*(?![*\r\n])((?:(?!\*\*\*|\n\s*\n)[\s\S])+?)(?<![*\r\n])\*\*\*(?!\*)/g,
+    (match, inner) => {
+      const cleaned = String(inner || '').trim();
+      if (!cleaned || /^\*+$/.test(cleaned)) return match;
+      return `<strong class="font-bold text-white"><em class="italic">${cleaned.replace(/\r?\n/g, '<br />')}</em></strong>`;
+    }
+  );
+  working = working.replace(
+    /\*\*((?:(?!\*\*(?!\*)|\n\s*\n)[\s\S])+?)\*\*/g,
+    (match, inner) => {
+      const cleaned = String(inner || '').trim();
+      if (!cleaned || /^\*+$/.test(cleaned)) return match;
+      return `<strong class="font-bold text-white">${cleaned.replace(/\r?\n/g, '<br />')}</strong>`;
+    }
+  );
+
   // Line-level Markdown conversion (dividers, headings, bullet lists, paragraphs)
   const rawLines = working.split('\n');
   const htmlLines: string[] = [];
@@ -375,12 +423,11 @@ function buildRichCardPieces(rawContent: string): ParsedRichPiece[] {
 
   const formatInlineMarkdown = (line: string): string => {
     let s = line;
-    // Inline code
-    s = s.replace(/`([^`\n]+?)`/g, (_, code) => {
-      return `<code class="px-1.5 py-0.5 rounded bg-zinc-800 text-brand-300 font-mono text-xs">${code}</code>`;
-    });
-    // **bold** -> <strong>
-    s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong class="font-bold text-white">$1</strong>');
+    // Double-tilde strikethrough ONLY (`~~text~~` -> <del>); single tildes like `~reactants~` or `~500 K` remain normal text
+    s = s.replace(
+      /(?<!~)~~(?!~|\s)((?:(?!~~|\n)[\s\S])+?)(?<!\s)~~(?!~)/g,
+      '<del class="line-through opacity-75">$1</del>'
+    );
     // *italic* -> <em> (avoid matching spaced multiplication like `2 * 3`)
     s = s.replace(
       /(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)/g,
@@ -396,6 +443,8 @@ function buildRichCardPieces(rawContent: string): ParsedRichPiece[] {
       /\[\.\.\.\]/g,
       '<span data-testid="cloze_blank_badge" class="inline-flex items-center px-2 py-0.5 mx-0.5 rounded-md bg-brand-500/20 border border-brand-400/50 text-brand-300 font-bold tracking-wide">[...]</span>'
     );
+    // Restore stashed inline code spans
+    s = s.replace(/@@SFCODE_(\d+)@@/g, (_, idxStr) => inlineCodePlaceholders[Number(idxStr)] ?? '');
     return s;
   };
 
@@ -517,7 +566,39 @@ export interface RichCardContentProps {
  */
 export const RichCardContent: React.FC<RichCardContentProps> = React.memo(
   ({ content, compact = false, className = '' }) => {
-    const pieces = useMemo(() => buildRichCardPieces(content), [content]);
+    const hasAudioTokens = Boolean(content && (/\[sound:/i.test(content) || /\[\[audio:/i.test(content)));
+    const [audioIndex, setAudioIndex] = useState<AudioAvailabilityIndex | null>(() =>
+      hasAudioTokens ? peekAudioAvailabilityIndexSync() : null
+    );
+
+    useEffect(() => {
+      if (!hasAudioTokens) return;
+      let active = true;
+
+      const refresh = () => {
+        void getAudioAvailabilityIndex().then((idx) => {
+          if (active) setAudioIndex(idx);
+        });
+      };
+
+      const syncIdx = peekAudioAvailabilityIndexSync();
+      if (syncIdx) {
+        setAudioIndex(syncIdx);
+      } else {
+        refresh();
+      }
+
+      const unsubscribe = subscribeAudioAvailabilityChanges(refresh);
+      return () => {
+        active = false;
+        unsubscribe();
+      };
+    }, [hasAudioTokens]);
+
+    const pieces = useMemo(
+      () => buildRichCardPieces(content, audioIndex),
+      [content, audioIndex]
+    );
 
     if (!content || pieces.length === 0) return null;
 
