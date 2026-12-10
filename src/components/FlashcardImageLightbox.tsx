@@ -212,33 +212,78 @@ interface FlashcardSideImageProps {
   alt: string;
   compact?: boolean;
   enableZoom?: boolean;
+  lazy?: boolean;
 }
 
 /**
  * Renders a Blob-backed flashcard diagram/image (with legacy DataURL fallback),
- * automatic ObjectURL revocation on unmount, and a Tap-to-Zoom fullscreen lightbox.
+ * optional IntersectionObserver lazy loading for large deck lists, automatic
+ * ObjectURL revocation on unmount, immediate fallback on missing/corrupt blobs,
+ * and a Tap-to-Zoom fullscreen lightbox.
  */
-export const FlashcardSideImage: React.FC<FlashcardSideImageProps> = ({
+export const FlashcardSideImage: React.FC<FlashcardSideImageProps> = React.memo(({
   imageId,
   legacyDataUrl,
   alt,
   compact = false,
   enableZoom = true,
+  lazy,
 }) => {
-  const { url, loading } = useFlashcardImageUrl(imageId, legacyDataUrl);
+  const shouldLazyLoad = lazy ?? compact;
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [isVisible, setIsVisible] = useState<boolean>(!shouldLazyLoad);
+  const [imgError, setImgError] = useState<boolean>(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
 
+  useEffect(() => {
+    setImgError(false);
+  }, [imageId, legacyDataUrl]);
+
+  useEffect(() => {
+    if (!shouldLazyLoad || isVisible) return;
+    const node = containerRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      setIsVisible(true);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '220px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [shouldLazyLoad, isVisible]);
+
+  const { url, loading, missing } = useFlashcardImageUrl(imageId, legacyDataUrl, isVisible);
+
   if (!imageId && !legacyDataUrl) return null;
+  if (missing || imgError) return null;
+
+  if (!isVisible) {
+    return (
+      <div
+        ref={containerRef}
+        className={`${
+          compact ? 'h-16 w-28' : 'h-36 w-full max-w-sm mx-auto'
+        } rounded-xl bg-oled-card/50 border border-oled-border/60`}
+      />
+    );
+  }
 
   if (loading && !url) {
     return (
       <div
+        ref={containerRef}
         className={`${
-          compact ? 'h-20 w-32' : 'h-40 w-full max-w-sm mx-auto'
-        } rounded-xl bg-oled-card border border-oled-border animate-pulse flex items-center justify-center text-[11px] text-oled-muted`}
-      >
-        Loading diagram...
-      </div>
+          compact ? 'h-16 w-28' : 'h-36 w-full max-w-sm mx-auto'
+        } rounded-xl bg-oled-card border border-oled-border animate-pulse`}
+      />
     );
   }
 
@@ -247,6 +292,7 @@ export const FlashcardSideImage: React.FC<FlashcardSideImageProps> = ({
   return (
     <>
       <div
+        ref={containerRef}
         className={`relative group inline-flex items-center justify-center rounded-xl overflow-hidden border border-oled-border bg-black/35 ${
           compact ? 'max-h-24 max-w-[200px]' : 'max-h-64 max-w-full mx-auto'
         }`}
@@ -260,6 +306,8 @@ export const FlashcardSideImage: React.FC<FlashcardSideImageProps> = ({
         <img
           src={url}
           alt={alt}
+          loading="lazy"
+          onError={() => setImgError(true)}
           className={`${
             compact ? 'max-h-24 max-w-[200px]' : 'max-h-64 max-w-full'
           } object-contain block`}
@@ -296,7 +344,9 @@ export const FlashcardSideImage: React.FC<FlashcardSideImageProps> = ({
       )}
     </>
   );
-};
+});
+
+FlashcardSideImage.displayName = 'FlashcardSideImage';
 
 // Keep Minimize2 referenced cleanly if needed in future toolbar extensions
 export { Minimize2 };

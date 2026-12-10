@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { decompress as zstdDecompress } from 'fzstd';
 import initSqlJs, { type SqlJsStatic } from 'sql.js';
 import sqlWasmUrl from 'sql.js/dist/sql-wasm-browser.wasm?url';
 import { db } from '../db';
@@ -40,6 +41,106 @@ export async function loadSqlJsOffline(): Promise<SqlJsStatic> {
   }
 }
 
+/**
+ * Detects Zstandard frame magic bytes (`0x28 0xB5 0x2F 0xFD`) used by modern
+ * Anki 23.10+ `.apkg` exports (`collection.anki21b` and zstd-compressed media).
+ */
+function isZstdCompressed(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x28 &&
+    bytes[1] === 0xb5 &&
+    bytes[2] === 0x2f &&
+    bytes[3] === 0xfd
+  );
+}
+
+function maybeDecompressZstd(bytes: Uint8Array): Uint8Array {
+  if (!isZstdCompressed(bytes)) return bytes;
+  return zstdDecompress(bytes);
+}
+
+/**
+ * Decodes Anki 23.10+ Protobuf `MediaEntries` (`repeated MediaEntry entries = 1;`,
+ * where each `MediaEntry` has `string name = 1; uint32 size = 2; bytes sha1 = 3;`).
+ * Maps each `originalName` -> its numeric zip entry key (`"0"`, `"1"`, `"2"`, ...).
+ */
+function parseProtobufAnkiMediaMap(bytes: Uint8Array): Map<string, string> {
+  const result = new Map<string, string>();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+
+  const readVarint = (buf: Uint8Array, pos: number): { value: number; next: number } => {
+    let val = 0;
+    let shift = 0;
+    let cursor = pos;
+    while (cursor < buf.length && shift < 35) {
+      const b = buf[cursor++];
+      val |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) break;
+      shift += 7;
+    }
+    return { value: val >>> 0, next: cursor };
+  };
+
+  const skipField = (buf: Uint8Array, pos: number, wireType: number): number => {
+    if (wireType === 0) return readVarint(buf, pos).next;
+    if (wireType === 1) return Math.min(buf.length, pos + 8);
+    if (wireType === 2) {
+      const len = readVarint(buf, pos);
+      return Math.min(buf.length, len.next + len.value);
+    }
+    if (wireType === 5) return Math.min(buf.length, pos + 4);
+    return buf.length;
+  };
+
+  let offset = 0;
+  let entryIndex = 0;
+
+  while (offset < bytes.length) {
+    const tagInfo = readVarint(bytes, offset);
+    offset = tagInfo.next;
+    const fieldNumber = tagInfo.value >>> 3;
+    const wireType = tagInfo.value & 0x07;
+
+    if (fieldNumber === 1 && wireType === 2) {
+      const lenInfo = readVarint(bytes, offset);
+      offset = lenInfo.next;
+      const entryEnd = Math.min(bytes.length, offset + lenInfo.value);
+
+      // Parse inner MediaEntry message for field 1 (string name)
+      let innerPos = offset;
+      let entryName = '';
+      while (innerPos < entryEnd) {
+        const innerTag = readVarint(bytes, innerPos);
+        innerPos = innerTag.next;
+        const innerField = innerTag.value >>> 3;
+        const innerWire = innerTag.value & 0x07;
+        if (innerField === 1 && innerWire === 2) {
+          const nameLen = readVarint(bytes, innerPos);
+          innerPos = nameLen.next;
+          const nameEnd = Math.min(entryEnd, innerPos + nameLen.value);
+          entryName = decoder.decode(bytes.subarray(innerPos, nameEnd)).trim();
+          innerPos = nameEnd;
+        } else {
+          innerPos = skipField(bytes, innerPos, innerWire);
+        }
+      }
+
+      if (entryName) {
+        const zipKey = String(entryIndex);
+        result.set(entryName, zipKey);
+        result.set(entryName.toLowerCase(), zipKey);
+      }
+      entryIndex++;
+      offset = entryEnd;
+    } else {
+      offset = skipField(bytes, offset, wireType);
+    }
+  }
+
+  return result;
+}
+
 function decodeHtmlEntities(input: string, forMath = false): string {
   if (!input) return '';
   let out = input
@@ -62,19 +163,18 @@ function decodeHtmlEntities(input: string, forMath = false): string {
     .replace(/&apos;|&#39;|&#x0*27;/gi, "'")
     .replace(/&amp;|&#38;|&#x0*26;/gi, '&');
 
-  // Decode remaining numeric HTML entities (e.g. &#945; -> α, &#x03B2; -> β)
   out = out
-    .replace(/&#(\d+);/g, (_, dec) => {
+    .replace(/&#(\d+);/g, (m, dec) => {
       const code = Number(dec);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff
         ? String.fromCodePoint(code)
-        : _;
+        : m;
     })
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+    .replace(/&#x([0-9a-f]+);/gi, (m, hex) => {
       const code = parseInt(hex, 16);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff
         ? String.fromCodePoint(code)
-        : _;
+        : m;
     });
 
   return out;
@@ -148,7 +248,6 @@ function cleanMathExpression(expr: string, block: boolean): string {
   if (block) {
     return `\n$$${decoded}$$\n`;
   }
-  // Inline KaTeX `$...$` cannot span raw newlines in MarkdownWithMath
   return `$${decoded.replace(/\s*\r?\n\s*/g, ' ')}$`;
 }
 
@@ -156,9 +255,9 @@ function cleanMathExpression(expr: string, block: boolean): string {
  * Safely converts an Anki HTML field into clean Markdown + KaTeX text.
  * - Protects MathJax/LaTeX (`\(...\)`, `\[...\]`, `[$]...`, `[latex]...`) BEFORE
  *   DOM parsing so inequalities like `<` and `>` inside formulas are never eaten.
- * - Preserves `[[audio:...]]` and `![...](studyfey-media://...)` tokens.
- * - Converts `<b>`/`<strong>` HTML tags into `**...**` bold markdown.
- * - Decodes HTML entities (`&times;`, `&nbsp;`, `&lt;`, `&gt;`, etc.).
+ * - Preserves `[[audio:...]]` and safe inline tags (`<sub>`, `<sup>`, `<u>`).
+ * - Converts `<b>`/`<strong>` HTML tags into `**...**` bold and `<i>`/`<em>` into `*...*` italic.
+ * - Decodes HTML entities (`&times;`, `&nbsp;`, `&lt;`, `&gt;`, `&amp;`, etc.).
  */
 function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
   if (!rawHtml) return '';
@@ -170,21 +269,16 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
   };
 
   let text = rawHtml
-    // Remove style/script blocks completely
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    // Strip any leftover raw [sound:...] tags so they can never leak into UI
     .replace(/\[sound:[^\]]+\]/gi, '');
 
-  // Protect inline audio tokens so DOMParser/markdown cleanup never alters them
+  // Protect inline audio tokens
   text = text.replace(/\[\[audio:[a-zA-Z0-9_-]+(?:\|[^\]]*)?\]\]/g, (m) => stash(m));
 
   // Protect & normalize Anki MathJax / LaTeX blocks BEFORE HTML tag stripping
-  // 1. Display MathJax \[ ... \]
   text = text.replace(/\\\[([\s\S]*?)\\\]/g, (_, expr) => stash(cleanMathExpression(expr, true)));
-  // 2. Inline MathJax \( ... \)
   text = text.replace(/\\\(([\s\S]*?)\\\)/g, (_, expr) => stash(cleanMathExpression(expr, false)));
-  // 3. Legacy Anki LaTeX tags [$$]...[/$$], [$]...[/$], [latex]...[/latex]
   text = text.replace(/\[\$\$\]([\s\S]*?)\[\/\$\$\]/gi, (_, expr) =>
     stash(cleanMathExpression(expr, true))
   );
@@ -194,14 +288,12 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
   text = text.replace(/\[latex\]([\s\S]*?)\[\/latex\]/gi, (_, expr) =>
     stash(cleanMathExpression(expr, false))
   );
-  // 4. Existing $$...$$ and $...$ math
   text = text.replace(/\$\$([\s\S]*?)\$\$/g, (_, expr) => stash(cleanMathExpression(expr, true)));
   text = text.replace(/(?<!\\)\$([^$\n]+?)\$/g, (_, expr) => stash(cleanMathExpression(expr, false)));
 
   // Strip <img> tags (handled separately via media extraction)
   text = text
     .replace(/<img\b[^>]*>/gi, ' ')
-    // Preserve structure & semantic formatting
     .replace(/<hr\b[^>]*\/?>/gi, '\n---\n')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(div|p|h[1-6]|tr|blockquote)>/gi, '\n')
@@ -213,7 +305,7 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
     })
     .replace(/<(i|em)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_, _tag, inner) => {
       const cleaned = String(inner || '').trim();
-      return cleaned ? `_${cleaned}_` : '';
+      return cleaned ? `*${cleaned}*` : '';
     })
     .replace(/<(sub|sup|u)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_, tag, inner) => {
       const cleaned = decodeHtmlEntities(String(inner || '').replace(/<[^>]+>/g, ''), false).trim();
@@ -222,7 +314,6 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
     })
     .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, '`$1`');
 
-  // Strip remaining HTML tags safely while decoding HTML entities
   if (typeof DOMParser !== 'undefined') {
     try {
       const doc = new DOMParser().parseFromString(text, 'text/html');
@@ -234,7 +325,6 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
     text = decodeHtmlEntities(text.replace(/<[^>]+>/g, ''), false);
   }
 
-  // Decode any double-encoded entities & restore protected math/audio tokens
   text = decodeHtmlEntities(text, false);
   text = text.replace(/@@SFTOK_(\d+)@@/g, (_, idxStr) => protectedTokens[Number(idxStr)] ?? '');
 
@@ -245,7 +335,25 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
     .trim();
 }
 
-interface ParsedClozeSpan {
+/**
+ * Collects all unique Anki cloze numbers (`c1`, `c2`, `c3`, ...) across the field,
+ * including nested clozes like `{{c1::outer {{c2::inner}}::hint}}`.
+ */
+function getUniqueClozeIndices(text: string): number[] {
+  if (!text || !text.includes('{{')) return [];
+  const set = new Set<number>();
+  const regex = /\{\{c(\d+)::/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const n = parseInt(match[1], 10);
+    if (Number.isFinite(n) && n > 0) {
+      set.add(n);
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+
+interface InnermostClozeMatch {
   start: number;
   end: number;
   index: number;
@@ -254,27 +362,37 @@ interface ParsedClozeSpan {
 }
 
 /**
- * Balanced-brace parser for Anki cloze deletions (`{{c1::answer}}` and `{{c1::answer::hint}}`).
- * Properly handles LaTeX braces inside answers like `{{c1::\(\frac{1}{1836}\)}}` or
- * `{{c1::\(6.022 \times 10^{23}\)::particles/mol}}` without terminating early on `}}`.
+ * Finds the next innermost cloze block `{{cN::answer::optional_hint}}` (one that
+ * does not contain another `{{cM::` inside it). Respects balanced `{...}` braces
+ * so LaTeX expressions like `{{c1::$\frac{1}{x^{2}}$::hint}}` never close early,
+ * and handles multiple colons cleanly via non-greedy splitting.
  */
-function parseAnkiClozeSpans(text: string): ParsedClozeSpan[] {
-  const spans: ParsedClozeSpan[] = [];
-  if (!text || !text.includes('{{')) return spans;
-
+function findInnermostClozeMatches(text: string): InnermostClozeMatch[] {
+  const matches: InnermostClozeMatch[] = [];
   const openRegex = /\{\{c(\d+)::/gi;
-  let match: RegExpExecArray | null;
+  let openMatch: RegExpExecArray | null;
 
-  while ((match = openRegex.exec(text)) !== null) {
-    const start = match.index;
-    const clozeNum = parseInt(match[1], 10);
+  while ((openMatch = openRegex.exec(text)) !== null) {
+    const start = openMatch.index;
+    const clozeNum = parseInt(openMatch[1], 10);
     if (!Number.isFinite(clozeNum) || clozeNum <= 0) continue;
 
-    let cursor = start + match[0].length;
+    let cursor = start + openMatch[0].length;
     let braceDepth = 0;
     let end = -1;
+    let hasNestedOpen = false;
 
     while (cursor < text.length) {
+      // Detect nested `{{c<digit>::` before this cloze closes
+      if (
+        text[cursor] === '{' &&
+        text[cursor + 1] === '{' &&
+        /^\{\{c\d+::/i.test(text.slice(cursor, cursor + 12))
+      ) {
+        hasNestedOpen = true;
+        break;
+      }
+
       const ch = text[cursor];
       if (ch === '{') {
         braceDepth++;
@@ -295,100 +413,133 @@ function parseAnkiClozeSpans(text: string): ParsedClozeSpan[] {
       cursor++;
     }
 
-    if (end === -1) continue;
+    if (hasNestedOpen) {
+      // Skip outer cloze on this pass; inner cloze will be resolved first
+      continue;
+    }
 
-    const inner = text.slice(start + match[0].length, end - 2);
-    // Split answer::hint on the LAST `::` at braceDepth 0
+    if (end === -1) {
+      // Fallback non-greedy regex match if braces inside text were unbalanced
+      const slice = text.slice(start);
+      const fallback = /^\{\{c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/i.exec(slice);
+      if (fallback) {
+        end = start + fallback[0].length;
+        matches.push({
+          start,
+          end,
+          index: clozeNum,
+          answer: (fallback[2] || '').trim(),
+          hint: (fallback[3] || '').trim(),
+        });
+        openRegex.lastIndex = end;
+      }
+      continue;
+    }
+
+    const inner = text.slice(start + openMatch[0].length, end - 2);
+    // Split answer::optional_hint on the FIRST `::` at braceDepth 0 (supports single `:` inside answer
+    // and multiple colons inside optional_hint cleanly, matching standard Anki behavior)
     let splitPos = -1;
-    let d = 0;
+    let depth = 0;
     for (let i = 0; i < inner.length - 1; i++) {
-      if (inner[i] === '{') d++;
-      else if (inner[i] === '}' && d > 0) d--;
-      else if (d === 0 && inner[i] === ':' && inner[i + 1] === ':') {
+      if (inner[i] === '{') depth++;
+      else if (inner[i] === '}' && depth > 0) depth--;
+      else if (depth === 0 && inner[i] === ':' && inner[i + 1] === ':') {
         splitPos = i;
+        break;
       }
     }
 
     const answer = (splitPos >= 0 ? inner.slice(0, splitPos) : inner).trim();
     const hint = (splitPos >= 0 ? inner.slice(splitPos + 2) : '').trim();
 
-    spans.push({
+    matches.push({
       start,
       end,
       index: clozeNum,
       answer,
       hint,
     });
-
     openRegex.lastIndex = end;
   }
 
-  return spans;
-}
-
-function getUniqueClozeIndices(text: string): number[] {
-  const spans = parseAnkiClozeSpans(text);
-  const set = new Set<number>();
-  for (const s of spans) {
-    set.add(s.index);
-  }
-  return Array.from(set).sort((a, b) => a - b);
+  return matches;
 }
 
 /**
- * Renders a cloze note for a specific cloze index `targetIndex`:
- * - `mode === 'front'`: replaces `{{cN::answer::hint}}` with `[[cloze-blank:hint]]`
- *   (or `[[cloze-blank:...]]`), and strips `{{cM::`/`}}` wrappers from all other clozes (`M != N`).
- * - `mode === 'back'`: reveals `{{cN::answer}}` wrapped in `[[cloze-reveal:answer]]`
- *   (rendered highlighted in bold/accent color), and strips wrappers from all other clozes (`M != N`).
+ * Expands Anki cloze deletions (`{{cN::answer::optional_hint}}`) in an iterative loop
+ * so nested clozes and multi-colon clozes resolve cleanly:
+ * - Active cloze `N` on Front: `[hint]` if `hint.trim()` non-empty, else `[...]`.
+ * - Active cloze `N` on Back: reveals `answer` bolded/highlighted (`[[cloze-reveal:...]]`).
+ * - All other clozes `M !== N`: replaced with `answer` on BOTH Front and Back.
  */
 function renderClozeForIndex(
   text: string,
   targetIndex: number,
   mode: 'front' | 'back'
 ): string {
-  const spans = parseAnkiClozeSpans(text);
-  if (spans.length === 0) return text;
+  let current = text;
 
-  let out = '';
-  let lastPos = 0;
-
-  for (const span of spans) {
-    out += text.slice(lastPos, span.start);
-    if (span.index === targetIndex) {
-      if (mode === 'front') {
-        const cleanHint = span.hint.replace(/\]\]/g, ']').trim();
-        out += cleanHint ? `[[cloze-blank:${cleanHint}]]` : '[[cloze-blank:...]]';
-      } else {
-        // Keep audio buttons intact while highlighting answer text cleanly
-        const answerTrimmed = span.answer.trim();
-        if (!answerTrimmed) {
-          out += '';
-        } else {
-          const audioTokens = answerTrimmed.match(/\[\[audio:[a-zA-Z0-9_-]+(?:\|[^\]]*)?\]\]/g) || [];
-          const textOnly = answerTrimmed
-            .replace(/\[\[audio:[a-zA-Z0-9_-]+(?:\|[^\]]*)?\]\]/g, '')
-            .trim();
-          const parts: string[] = [];
-          if (textOnly) {
-            parts.push(`[[cloze-reveal:${textOnly}]]`);
-          }
-          if (audioTokens.length > 0) {
-            parts.push(audioTokens.join(' '));
-          }
-          out += parts.join(' ');
-        }
-      }
-    } else {
-      // Other cloze indices (M != N): strip wrappers so text reads naturally without brackets
-      out += span.answer;
+  const formatMatch = (m: InnermostClozeMatch): string => {
+    if (m.index !== targetIndex) {
+      return m.answer;
     }
-    lastPos = span.end;
+    if (mode === 'front') {
+      const cleanHint = m.hint.replace(/\]\]/g, ']').trim();
+      return cleanHint ? `[[cloze-blank:${cleanHint}]]` : '[[cloze-blank:...]]';
+    }
+    const answerTrimmed = m.answer.trim();
+    if (!answerTrimmed) return '';
+    const audioTokens = answerTrimmed.match(/\[\[audio:[a-zA-Z0-9_-]+(?:\|[^\]]*)?\]\]/g) || [];
+    const textOnly = answerTrimmed
+      .replace(/\[\[audio:[a-zA-Z0-9_-]+(?:\|[^\]]*)?\]\]/g, '')
+      .trim();
+    const parts: string[] = [];
+    if (textOnly) {
+      parts.push(`[[cloze-reveal:${textOnly}]]`);
+    }
+    if (audioTokens.length > 0) {
+      parts.push(audioTokens.join(' '));
+    }
+    return parts.join(' ');
+  };
+
+  // Run iteratively (max 12 passes) to unwind arbitrarily nested clozes cleanly
+  for (let pass = 0; pass < 12; pass++) {
+    if (!/\{\{c\d+::/i.test(current)) break;
+    const matches = findInnermostClozeMatches(current);
+    if (matches.length === 0) {
+      // Final regex fallback for any remaining malformed cloze tags
+      const fallbackRegex = /\{\{c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/gi;
+      const next = current.replace(fallbackRegex, (_, numStr, ans, hint) => {
+        const idx = parseInt(String(numStr), 10);
+        return formatMatch({
+          start: 0,
+          end: 0,
+          index: idx,
+          answer: String(ans || '').trim(),
+          hint: String(hint || '').trim(),
+        });
+      });
+      if (next === current) break;
+      current = next;
+      continue;
+    }
+
+    let rebuilt = '';
+    let lastPos = 0;
+    for (const m of matches) {
+      rebuilt += current.slice(lastPos, m.start);
+      rebuilt += formatMatch(m);
+      lastPos = m.end;
+    }
+    rebuilt += current.slice(lastPos);
+    if (rebuilt === current) break;
+    current = rebuilt;
   }
 
-  out += text.slice(lastPos);
   // Strip redundant bold wrappers directly enclosing a cloze token (e.g. **[[cloze-blank:...]]**)
-  return out
+  return current
     .replace(/\*\*(\[\[(?:cloze-blank|cloze-reveal):[\s\S]*?\]\])\*\*/g, '$1')
     .replace(/(?<!\*)\*(\[\[(?:cloze-blank|cloze-reveal):[\s\S]*?\]\])\*(?!\*)/g, '$1');
 }
@@ -422,10 +573,10 @@ function extractDeckNameMap(sqlDb: {
       }
     }
   } catch {
-    // Fallback to separate decks table below
+    // Fallback to normalized decks table below
   }
 
-  // Strategy 2: Anki 2.1.28+ normalized `decks` table
+  // Strategy 2: Anki 2.1.28+ / `.anki21b` normalized `decks` table
   if (Object.keys(map).length === 0) {
     try {
       const decksRes = sqlDb.exec('SELECT id, name FROM decks');
@@ -445,10 +596,6 @@ function extractDeckNameMap(sqlDb: {
   return map;
 }
 
-/**
- * Extracts Anki note model metadata (`flds` field names & cloze type) from
- * `col.models` JSON (classic/Anki 2.1) or the normalized `fields`/`notetypes` tables.
- */
 function extractModelMetaMap(sqlDb: {
   exec: (sql: string) => Array<{ columns: string[]; values: unknown[][] }>;
 }): Map<string, ParsedAnkiModelMeta> {
@@ -488,7 +635,7 @@ function extractModelMetaMap(sqlDb: {
     // Fallback to normalized tables below
   }
 
-  // Strategy 2: Anki 2.1.28+ normalized `fields` & `notetypes` tables
+  // Strategy 2: Anki 2.1.28+ / `.anki21b` normalized `fields` & `notetypes` tables
   if (map.size === 0) {
     try {
       const namesByNtid = new Map<string, string>();
@@ -573,19 +720,12 @@ const INTERNAL_FLAG_FIELD_EXACT_NAMES = new Set([
   'image occlusion',
 ]);
 
-/**
- * Returns true if an Anki field name denotes an internal template toggle,
- * flag, or utility column (e.g. `Add Reverse`, `1`, `2`, `c1`, `1by1`, `Flags`).
- */
 function isInternalAnkiFlagFieldName(fieldName: string): boolean {
   const clean = (fieldName || '').trim().toLowerCase();
   if (!clean) return false;
   if (INTERNAL_FLAG_FIELD_EXACT_NAMES.has(clean)) return true;
-  // Purely numeric names like "1", "2", "3"
   if (/^\d+$/.test(clean)) return true;
-  // Cloze flag field names like "c1", "c2", "c10", "cloze 1"
   if (/^c\d+$/i.test(clean) || /^cloze[\s_-]*\d+$/i.test(clean)) return true;
-  // Internal utility prefixes
   if (
     /^(?:add[\s_-]*reverse|one[\s_-]*by[\s_-]*one|1by1|is[\s_-]+|has[\s_-]+|enable[\s_-]+|show[\s_-]+|hide[\s_-]+|toggle[\s_-]+|flag[\s_-]*\d*|internal[\s_-]+|anki[\s_-]+)/i.test(
       clean
@@ -596,26 +736,18 @@ function isInternalAnkiFlagFieldName(fieldName: string): boolean {
   return false;
 }
 
-/**
- * Returns true if a sanitized field value is purely an Anki internal boolean,
- * binary tuple (`0, 0, 1`), or cloze flag map (`c1=1, c2=1...`).
- */
 function isInternalAnkiFlagValue(
   sanitizedValue: string,
   options: { isPrimaryAnswerField: boolean }
 ): boolean {
   const val = (sanitizedValue || '').trim();
   if (!val) return true;
-
-  // Never discard a field that contains embedded audio or images
   if (val.includes('[[audio:') || val.includes('studyfey-media://')) return false;
 
-  // Always filter multi-flag binary/boolean tuples: "0, 0, 1", "1,0,0,1", "0 0 1"
   if (/^(?:[01]\s*[,;|/]\s*)+[01]$/.test(val) || /^(?:[01]\s+){2,}[01]$/.test(val)) {
     return true;
   }
 
-  // Always filter key=value cloze/flag maps: "c1=1, c2=1", "c1=1, c2=0, c3=1"
   if (
     /^(?:(?:c\d+|[a-z][a-z0-9_-]*)\s*=\s*(?:0|1|true|false|yes|no)\s*(?:[,;|/\s]+|$))+$/i.test(
       val
@@ -625,7 +757,6 @@ function isInternalAnkiFlagValue(
     return true;
   }
 
-  // Filter single-value boolean/binary flags on non-primary extra/utility fields
   if (!options.isPrimaryAnswerField) {
     if (/^(?:0|1|true|false|yes|no|y|n|on|off|null|none|x)$/i.test(val)) {
       return true;
@@ -636,11 +767,11 @@ function isInternalAnkiFlagValue(
 }
 
 /**
- * Unpacks an offline Anki `.apkg` or `.colpkg` archive completely client-side using
- * `jszip` + `sql.js`, stores referenced diagram/image and audio media as Blobs in
- * IndexedDB, expands Cloze deletions (`c1`, `c2`, ... -> separate FSRS cards),
- * normalizes MathJax to KaTeX, filters internal Anki flag fields, and saves decks
- * + FSRS-initialized flashcards into StudyFeyDB.
+ * Unpacks an offline Anki `.apkg` or `.colpkg` archive (both classic SQLite and modern
+ * Zstandard-compressed `.anki21b` + zstd media) completely client-side using `jszip`,
+ * `fzstd`, and `sql.js`, stores referenced images & audio in IndexedDB, expands nested
+ * Cloze deletions (`c1`, `c2`, ... -> separate FSRS cards), normalizes MathJax to KaTeX,
+ * filters internal Anki flag fields, and saves decks + flashcards into StudyFeyDB.
  */
 export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSummary> {
   const fallbackDeckTitle =
@@ -649,29 +780,22 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
   const buffer = await file.arrayBuffer();
   const zip = await JSZip.loadAsync(buffer);
 
-  // Locate SQLite collection inside the archive (prefer collection.anki21 over collection.anki2)
+  // Locate SQLite collection inside the archive:
+  // Prefer modern `collection.anki21b` (zstd-compressed) first, then `collection.anki21`, then `collection.anki2`
   const dbEntry =
+    zip.file('collection.anki21b') ||
+    Object.values(zip.files).find((f) => !f.dir && /(?:^|\/)collection\.anki21b$/i.test(f.name)) ||
     zip.file('collection.anki21') ||
     zip.file('collection.anki2') ||
-    Object.values(zip.files).find(
-      (f) => !f.dir && /(?:^|\/)collection\.anki21?$/i.test(f.name)
-    );
+    Object.values(zip.files).find((f) => !f.dir && /(?:^|\/)collection\.anki21?$/i.test(f.name));
 
   if (!dbEntry) {
-    const hasAnki21b =
-      Boolean(zip.file('collection.anki21b')) ||
-      Object.values(zip.files).some((f) => f.name.endsWith('.anki21b'));
-    if (hasAnki21b) {
-      throw new Error(
-        'This deck package uses a newer compressed archive format. Re-export the package with legacy compatibility enabled so it includes a standard SQLite deck database.'
-      );
-    }
     throw new Error(
       'Invalid deck package: no readable deck database was found inside this .apkg archive.'
     );
   }
 
-  // Parse Anki `media` JSON map: { "0": "diagram.png", "1": "pronunciation.mp3" }
+  // Parse Anki `media` lookup table (supports classic JSON AND modern zstd + Protobuf MediaEntries)
   const mediaNameToZipKey = new Map<string, string>();
   const zipEntryByLowerName = new Map<string, JSZip.JSZipObject>();
   for (const [entryName, entryObj] of Object.entries(zip.files)) {
@@ -680,11 +804,17 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
     }
   }
 
-  const mediaEntry = zip.file('media');
+  const mediaEntry = zip.file('media') || zipEntryByLowerName.get('media') || null;
   if (mediaEntry) {
     try {
-      const rawMediaText = await mediaEntry.async('text');
-      if (rawMediaText.trim().startsWith('{')) {
+      const rawMediaBytes = await mediaEntry.async('uint8array');
+      const mediaBytes = maybeDecompressZstd(rawMediaBytes);
+      const textPreview = new TextDecoder('utf-8', { fatal: false })
+        .decode(mediaBytes.subarray(0, Math.min(mediaBytes.length, 64)))
+        .trim();
+
+      if (textPreview.startsWith('{')) {
+        const rawMediaText = new TextDecoder('utf-8', { fatal: false }).decode(mediaBytes);
         const parsedMedia = JSON.parse(rawMediaText) as Record<string, string>;
         for (const [zipKey, originalName] of Object.entries(parsedMedia)) {
           if (typeof originalName === 'string' && originalName.trim()) {
@@ -693,9 +823,14 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
             mediaNameToZipKey.set(trimmed.toLowerCase(), zipKey);
           }
         }
+      } else if (mediaBytes.length > 0) {
+        const protoMap = parseProtobufAnkiMediaMap(mediaBytes);
+        for (const [k, v] of protoMap.entries()) {
+          mediaNameToZipKey.set(k, v);
+        }
       }
     } catch {
-      // Non-JSON or protobuf media map; fallback direct filename lookup in zip still works below
+      // Fallback direct filename lookup in zip still works below
     }
   }
 
@@ -715,7 +850,9 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
     );
   };
 
-  const sqliteBytes = await dbEntry.async('uint8array');
+  // Decompress zstd-compressed `collection.anki21b` if needed before opening with sql.js
+  const rawSqliteBytes = await dbEntry.async('uint8array');
+  const sqliteBytes = maybeDecompressZstd(rawSqliteBytes);
   const SQL = await loadSqlJsOffline();
   const sqlDb = new SQL.Database(sqliteBytes);
 
@@ -723,7 +860,7 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
     const deckNameByDid = extractDeckNameMap(sqlDb);
     const modelMetaByMid = extractModelMetaMap(sqlDb);
 
-    // Map note ID -> deck ID via `cards` table (each note may belong to a specific deck)
+    // Map note ID -> deck ID via `cards` table
     const noteToDid = new Map<string, string>();
     try {
       const cardsRes = sqlDb.exec('SELECT DISTINCT nid, did FROM cards');
@@ -739,7 +876,6 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       // Fallback: assign all notes to fallbackDeckTitle
     }
 
-    // Read all notes (`id`, `mid`, `flds`) with fallback if `mid` column absent
     let noteRows: unknown[][] = [];
     let hasMidColumn = true;
     try {
@@ -755,7 +891,6 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       throw new Error('This deck package contains no flashcards.');
     }
 
-    // Deduplicate media extraction across cards referencing the same image or audio filename
     const savedMediaIdByFilename = new Map<string, string>();
     const savedAudioIdByFilename = new Map<string, string>();
     let extractedMediaCount = 0;
@@ -771,7 +906,9 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       if (!zipFile) return undefined;
 
       try {
-        const bytes = await zipFile.async('uint8array');
+        const rawBytes = await zipFile.async('uint8array');
+        const bytes = maybeDecompressZstd(rawBytes);
+        if (!bytes || bytes.length === 0) return undefined;
         const mime = guessImageMimeType(cleanName, 'image/png');
         const rawBlob = new Blob([bytes as BlobPart], { type: mime });
         const saved = await compressAndSaveFlashcardImage(rawBlob, cleanName);
@@ -795,12 +932,14 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       if (!zipFile) return undefined;
 
       try {
-        const bytes = await zipFile.async('uint8array');
+        const rawBytes = await zipFile.async('uint8array');
+        const bytes = maybeDecompressZstd(rawBytes);
+        if (!bytes || bytes.length === 0) return undefined;
         const mime = guessMediaMimeType(cleanName, 'audio');
         const rawBlob = new Blob([bytes as BlobPart], { type: mime });
         const saved = await saveMediaBlob(rawBlob, {
           kind: 'audio',
-          name: 'Play Audio',
+          name: cleanName,
           mimeType: mime,
         });
         savedAudioIdByFilename.set(cacheKey, saved.id);
@@ -848,7 +987,6 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       const fieldNames = modelMeta?.fieldNames || [];
       const rawFields = rawFlds.split('\u001f');
 
-      // Filter out internal Anki flag/utility fields by field name (e.g. "Add Reverse", "1", "2", "c1")
       interface ProcessedField {
         originalIndex: number;
         name: string;
@@ -900,7 +1038,6 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
         const mainField = candidateFields[clozeFieldIdx];
         const clozeNumbers = getUniqueClozeIndices(mainField.markdown);
 
-        // Collect all non-flag Extra fields (everything other than the main cloze field)
         const extraFields = candidateFields.filter((f, pos) => {
           if (pos === clozeFieldIdx) return false;
           if (f.imgRefs.length > 0) return true;
@@ -922,7 +1059,6 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
           .join('\n\n')
           .trim();
 
-        // Generate ONE separate FSRS flashcard per unique cloze index N (c1, c2, c3, ...)
         for (const clozeNum of clozeNumbers) {
           const frontText = renderClozeForIndex(mainField.markdown, clozeNum, 'front').trim();
           const revealedText = renderClozeForIndex(mainField.markdown, clozeNum, 'back').trim();
@@ -951,13 +1087,10 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
         continue;
       }
 
-      // Standard (non-Cloze) multi-field Anki note:
-      // Field 0 is Front; remaining non-flag fields form Back.
+      // Standard (non-Cloze) multi-field Anki note
       const frontField = candidateFields[0];
       const backFields = candidateFields.slice(1).filter((f, pos) => {
         if (f.imgRefs.length > 0) return true;
-        // Allow short answers like "0" or "1" on the primary Back field (pos === 0),
-        // but still strip multi-flag tuples / key=value maps and any extra utility flag values.
         return !isInternalAnkiFlagValue(f.markdown, {
           isPrimaryAnswerField: pos === 0,
         });
@@ -1007,7 +1140,6 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       await db.cards.bulkAdd(createdCards);
     });
 
-    // Pick deck with the most cards as primary deck to jump to
     const countByDeck = new Map<string, number>();
     for (const c of createdCards) {
       countByDeck.set(c.deckId, (countByDeck.get(c.deckId) || 0) + 1);

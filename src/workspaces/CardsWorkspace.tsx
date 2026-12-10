@@ -56,10 +56,10 @@ import {
   openNativeFilePicker,
 } from '../utils/nativeBridge';
 import { playChimeSuccess, playTick } from '../utils/sound';
-import { MarkdownWithMath } from '../utils/katex';
 import { formatFlashcardSourceBadge } from '../components/QuickFlashcardModal';
 import { FlashcardSideImage } from '../components/FlashcardImageLightbox';
 import { InlineAudioPlayer } from '../components/InlineAudioPlayer';
+import { LazyCardAudioButton, RichCardContent } from '../components/RichCardContent';
 import { OrientationToggleButton } from '../components/OrientationToggleButton';
 import {
   FlashcardEditorModal,
@@ -126,6 +126,10 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [exportToast, setExportToast] = useState<string | null>(null);
 
+  // Deck detail pagination (render 25 cards at a time so 300-500+ card decks open smoothly)
+  const CARDS_PER_PAGE = 25;
+  const [visibleCardCount, setVisibleCardCount] = useState<number>(CARDS_PER_PAGE);
+
   // Deck creation state
   const [isCreatingDeck, setIsCreatingDeck] = useState(false);
   const [newDeckTitle, setNewDeckTitle] = useState('');
@@ -172,6 +176,10 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
     void maybeRequestStudyReminderPermissionsOnCardsOpen();
     return () => window.removeEventListener(FSRS_SETTINGS_EVENT, syncSettings);
   }, []);
+
+  useEffect(() => {
+    setVisibleCardCount(CARDS_PER_PAGE);
+  }, [selectedDeck?.id]);
 
   const loadData = useCallback(async () => {
     try {
@@ -1197,6 +1205,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               imageId={activeStudyCard.backImageId}
                               legacyDataUrl={activeStudyCard.backImageDataUrl}
                               alt="Flashcard answer diagram"
+                              lazy={false}
                             />
                           )}
                           {activeStudyCard.backAudioId && (
@@ -1210,7 +1219,10 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                           )}
                           {activeStudyCard.back && (
                             <div className="w-full">
-                              <MarkdownWithMath content={activeStudyCard.back} />
+                              <RichCardContent
+                                content={activeStudyCard.back}
+                                className="!text-emerald-200"
+                              />
                             </div>
                           )}
                         </div>
@@ -1221,6 +1233,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               imageId={activeStudyCard.frontImageId}
                               legacyDataUrl={activeStudyCard.frontImageDataUrl}
                               alt="Flashcard prompt diagram"
+                              lazy={false}
                             />
                           )}
                           {activeStudyCard.frontAudioId && (
@@ -1234,7 +1247,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                           )}
                           {activeStudyCard.front && (
                             <div className="w-full">
-                              <MarkdownWithMath content={activeStudyCard.front} />
+                              <RichCardContent content={activeStudyCard.front} />
                             </div>
                           )}
                         </div>
@@ -1617,7 +1630,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
               {/* Cards List */}
               <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6">
                 <div className="max-w-6xl mx-auto w-full space-y-3">
-                {currentDeckCards.map((card, idx) => {
+                {currentDeckCards.slice(0, visibleCardCount).map((card, idx) => {
                   const state = getCardFsrsState(card);
                   const stateLabel = getFsrsStateLabel(state);
                   const dueMs = card.fsrs?.due ?? card.dueDate;
@@ -1642,7 +1655,9 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                                 <span>Diagram</span>
                               </span>
                             )}
-                            {(card.frontAudioId || card.front.includes('[[audio:')) && (
+                            {(card.frontAudioId ||
+                              card.front.includes('[[audio:') ||
+                              card.front.includes('[sound:')) && (
                               <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300">
                                 <Volume2 className="w-2.5 h-2.5" />
                                 <span>Audio</span>
@@ -1655,17 +1670,19 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               legacyDataUrl={card.frontImageDataUrl}
                               alt={`Front diagram #${idx + 1}`}
                               compact
+                              lazy
                             />
                           )}
                           {card.frontAudioId && (
-                            <InlineAudioPlayer
-                              mediaId={card.frontAudioId}
-                              label="Front Audio"
-                              compact
-                              className="!my-1"
-                            />
+                            <div className="pt-0.5">
+                              <LazyCardAudioButton
+                                mediaId={card.frontAudioId}
+                                label="Front Audio"
+                                compact
+                              />
+                            </div>
                           )}
-                          {card.front && <MarkdownWithMath content={card.front} />}
+                          {card.front && <RichCardContent content={card.front} compact />}
                         </div>
 
                         <div className="space-y-1.5">
@@ -1679,7 +1696,9 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                                 <span>Diagram</span>
                               </span>
                             )}
-                            {(card.backAudioId || card.back.includes('[[audio:')) && (
+                            {(card.backAudioId ||
+                              card.back.includes('[[audio:') ||
+                              card.back.includes('[sound:')) && (
                               <span className="inline-flex items-center gap-0.5 text-[9px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300">
                                 <Volume2 className="w-2.5 h-2.5" />
                                 <span>Audio</span>
@@ -1692,17 +1711,19 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               legacyDataUrl={card.backImageDataUrl}
                               alt={`Back diagram #${idx + 1}`}
                               compact
+                              lazy
                             />
                           )}
                           {card.backAudioId && (
-                            <InlineAudioPlayer
-                              mediaId={card.backAudioId}
-                              label="Back Audio"
-                              compact
-                              className="!my-1"
-                            />
+                            <div className="pt-0.5">
+                              <LazyCardAudioButton
+                                mediaId={card.backAudioId}
+                                label="Back Audio"
+                                compact
+                              />
+                            </div>
                           )}
-                          {card.back && <MarkdownWithMath content={card.back} />}
+                          {card.back && <RichCardContent content={card.back} compact />}
                         </div>
                       </div>
 
@@ -1781,6 +1802,30 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                     </div>
                   );
                 })}
+
+                {visibleCardCount < currentDeckCards.length && (
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 pb-4 px-4 rounded-2xl bg-oled-panel/70 border border-oled-border">
+                    <span className="text-xs text-oled-muted">
+                      Showing{' '}
+                      <strong className="text-zinc-200">
+                        {Math.min(visibleCardCount, currentDeckCards.length)}
+                      </strong>{' '}
+                      of <strong className="text-zinc-200">{currentDeckCards.length}</strong> cards
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="load_more_cards_button"
+                      onClick={() =>
+                        setVisibleCardCount((prev) =>
+                          Math.min(prev + CARDS_PER_PAGE, currentDeckCards.length)
+                        )
+                      }
+                      className="min-h-[44px] px-5 py-2 rounded-xl bg-brand-500/15 hover:bg-brand-500/25 border border-brand-500/40 text-brand-200 text-xs font-semibold transition"
+                    >
+                      Load More ({Math.min(CARDS_PER_PAGE, currentDeckCards.length - visibleCardCount)})
+                    </button>
+                  </div>
+                )}
 
                 {currentDeckCards.length === 0 && (
                   <div className="text-center py-12 text-oled-muted space-y-2">

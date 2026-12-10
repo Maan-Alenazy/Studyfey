@@ -3,6 +3,7 @@ import {
   getFlashcardMediaBlob,
   saveFlashcardMediaBlob,
 } from '../db/flashcardMediaDb';
+import { getMediaBlob } from './mediaStore';
 import type { FlashcardMediaRecord } from '../types';
 
 export const FLASHCARD_IMAGE_ACCEPT =
@@ -226,57 +227,108 @@ export function extractImageFromClipboardEvent(
 }
 
 /**
- * React hook that resolves a flashcard image from StudyFeyFlashcardMediaDB (Blob -> ObjectURL)
- * with graceful fallback to legacy inline data URLs, and always revokes object URLs on unmount.
+ * React hook that resolves a flashcard image from StudyFeyFlashcardMediaDB (with fallback to
+ * StudyFeyMediaStoreDB and legacy inline data URLs), supports lazy activation via `enabled`,
+ * immediately marks missing/unreadable blobs, and revokes ObjectURLs on unmount.
  */
 export function useFlashcardImageUrl(
   imageId?: string,
-  legacyDataUrl?: string
-): { url: string | null; loading: boolean } {
+  legacyDataUrl?: string,
+  enabled = true
+): { url: string | null; loading: boolean; missing: boolean } {
   const [url, setUrl] = useState<string | null>(() =>
     !imageId && legacyDataUrl ? legacyDataUrl : null
   );
-  const [loading, setLoading] = useState<boolean>(Boolean(imageId));
+  const [loading, setLoading] = useState<boolean>(Boolean(imageId && enabled));
+  const [missing, setMissing] = useState<boolean>(false);
 
   useEffect(() => {
     let cancelled = false;
     let createdObjectUrl: string | null = null;
+    let timeoutId: number | null = null;
 
     if (!imageId) {
       setUrl(legacyDataUrl || null);
+      setLoading(false);
+      setMissing(false);
+      return;
+    }
+
+    if (!enabled) {
       setLoading(false);
       return;
     }
 
     setLoading(true);
-    getFlashcardMediaBlob(imageId)
-      .then((record) => {
-        if (cancelled) return;
-        if (record?.blob) {
-          createdObjectUrl = URL.createObjectURL(record.blob);
-          setUrl(createdObjectUrl);
+    setMissing(false);
+
+    timeoutId = window.setTimeout(() => {
+      if (!cancelled) {
+        setLoading(false);
+        setMissing(true);
+      }
+    }, 4000);
+
+    void (async () => {
+      try {
+        let blob: Blob | null = null;
+        const record = await getFlashcardMediaBlob(imageId);
+        if (record?.blob && record.blob.size > 0) {
+          blob = record.blob;
         } else {
-          setUrl(legacyDataUrl || null);
+          const fallbackRecord = await getMediaBlob(imageId);
+          if (fallbackRecord?.blob && fallbackRecord.blob.size > 0) {
+            blob = fallbackRecord.blob;
+          }
         }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setUrl(legacyDataUrl || null);
+
+        if (cancelled) return;
+        if (timeoutId !== null) {
+          window.clearTimeout(timeoutId);
+          timeoutId = null;
         }
-      })
-      .finally(() => {
+
+        if (blob) {
+          createdObjectUrl = URL.createObjectURL(blob);
+          setUrl(createdObjectUrl);
+          setMissing(false);
+        } else if (legacyDataUrl) {
+          setUrl(legacyDataUrl);
+          setMissing(false);
+        } else {
+          setUrl(null);
+          setMissing(true);
+        }
+      } catch {
+        if (cancelled) return;
+        if (timeoutId !== null) {
+          window.clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        if (legacyDataUrl) {
+          setUrl(legacyDataUrl);
+          setMissing(false);
+        } else {
+          setUrl(null);
+          setMissing(true);
+        }
+      } finally {
         if (!cancelled) {
           setLoading(false);
         }
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
       if (createdObjectUrl) {
         URL.revokeObjectURL(createdObjectUrl);
       }
     };
-  }, [imageId, legacyDataUrl]);
+  }, [imageId, legacyDataUrl, enabled]);
 
-  return { url, loading };
+  return { url, loading, missing };
 }

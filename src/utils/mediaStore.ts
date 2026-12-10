@@ -159,6 +159,27 @@ export async function getMediaBlob(mediaId: string): Promise<MediaAssetRecord | 
   return null;
 }
 
+/**
+ * Looks up an audio asset in `StudyFeyMediaStoreDB` by its original Anki filename
+ * (case-insensitive) for lazy click-to-play resolution of `[sound:filename]` tokens.
+ */
+export async function findAudioBlobByFilename(filename: string): Promise<MediaAssetRecord | null> {
+  const clean = (filename || '').trim().toLowerCase();
+  if (!clean) return null;
+  const stem = clean.replace(/\.[^.]+$/, '');
+  try {
+    const allAudio = await mediaStoreDb.mediaAssets.where('kind').equals('audio').toArray();
+    return (
+      allAudio.find((rec) => {
+        const recName = (rec.name || '').trim().toLowerCase();
+        return recName === clean || (stem && recName === stem);
+      }) || null
+    );
+  } catch {
+    return null;
+  }
+}
+
 export async function deleteMediaBlob(mediaId: string): Promise<void> {
   if (!mediaId) return;
   try {

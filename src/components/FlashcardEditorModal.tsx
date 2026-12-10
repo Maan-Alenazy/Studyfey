@@ -23,6 +23,7 @@ import {
 import { FlashcardSideImage } from './FlashcardImageLightbox';
 import { AudioCaptureControl } from './AudioCaptureControl';
 import { InlineAudioPlayer } from './InlineAudioPlayer';
+import { RichCardContent } from './RichCardContent';
 
 interface QuickSketchPadProps {
   sideLabel: string;
@@ -406,6 +407,7 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
               legacyDataUrl={legacyUrl}
               alt={`${label} attached diagram`}
               compact
+              lazy={false}
             />
             <button
               type="button"
@@ -426,6 +428,15 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
           rows={3}
           className="w-full bg-oled-bg border border-oled-border rounded-xl p-3 text-xs text-white focus:outline-none focus:border-brand-500 resize-y font-mono"
         />
+
+        {value.trim().length > 0 && (
+          <div className="p-2.5 rounded-xl bg-oled-bg/70 border border-oled-border/80 space-y-1">
+            <span className="block text-[9px] font-bold uppercase tracking-wider text-oled-muted">
+              Live Preview
+            </span>
+            <RichCardContent content={value} compact />
+          </div>
+        )}
 
         {/* Audio Attachment / Voice Recording */}
         <div className="space-y-1.5 pt-1">
