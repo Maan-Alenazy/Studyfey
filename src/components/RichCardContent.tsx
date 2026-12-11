@@ -13,6 +13,14 @@ import {
   subscribeAudioAvailabilityChanges,
 } from '../utils/mediaStore';
 import { getFlashcardMediaBlob } from '../db/flashcardMediaDb';
+import {
+  decodeAnkiHtmlEntities,
+  getUniqueClozeIndices,
+  normalizeMathJaxDelimiters,
+  renderClozeForIndex,
+  stripAnkiFlagLines,
+  unwrapAllClozesBalanced,
+} from '../utils/ankiCloze';
 
 export interface LazyCardAudioButtonProps {
   mediaId?: string;
@@ -216,113 +224,6 @@ const LazyCardInlineImage: React.FC<LazyCardInlineImageProps> = React.memo(
 
 LazyCardInlineImage.displayName = 'LazyCardInlineImage';
 
-function stripAnkiFlagLines(text: string): string {
-  if (!text) return '';
-  const isFlagAssignmentLine = (line: string): boolean =>
-    /^(?:c\d+\s*=\s*\d+[,\s;]*)+$/i.test(line);
-  const isTrailingBinaryFlagLine = (line: string): boolean =>
-    /^[01,\s;|]+$/.test(line) ||
-    /^(?:true|false|yes|no)(?:[,\s;|]+(?:true|false|yes|no))*$/i.test(line);
-
-  const lines = text.split(/\r?\n/).filter((rawLine) => {
-    const t = rawLine.trim();
-    if (!t) return true;
-    return !isFlagAssignmentLine(t);
-  });
-
-  while (lines.length > 0) {
-    const lastTrimmed = lines[lines.length - 1].trim();
-    if (!lastTrimmed) {
-      lines.pop();
-      continue;
-    }
-    const precedingRealLines = lines
-      .slice(0, -1)
-      .filter((l) => {
-        const t = l.trim();
-        return t.length > 0 && t !== '---' && t !== '***';
-      });
-    if (precedingRealLines.length > 0 && isTrailingBinaryFlagLine(lastTrimmed)) {
-      lines.pop();
-      while (lines.length > 0 && !lines[lines.length - 1].trim()) {
-        lines.pop();
-      }
-      if (
-        lines.length > 0 &&
-        (lines[lines.length - 1].trim() === '---' || lines[lines.length - 1].trim() === '***')
-      ) {
-        lines.pop();
-      }
-      continue;
-    }
-    break;
-  }
-
-  return lines.join('\n').trim();
-}
-
-/**
- * Fallback cleanup for any legacy/pre-imported cards that still contain raw
- * unexpanded `{{cN::answer::hint}}` or `[cN::answer::hint]` cloze brackets.
- */
-function unwrapStrayClozeBrackets(text: string): string {
-  if (!text || (!text.includes('::') && !/(?:\{\{|\[)c\d+::/i.test(text))) return text;
-  let current = text;
-  for (let pass = 0; pass < 8; pass++) {
-    const next = current
-      .replace(/\{\{c\d+::([\s\S]*?)(?:::([\s\S]*?))?\}\}/gi, (_, ans) => String(ans || '').trim())
-      .replace(/\[c\d+::([\s\S]*?)(?:::([\s\S]*?))?\]/gi, (_, ans) => String(ans || '').trim());
-    if (next === current) break;
-    current = next;
-  }
-  return current;
-}
-
-function decodeCommonEntities(input: string, forMath = false): string {
-  if (!input) return '';
-  let out = input
-    .replace(/&nbsp;|&#160;|&#x0*a0;/gi, ' ')
-    .replace(/&times;|&#215;|&#x0*d7;/gi, forMath ? '\\times ' : '×')
-    .replace(/&divide;|&#247;|&#x0*f7;/gi, forMath ? '\\div ' : '÷')
-    .replace(/&plusmn;|&#177;|&#x0*b1;/gi, forMath ? '\\pm ' : '±')
-    .replace(/&minus;|&#8722;|&#x2212;/gi, '-')
-    .replace(/&le;|&#8804;|&#x2264;/gi, forMath ? '\\le ' : '≤')
-    .replace(/&ge;|&#8805;|&#x2265;/gi, forMath ? '\\ge ' : '≥')
-    .replace(/&ne;|&#8800;|&#x2260;/gi, forMath ? '\\neq ' : '≠')
-    .replace(/&rarr;|&#8594;|&#x2192;/gi, forMath ? '\\rightarrow ' : '→')
-    .replace(/&larr;|&#8592;|&#x2190;/gi, forMath ? '\\leftarrow ' : '←')
-    .replace(/&harr;|&#8596;|&#x2194;/gi, forMath ? '\\leftrightarrow ' : '↔')
-    .replace(/&deg;|&#176;|&#x0*b0;/gi, forMath ? '^\\circ ' : '°')
-    .replace(/&middot;|&#183;|&#x0*b7;/gi, forMath ? '\\cdot ' : '·')
-    .replace(/&quot;|&#34;|&#x0*22;/gi, '"')
-    .replace(/&apos;|&#39;|&#x0*27;/gi, "'");
-
-  if (forMath) {
-    out = out
-      .replace(/&lt;|&#60;|&#x0*3c;/gi, '<')
-      .replace(/&gt;|&#62;|&#x0*3e;/gi, '>')
-      .replace(/&amp;|&#38;|&#x0*26;/gi, '&');
-  }
-
-  out = out
-    .replace(/&#(\d+);/g, (m, dec) => {
-      const code = Number(dec);
-      if (!forMath && (code === 60 || code === 62 || code === 38)) return m;
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : m;
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (m, hex) => {
-      const code = parseInt(hex, 16);
-      if (!forMath && (code === 60 || code === 62 || code === 38)) return m;
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : m;
-    });
-
-  return out;
-}
-
 function escapeHtmlText(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -331,8 +232,23 @@ function escapeHtmlText(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function resolveClozeTokensInsideMath(expr: string): string {
+  if (!expr || !expr.includes('[[cloze-')) return expr;
+  return expr
+    .replace(/\[\[cloze-blank:([^\]]*)\]\]/g, (_, rawHint) => {
+      const safeHint = String(rawHint || '...')
+        .replace(/[{}\\]/g, '')
+        .trim() || '...';
+      return `{\\color{#38bdf8}{\\text{[${safeHint}]}}}`;
+    })
+    .replace(/\[\[cloze-reveal:([\s\S]*?)\]\](?!\])/g, (_, rawAns) => {
+      const inner = String(rawAns || '').trim();
+      return inner ? `{\\color{#38bdf8}{${inner}}}` : '';
+    });
+}
+
 function renderKatexHtml(expr: string, displayMode: boolean): string {
-  const clean = decodeCommonEntities(expr, true).trim();
+  const clean = resolveClozeTokensInsideMath(decodeAnkiHtmlEntities(expr, true)).trim();
   if (!clean) return '';
   try {
     const html = katex.renderToString(clean, {
@@ -398,30 +314,30 @@ const ALLOWED_CARD_HTML_ATTR = ['class', 'src', 'alt', 'title', 'data-testid'];
  */
 function buildRichCardPieces(
   rawContent: string,
-  audioIndex: AudioAvailabilityIndex | null
+  audioIndex: AudioAvailabilityIndex | null,
+  side?: 'front' | 'back'
 ): ParsedRichPiece[] {
   if (!rawContent) return [];
 
-  // Stage 0: Strip trailing Anki metadata flag lines (`c1=1, c2=0`, `0, 1`) and any stray unexpanded cloze brackets
-  const cleanedRaw = unwrapStrayClozeBrackets(stripAnkiFlagLines(rawContent));
+  // Stage 0: Strip trailing Anki metadata flag lines (`c1=1, c2=0`, `0, 1`) and
+  // cleanly expand or unwrap any raw `{{cN::...}}` / `[cN::...]` cloze tags using
+  // balanced bracket parsing so ZERO `[c2::` or stray `]` ever render.
+  let cleanedRaw = stripAnkiFlagLines(rawContent);
   if (!cleanedRaw) return [];
 
-  // Stage 1: Decode entities & convert Anki MathJax delimiters \(...\) and \[...\] (including multiline)
-  let working = decodeCommonEntities(cleanedRaw, false)
-    .replace(/\\\[([\s\S]*?)\\\]/g, (_, expr) => `\n$$${decodeCommonEntities(String(expr || ''), true).trim()}$$\n`)
-    .replace(/\\\(([\s\S]*?)\\\)/g, (_, expr) => {
-      const cleaned = decodeCommonEntities(String(expr || ''), true)
-        .replace(/\s*\r?\n\s*/g, ' ')
-        .trim();
-      return cleaned ? `$${cleaned}$` : '';
-    })
-    .replace(/\[\$\$\]([\s\S]*?)\[\/\$\$\]/gi, (_, expr) => `\n$$${decodeCommonEntities(String(expr || ''), true).trim()}$$\n`)
-    .replace(/\[\$\]([\s\S]*?)\[\/\$\]/gi, (_, expr) => {
-      const cleaned = decodeCommonEntities(String(expr || ''), true)
-        .replace(/\s*\r?\n\s*/g, ' ')
-        .trim();
-      return cleaned ? `$${cleaned}$` : '';
-    });
+  const rawClozeIndices = getUniqueClozeIndices(cleanedRaw);
+  if (rawClozeIndices.length > 0) {
+    if (side === 'front' && !cleanedRaw.includes('[[cloze-blank:')) {
+      cleanedRaw = renderClozeForIndex(cleanedRaw, rawClozeIndices[0], 'front');
+    } else if (side === 'back' && !cleanedRaw.includes('[[cloze-reveal:')) {
+      cleanedRaw = renderClozeForIndex(cleanedRaw, rawClozeIndices[0], 'back');
+    } else {
+      cleanedRaw = unwrapAllClozesBalanced(cleanedRaw);
+    }
+  }
+
+  // Stage 1: Decode entities & convert Anki MathJax delimiters \(...\) / \[...\] (single- or double-escaped)
+  let working = normalizeMathJaxDelimiters(decodeAnkiHtmlEntities(cleanedRaw, false));
 
   // Stage 2: Stash math blocks ($$...$$ and $...$) BEFORE Markdown & HTML sanitization
   const mathPlaceholders: Array<{ expr: string; displayMode: boolean }> = [];
@@ -433,6 +349,11 @@ function buildRichCardPieces(
   working = working.replace(/\$\$([\s\S]*?)\$\$/g, (_, expr) => stashMath(String(expr || ''), true));
   working = working.replace(/(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (_, expr) =>
     stashMath(String(expr || ''), false)
+  );
+  // Also handle spaced inline math `$ x + y $` when it clearly contains math/LaTeX syntax (never currency)
+  working = working.replace(
+    /(?<!\\)\$\s+([^$\n]*?[\\^_{}=<>±×÷∑∫√][^$\n]*?)\s+\$/g,
+    (_, expr) => stashMath(String(expr || ''), false)
   );
 
   // Stage 4 (token extraction): Replace `[[audio:<mediaId>|...]]` and case-insensitive `[sound:filename]`.
@@ -538,22 +459,39 @@ function buildRichCardPieces(
         const isBlank = rest.startsWith('[[cloze-blank:');
         const isReveal = rest.startsWith('[[cloze-reveal:');
         if (isBlank || isReveal) {
-          let depth = 0;
-          let scan = i;
+          let depth = 1;
+          let singleBracketDepth = 0;
+          let scan = i + 2;
           let closeIdx = -1;
-          while (scan < input.length - 1) {
+          while (scan < input.length) {
             if (input[scan] === '[' && input[scan + 1] === '[') {
               depth++;
               scan += 2;
               continue;
             }
+            if (input[scan] === '[') {
+              singleBracketDepth++;
+              scan++;
+              continue;
+            }
             if (input[scan] === ']' && input[scan + 1] === ']') {
+              if (singleBracketDepth > 0 && input[scan + 2] === ']') {
+                // Inner single `]` closes e.g. `[A]` right before outer `]]` in `[[cloze-reveal:k[A]]]`
+                singleBracketDepth--;
+                scan++;
+                continue;
+              }
               depth--;
               if (depth === 0) {
                 closeIdx = scan;
                 break;
               }
               scan += 2;
+              continue;
+            }
+            if (input[scan] === ']' && singleBracketDepth > 0) {
+              singleBracketDepth--;
+              scan++;
               continue;
             }
             scan++;
@@ -779,6 +717,7 @@ export interface RichCardContentProps {
   content: string;
   compact?: boolean;
   className?: string;
+  side?: 'front' | 'back';
 }
 
 /**
@@ -786,7 +725,7 @@ export interface RichCardContentProps {
  * and Card Editor previews.
  */
 export const RichCardContent: React.FC<RichCardContentProps> = React.memo(
-  ({ content, compact = false, className = '' }) => {
+  ({ content, compact = false, className = '', side }) => {
     const hasAudioTokens = Boolean(
       content &&
         (/\[sound:/i.test(content) ||
@@ -822,8 +761,8 @@ export const RichCardContent: React.FC<RichCardContentProps> = React.memo(
     }, [hasAudioTokens]);
 
     const pieces = useMemo(
-      () => buildRichCardPieces(content, audioIndex),
-      [content, audioIndex]
+      () => buildRichCardPieces(content, audioIndex, side),
+      [content, audioIndex, side]
     );
 
     if (!content || pieces.length === 0) return null;

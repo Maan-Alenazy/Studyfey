@@ -1229,6 +1229,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                             <div className="w-full">
                               <RichCardContent
                                 content={activeStudyCard.back}
+                                side="back"
                                 className="!text-emerald-200"
                               />
                             </div>
@@ -1255,7 +1256,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                           )}
                           {activeStudyCard.front && (
                             <div className="w-full">
-                              <RichCardContent content={activeStudyCard.front} />
+                              <RichCardContent content={activeStudyCard.front} side="front" />
                             </div>
                           )}
                         </div>
@@ -1688,7 +1689,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               />
                             </div>
                           )}
-                          {card.front && <RichCardContent content={card.front} compact />}
+                          {card.front && <RichCardContent content={card.front} side="front" compact />}
                         </div>
 
                         <div className="space-y-1.5">
@@ -1727,7 +1728,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               />
                             </div>
                           )}
-                          {card.back && <RichCardContent content={card.back} compact />}
+                          {card.back && <RichCardContent content={card.back} side="back" compact />}
                         </div>
                       </div>
 

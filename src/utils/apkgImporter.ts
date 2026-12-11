@@ -10,6 +10,11 @@ import {
 } from './flashcardMedia';
 import { guessMediaMimeType, saveMediaBlob } from './mediaStore';
 import { createInitialFsrsState } from './fsrs';
+import {
+  getUniqueClozeIndices,
+  renderClozeForIndex,
+  stripAnkiFlagLines,
+} from './ankiCloze';
 
 let sqlJsPromise: Promise<SqlJsStatic> | null = null;
 
@@ -259,57 +264,6 @@ function cleanMathExpression(expr: string, block: boolean): string {
  * - Converts `<b>`/`<strong>` HTML tags into `**...**` bold and `<i>`/`<em>` into `*...*` italic.
  * - Decodes HTML entities (`&times;`, `&nbsp;`, `&lt;`, `&gt;`, `&amp;`, etc.).
  */
-/**
- * Strips Anki internal metadata/flag lines such as `c1=1, c2=0` or trailing `0, 1`
- * lines that sometimes appear inside multi-line Anki fields or after dividers.
- */
-function stripAnkiFlagLines(text: string): string {
-  if (!text) return '';
-  const isFlagAssignmentLine = (line: string): boolean =>
-    /^(?:c\d+\s*=\s*\d+[,\s;]*)+$/i.test(line);
-  const isTrailingBinaryFlagLine = (line: string): boolean =>
-    /^[01,\s;|]+$/.test(line) ||
-    /^(?:true|false|yes|no)(?:[,\s;|]+(?:true|false|yes|no))*$/i.test(line);
-
-  const lines = text.split(/\r?\n/).filter((rawLine) => {
-    const t = rawLine.trim();
-    if (!t) return true;
-    return !isFlagAssignmentLine(t);
-  });
-
-  // Pop trailing binary/boolean flag lines only when real card content precedes them
-  while (lines.length > 0) {
-    const lastTrimmed = lines[lines.length - 1].trim();
-    if (!lastTrimmed) {
-      lines.pop();
-      continue;
-    }
-    const precedingRealLines = lines
-      .slice(0, -1)
-      .filter((l) => {
-        const t = l.trim();
-        return t.length > 0 && t !== '---' && t !== '***';
-      });
-    if (precedingRealLines.length > 0 && isTrailingBinaryFlagLine(lastTrimmed)) {
-      lines.pop();
-      // Also pop a dangling divider left directly above the stripped trailing flag
-      while (lines.length > 0 && !lines[lines.length - 1].trim()) {
-        lines.pop();
-      }
-      if (
-        lines.length > 0 &&
-        (lines[lines.length - 1].trim() === '---' || lines[lines.length - 1].trim() === '***')
-      ) {
-        lines.pop();
-      }
-      continue;
-    }
-    break;
-  }
-
-  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-}
-
 function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
   if (!rawHtml) return '';
 
@@ -327,9 +281,13 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
   // Protect inline audio tokens
   text = text.replace(/\[\[audio:[a-zA-Z0-9_-]+(?:\|[^\]]*)?\]\]/g, (m) => stash(m));
 
-  // Protect & normalize Anki MathJax / LaTeX blocks BEFORE HTML tag stripping
-  text = text.replace(/\\\[([\s\S]*?)\\\]/g, (_, expr) => stash(cleanMathExpression(expr, true)));
-  text = text.replace(/\\\(([\s\S]*?)\\\)/g, (_, expr) => stash(cleanMathExpression(expr, false)));
+  // Protect & normalize Anki MathJax / LaTeX blocks (single- or double-escaped) BEFORE HTML tag stripping
+  text = text.replace(/(?:\\\\|\\)\[([\s\S]*?)(?:\\\\|\\)\]/g, (_, expr) =>
+    stash(cleanMathExpression(expr, true))
+  );
+  text = text.replace(/(?:\\\\|\\)\(([\s\S]*?)(?:\\\\|\\)\)/g, (_, expr) =>
+    stash(cleanMathExpression(expr, false))
+  );
   text = text.replace(/\[\$\$\]([\s\S]*?)\[\/\$\$\]/gi, (_, expr) =>
     stash(cleanMathExpression(expr, true))
   );
@@ -386,258 +344,6 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
     .trim();
 
   return stripAnkiFlagLines(normalized);
-}
-
-/**
- * Collects all unique Anki cloze numbers (`c1`, `c2`, `c3`, ...) across the field,
- * supporting BOTH standard `{{c1::answer::hint}}` and bracketed `[c1::answer::hint]`
- * syntax, including nested clozes.
- */
-function getUniqueClozeIndices(text: string): number[] {
-  if (!text || (!text.includes('{{') && !text.includes('['))) return [];
-  const set = new Set<number>();
-  const regex = /(?:\{\{|\[)c(\d+)::/gi;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    const n = parseInt(match[1], 10);
-    if (Number.isFinite(n) && n > 0) {
-      set.add(n);
-    }
-  }
-  return Array.from(set).sort((a, b) => a - b);
-}
-
-interface InnermostClozeMatch {
-  start: number;
-  end: number;
-  index: number;
-  answer: string;
-  hint: string;
-}
-
-/**
- * Finds the next innermost cloze block in EITHER `{{cN::answer::optional_hint}}`
- * OR `[cN::answer::optional_hint]` syntax (one that does not contain another
- * `{{cM::` or `[cM::` inside it). Respects balanced `{...}` and `[...]` pairs
- * so LaTeX expressions like `$\frac{1}{x^{2}}$` or `[H^+]` never close early.
- */
-function findInnermostClozeMatches(text: string): InnermostClozeMatch[] {
-  const matches: InnermostClozeMatch[] = [];
-  const openRegex = /(\{\{|\[)c(\d+)::/gi;
-  let openMatch: RegExpExecArray | null;
-
-  while ((openMatch = openRegex.exec(text)) !== null) {
-    const start = openMatch.index;
-    const isCurly = openMatch[1] === '{{';
-    const clozeNum = parseInt(openMatch[2], 10);
-    if (!Number.isFinite(clozeNum) || clozeNum <= 0) continue;
-
-    let cursor = start + openMatch[0].length;
-    let braceDepth = 0;
-    let bracketDepth = 0;
-    let end = -1;
-    let hasNestedOpen = false;
-
-    while (cursor < text.length) {
-      // Detect nested `{{c<digit>::` or `[c<digit>::` before this cloze closes
-      if (
-        (text[cursor] === '{' &&
-          text[cursor + 1] === '{' &&
-          /^\{\{c\d+::/i.test(text.slice(cursor, cursor + 14))) ||
-        (text[cursor] === '[' && /^\[c\d+::/i.test(text.slice(cursor, cursor + 14)))
-      ) {
-        hasNestedOpen = true;
-        break;
-      }
-
-      const ch = text[cursor];
-      if (ch === '{') {
-        braceDepth++;
-        cursor++;
-        continue;
-      }
-      if (ch === '}') {
-        if (isCurly && braceDepth === 0 && text[cursor + 1] === '}') {
-          end = cursor + 2;
-          break;
-        }
-        if (braceDepth > 0) {
-          braceDepth--;
-        }
-        cursor++;
-        continue;
-      }
-      if (ch === '[') {
-        bracketDepth++;
-        cursor++;
-        continue;
-      }
-      if (ch === ']') {
-        if (!isCurly && bracketDepth === 0 && braceDepth === 0) {
-          end = cursor + 1;
-          break;
-        }
-        if (bracketDepth > 0) {
-          bracketDepth--;
-        }
-        cursor++;
-        continue;
-      }
-      cursor++;
-    }
-
-    if (hasNestedOpen) {
-      // Skip outer cloze on this pass; inner cloze will be resolved first
-      continue;
-    }
-
-    const closeLen = isCurly ? 2 : 1;
-
-    if (end === -1) {
-      // Fallback non-greedy regex match if braces/brackets inside text were unbalanced
-      const slice = text.slice(start);
-      const fallback = isCurly
-        ? /^\{\{c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/i.exec(slice)
-        : /^\[c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\]/i.exec(slice);
-      if (fallback) {
-        end = start + fallback[0].length;
-        matches.push({
-          start,
-          end,
-          index: clozeNum,
-          answer: (fallback[2] || '').trim(),
-          hint: (fallback[3] || '').trim(),
-        });
-        openRegex.lastIndex = end;
-      }
-      continue;
-    }
-
-    const inner = text.slice(start + openMatch[0].length, end - closeLen);
-    // Split answer::optional_hint on the FIRST `::` at depth 0
-    let splitPos = -1;
-    let bDepth = 0;
-    let sqDepth = 0;
-    for (let i = 0; i < inner.length - 1; i++) {
-      const c = inner[i];
-      if (c === '{') bDepth++;
-      else if (c === '}' && bDepth > 0) bDepth--;
-      else if (c === '[') sqDepth++;
-      else if (c === ']' && sqDepth > 0) sqDepth--;
-      else if (bDepth === 0 && sqDepth === 0 && c === ':' && inner[i + 1] === ':') {
-        splitPos = i;
-        break;
-      }
-    }
-
-    const answer = (splitPos >= 0 ? inner.slice(0, splitPos) : inner).trim();
-    const hint = (splitPos >= 0 ? inner.slice(splitPos + 2) : '').trim();
-
-    matches.push({
-      start,
-      end,
-      index: clozeNum,
-      answer,
-      hint,
-    });
-    openRegex.lastIndex = end;
-  }
-
-  return matches;
-}
-
-/**
- * Expands Anki cloze deletions (`{{cN::answer::optional_hint}}` AND `[cN::answer::optional_hint]`)
- * in an iterative loop so nested clozes and multi-colon clozes resolve cleanly:
- * - Active cloze `N` on Front: `[hint]` if `hint.trim()` non-empty, else `[...]`.
- * - Active cloze `N` on Back: reveals `answer` bolded/highlighted (`[[cloze-reveal:...]]`).
- * - All other clozes `M !== N`: replaced with plain `answer` on BOTH Front and Back
- *   with zero brackets left behind.
- */
-function renderClozeForIndex(
-  text: string,
-  targetIndex: number,
-  mode: 'front' | 'back'
-): string {
-  let current = text;
-
-  const formatMatch = (m: InnermostClozeMatch): string => {
-    if (m.index !== targetIndex) {
-      return m.answer;
-    }
-    if (mode === 'front') {
-      const cleanHint = m.hint.replace(/\]\]/g, ']').trim();
-      return cleanHint ? `[[cloze-blank:${cleanHint}]]` : '[[cloze-blank:...]]';
-    }
-    const answerTrimmed = m.answer.trim();
-    if (!answerTrimmed) return '';
-    const audioTokens = answerTrimmed.match(/\[\[audio:[a-zA-Z0-9_-]+(?:\|[^\]]*)?\]\]/g) || [];
-    const textOnly = answerTrimmed
-      .replace(/\[\[audio:[a-zA-Z0-9_-]+(?:\|[^\]]*)?\]\]/g, '')
-      .trim();
-    const parts: string[] = [];
-    if (textOnly) {
-      parts.push(`[[cloze-reveal:${textOnly}]]`);
-    }
-    if (audioTokens.length > 0) {
-      parts.push(audioTokens.join(' '));
-    }
-    return parts.join(' ');
-  };
-
-  // Run iteratively (max 16 passes) to unwind arbitrarily nested clozes cleanly
-  for (let pass = 0; pass < 16; pass++) {
-    if (!/(?:\{\{|\[)c\d+::/i.test(current)) break;
-    const matches = findInnermostClozeMatches(current);
-    if (matches.length === 0) {
-      // Final regex fallbacks for any remaining malformed curly or bracket cloze tags
-      let next = current.replace(
-        /\{\{c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/gi,
-        (_, numStr, ans, hint) => {
-          const idx = parseInt(String(numStr), 10);
-          return formatMatch({
-            start: 0,
-            end: 0,
-            index: idx,
-            answer: String(ans || '').trim(),
-            hint: String(hint || '').trim(),
-          });
-        }
-      );
-      next = next.replace(
-        /\[c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\]/gi,
-        (_, numStr, ans, hint) => {
-          const idx = parseInt(String(numStr), 10);
-          return formatMatch({
-            start: 0,
-            end: 0,
-            index: idx,
-            answer: String(ans || '').trim(),
-            hint: String(hint || '').trim(),
-          });
-        }
-      );
-      if (next === current) break;
-      current = next;
-      continue;
-    }
-
-    let rebuilt = '';
-    let lastPos = 0;
-    for (const m of matches) {
-      rebuilt += current.slice(lastPos, m.start);
-      rebuilt += formatMatch(m);
-      lastPos = m.end;
-    }
-    rebuilt += current.slice(lastPos);
-    if (rebuilt === current) break;
-    current = rebuilt;
-  }
-
-  // Strip redundant bold wrappers directly enclosing a cloze token (e.g. **[[cloze-blank:...]]**)
-  return current
-    .replace(/\*\*(\[\[(?:cloze-blank|cloze-reveal):[\s\S]*?\]\])\*\*/g, '$1')
-    .replace(/(?<!\*)\*(\[\[(?:cloze-blank|cloze-reveal):[\s\S]*?\]\])\*(?!\*)/g, '$1');
 }
 
 interface ParsedAnkiDecksMap {

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, Square, Trash2, Volume2, AlertCircle } from 'lucide-react';
+import { ensureNativeAudioPermission } from '../utils/nativeBridge';
 
 interface FeynmanVoiceRecorderProps {
   onTranscriptChunk: (text: string) => void;
@@ -151,6 +152,15 @@ export const FeynmanVoiceRecorder: React.FC<FeynmanVoiceRecorderProps> = ({
     }
 
     try {
+      const nativeGranted = await ensureNativeAudioPermission();
+      if (!nativeGranted) {
+        const msg =
+          'Microphone permission was denied. Allow microphone access in browser/app settings to record.';
+        setErrorMsg(msg);
+        onStatusMessage?.(msg);
+        stopRecording();
+        return;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       mediaStreamRef.current = stream;
       audioChunksRef.current = [];

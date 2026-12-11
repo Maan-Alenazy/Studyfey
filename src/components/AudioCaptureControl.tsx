@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, Square, Upload } from 'lucide-react';
 import {
+  ensureNativeAudioPermission,
   isAndroidNativeBridgeAvailable,
   openNativeFilePicker,
 } from '../utils/nativeBridge';
@@ -120,6 +121,7 @@ export const AudioCaptureControl: React.FC<AudioCaptureControlProps> = ({
         if (!shouldRetry || i === constraintAttempts.length - 1) {
           throw err;
         }
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
       }
     }
     throw lastError ?? new Error('Unable to access microphone.');
@@ -152,6 +154,13 @@ export const AudioCaptureControl: React.FC<AudioCaptureControlProps> = ({
     setErrorMsg(null);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setErrorMsg('Microphone recording is not supported on this device. Use Attach Audio instead.');
+      return;
+    }
+    const nativeGranted = await ensureNativeAudioPermission();
+    if (!nativeGranted) {
+      setErrorMsg(
+        'Microphone permission was denied. Enable Microphone access for StudyFey in Android Settings, or tap Attach Audio.'
+      );
       return;
     }
     try {

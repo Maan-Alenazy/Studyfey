@@ -107,6 +107,12 @@ import {
   convertSelectionToBullets,
   createClozeCardFromSelection,
 } from '../utils/cloze';
+import {
+  extractFirstH1Heading,
+  isDefaultNoteTitle,
+  isEmptyDefaultUntitledNote,
+  syncNoteH1TitlesAndDeduplicateEmpty,
+} from '../utils/noteTitleSync';
 
 function splitNoteIntoPages(content: string): string[] {
   const trimmed = content.trim();
@@ -143,37 +149,6 @@ function splitNoteIntoPages(content: string): string[] {
   }
 
   return [content];
-}
-
-function isDefaultNoteTitle(title: string): boolean {
-  const normalized = (title || '').trim().replace(/\s+/g, ' ').toLowerCase();
-  return normalized === '' || normalized === 'untitled note' || normalized === 'untitled';
-}
-
-function extractFirstH1Heading(markdown: string): string | null {
-  if (!markdown) return null;
-  const cleaned = markdown.replace(/^\uFEFF/, '');
-  const lines = cleaned.split(/\r?\n/);
-  let inFence = false;
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    const match = rawLine.match(/^\s*#\s+(.+?)\s*#*$/);
-    if (match && match[1]) {
-      const heading = match[1]
-        .replace(/^\*\*(.+)\*\*$/, '$1')
-        .replace(/^__(.+)__$/, '$1')
-        .trim();
-      if (heading && !isDefaultNoteTitle(heading)) {
-        return heading;
-      }
-    }
-  }
-  return null;
 }
 
 interface FilesWorkspaceProps {
@@ -243,6 +218,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const [noteContent, setNoteContent] = useState('');
   const isTitleAutoSyncEnabledRef = useRef<boolean>(false);
   const pendingPersistRef = useRef<(() => void) | null>(null);
+  const isCreatingNoteLockRef = useRef<boolean>(false);
   const [paperType, setPaperType] = useState<NotePaperType>('grid');
   const [canvasMode, setCanvasMode] = useState<NoteCanvasMode>('infinite');
   const [pageCount, setPageCount] = useState<number>(1);
@@ -540,31 +516,14 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     onJumpHandled?.();
   }, [jumpSourceRef, notes]);
 
-  // Load folders & notes from IndexedDB
+  // Load folders & notes from IndexedDB (with immediate # H1 sync + empty Untitled Note deduplication)
   const refreshData = async () => {
     try {
-      const fList = await db.folders.toArray();
-      const rawNotes = await db.notes.toArray();
-
-      // Immediately sync any default-titled note whose content starts with a real `# H1` heading
-      const notesToPersist: NoteType[] = [];
-      const nList = rawNotes.map((n) => {
-        if (isDefaultNoteTitle(n.title)) {
-          const derived = extractFirstH1Heading(n.content);
-          if (derived) {
-            const updated: NoteType = { ...n, title: derived, updatedAt: Date.now() };
-            notesToPersist.push(updated);
-            return updated;
-          }
-        }
-        return n;
-      });
-
-      if (notesToPersist.length > 0) {
-        void db.notes.bulkPut(notesToPersist).catch((err) => {
-          console.warn('Failed to persist auto-synced H1 note titles:', err);
-        });
-      }
+      const [fList, synced] = await Promise.all([
+        db.folders.toArray(),
+        syncNoteH1TitlesAndDeduplicateEmpty(),
+      ]);
+      const nList = synced.notes;
 
       setFolders(fList);
       setNotes(nList);
@@ -587,6 +546,8 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           if (isDefaultNoteTitle(noteTitle) && !isDefaultNoteTitle(refreshed.title)) {
             setNoteTitle(refreshed.title);
           }
+        } else if (nList.length > 0) {
+          selectNote(nList[0]);
         }
       }
     } catch (err) {
@@ -796,29 +757,65 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
 
   // Create new note from modal configuration (with optional template structure)
   const handleCreateNoteFromModal = async (config: NewNoteConfig) => {
-    const now = Date.now();
-    const newNote: NoteType = {
-      id: `note-${now}`,
-      folderId: selectedFolderId,
-      title: config.title,
-      content:
-        config.content !== undefined
-          ? config.content
-          : `# ${config.title}\n\nWrite your thoughts, formulas ($E=mc^2$), and summaries here...`,
-      paperType: config.paperType,
-      canvasMode: config.canvasMode,
-      pageCount: config.canvasMode === 'paged' ? config.pageCount : 1,
-      pageSize: config.pageSize,
-      pageBackground: config.pageBackground,
-      templateId: config.templateId,
-      tags: config.templateId ? ['Template'] : [],
-      createdAt: now,
-      updatedAt: now,
-    };
-    await db.notes.add(newNote);
-    await refreshData();
-    selectNote(newNote);
-    setEditorMode(config.openInMode);
+    if (isCreatingNoteLockRef.current) return;
+    isCreatingNoteLockRef.current = true;
+    try {
+      // Avoid creating duplicate empty "Untitled Note" entries if an untouched empty one already exists here
+      if (isDefaultNoteTitle(config.title) && !config.templateId && config.content === undefined) {
+        const existingInFolder = (await db.notes.toArray()).filter(
+          (n) => (n.folderId ?? null) === (selectedFolderId ?? null)
+        );
+        for (const candidate of existingInFolder) {
+          if (await isEmptyDefaultUntitledNote(candidate)) {
+            const updatedReusable: NoteType = {
+              ...candidate,
+              paperType: config.paperType,
+              canvasMode: config.canvasMode,
+              pageCount: config.canvasMode === 'paged' ? config.pageCount : 1,
+              pageSize: config.pageSize,
+              pageBackground: config.pageBackground,
+              updatedAt: Date.now(),
+            };
+            await db.notes.put(updatedReusable);
+            await refreshData();
+            selectNote(updatedReusable);
+            setEditorMode(config.openInMode);
+            return;
+          }
+        }
+      }
+
+      const now = Date.now();
+      const derivedFromContent =
+        config.content !== undefined && isDefaultNoteTitle(config.title)
+          ? extractFirstH1Heading(config.content)
+          : null;
+      const resolvedTitle = derivedFromContent || config.title;
+      const newNote: NoteType = {
+        id: `note-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        folderId: selectedFolderId,
+        title: resolvedTitle,
+        content:
+          config.content !== undefined
+            ? config.content
+            : `# ${resolvedTitle}\n\nWrite your thoughts, formulas ($E=mc^2$), and summaries here...`,
+        paperType: config.paperType,
+        canvasMode: config.canvasMode,
+        pageCount: config.canvasMode === 'paged' ? config.pageCount : 1,
+        pageSize: config.pageSize,
+        pageBackground: config.pageBackground,
+        templateId: config.templateId,
+        tags: config.templateId ? ['Template'] : [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await db.notes.add(newNote);
+      await refreshData();
+      selectNote(newNote);
+      setEditorMode(config.openInMode);
+    } finally {
+      isCreatingNoteLockRef.current = false;
+    }
   };
 
   // Delete note

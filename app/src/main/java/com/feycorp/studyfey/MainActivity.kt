@@ -145,9 +145,22 @@ class MainActivity : ComponentActivity() {
     ) { isGranted ->
         val req = pendingPermissionRequest
         pendingPermissionRequest = null
+        val payload = JSONObject().put("granted", isGranted).toString()
+        runOnUiThread {
+            if (::webView.isInitialized) {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('studyfey-audio-permission', { detail: $payload }));",
+                    null
+                )
+            }
+        }
         if (req != null) {
             if (isGranted) {
-                grantWebAudioPermission(req)
+                if (::webView.isInitialized) {
+                    webView.postDelayed({ grantWebAudioPermission(req) }, 120L)
+                } else {
+                    grantWebAudioPermission(req)
+                }
             } else {
                 runOnUiThread {
                     try {
@@ -1744,6 +1757,29 @@ class MainActivity : ComponentActivity() {
                 launchExternalBrowser(uri)
             }
             return true
+        }
+
+        @JavascriptInterface
+        fun hasAudioPermission(): Boolean {
+            return ContextCompat.checkSelfPermission(
+                this@MainActivity,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        @JavascriptInterface
+        fun requestAudioPermission(): Boolean {
+            if (hasAudioPermission()) {
+                return true
+            }
+            runOnUiThread {
+                try {
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } catch (_: Exception) {
+                    // ignore launch failure
+                }
+            }
+            return false
         }
 
         @JavascriptInterface

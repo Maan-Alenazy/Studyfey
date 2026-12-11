@@ -1,4 +1,5 @@
 import type { NoteAttachment } from '../types';
+import { ensureNativeAudioPermission } from './nativeBridge';
 
 export interface ActiveWorkspaceRecording {
   stop: () => Promise<{ blob: Blob; mimeType: string; durationMs: number; usedMic: boolean }>;
@@ -260,8 +261,11 @@ export async function startWorkspaceRecording(
   let micActive = false;
   if (includeMic && typeof navigator.mediaDevices?.getUserMedia === 'function') {
     try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      micActive = micStream.getAudioTracks().length > 0;
+      const nativeGranted = await ensureNativeAudioPermission();
+      if (nativeGranted) {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        micActive = micStream.getAudioTracks().length > 0;
+      }
     } catch (err) {
       console.warn('Optional microphone capture unavailable or denied:', err);
     }

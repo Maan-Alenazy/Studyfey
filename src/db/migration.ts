@@ -3,6 +3,7 @@ import { seedDatabaseIfEmpty } from './seed';
 import { DEFAULT_FEYNMAN_AI_PREFS, loadFeynmanAiPreferences, saveFeynmanAiPreferences } from '../utils/feynmanAi';
 import { loadNoteDefaults, saveNoteDefaults } from '../utils/noteDefaults';
 import { isAndroidNativeBridgeAvailable, saveBlobToDevice } from '../utils/nativeBridge';
+import { syncNoteH1TitlesAndDeduplicateEmpty } from '../utils/noteTitleSync';
 import type { Book, FeynmanSession, Flashcard, MindNode, Note, Task } from '../types';
 
 export const APP_SCHEMA_VERSION = 4;
@@ -289,6 +290,11 @@ export async function runStartupMigration(): Promise<StartupMigrationReport> {
   }
 
   await seedDatabaseIfEmpty();
+  try {
+    await syncNoteH1TitlesAndDeduplicateEmpty();
+  } catch (syncErr) {
+    console.warn('Startup H1 title sync / deduplication warning:', syncErr);
+  }
   try {
     const { seedBuiltInTemplatesIfNeeded } = await import('./mediaAndTemplatesDb');
     await seedBuiltInTemplatesIfNeeded();

@@ -31,6 +31,8 @@ interface StudyFeyAndroidBridgeApi {
   readAutoBackupFile?(fileName: string): string;
   fetchUrlNative?(urlString: string, asBase64: boolean): string;
   openExternalUrl?(urlString: string): boolean;
+  hasAudioPermission?(): boolean;
+  requestAudioPermission?(): boolean;
   hasNotificationPermission?(): boolean;
   requestNotificationPermission?(): boolean;
   scheduleFsrsReminder?(
@@ -405,5 +407,70 @@ export async function nativeFetchUrlBlob(url: string): Promise<{
     finalUrl: response.url || url,
   };
 }
+
+/**
+ * Ensures Android runtime RECORD_AUDIO permission is granted BEFORE WebView calls getUserMedia().
+ * Prevents Samsung One UI / Android WebView from cancelling PermissionRequest or throwing
+ * NotReadableError while the Activity pauses/resumes for the system permission dialog.
+ */
+export async function ensureNativeAudioPermission(): Promise<boolean> {
+  if (
+    !isAndroidNativeBridgeAvailable() ||
+    !window.StudyFeyAndroid ||
+    typeof window.StudyFeyAndroid.hasAudioPermission !== 'function' ||
+    typeof window.StudyFeyAndroid.requestAudioPermission !== 'function'
+  ) {
+    return true;
+  }
+
+  try {
+    if (window.StudyFeyAndroid.hasAudioPermission()) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+
+  const granted = await new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      window.removeEventListener('studyfey-audio-permission', onResult);
+      resolve(ok);
+    };
+
+    const timeoutId = window.setTimeout(() => {
+      try {
+        finish(Boolean(window.StudyFeyAndroid?.hasAudioPermission?.()));
+      } catch {
+        finish(false);
+      }
+    }, 30_000);
+
+    const onResult = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ granted?: boolean }>).detail;
+      finish(Boolean(detail?.granted));
+    };
+
+    window.addEventListener('studyfey-audio-permission', onResult);
+    try {
+      const alreadyGranted = window.StudyFeyAndroid!.requestAudioPermission!();
+      if (alreadyGranted) {
+        finish(true);
+      }
+    } catch {
+      finish(false);
+    }
+  });
+
+  if (granted) {
+    // Allow Android Activity window focus & audio pipeline to settle after permission dialog closes
+    await new Promise((resolve) => window.setTimeout(resolve, 150));
+  }
+  return granted;
+}
+
 
 
