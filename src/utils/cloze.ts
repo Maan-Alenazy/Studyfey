@@ -9,20 +9,20 @@ export interface ClozeCardDraft {
   targetTerm: string;
 }
 
-const CLOZE_REGEX = /\{\{c\d+::([^:}]+)(?:::([^}]+))?\}\}/gi;
+const CLOZE_REGEX = /(?:\{\{|\[\[|\[)c\d+::([^:}\]]+)(?:::([^}\]]+))?(?:\}\}|\]\]|\])/gi;
 
 export function hasClozeSyntax(text: string): boolean {
   if (!text) return false;
-  return /\{\{c\d+::.+?\}\}/i.test(text);
+  return /(?:\{\{|\[\[|\[)\s*c\d+\s*::.+?(?:\}\}|\]\]|\])/i.test(text);
 }
 
 /**
- * Renders the front of a cloze card by masking {{c1::answer}} as [ ... ] or [ hint ].
+ * Renders the front of a cloze card by masking {{c1::answer}} / [c1::answer] as [ ... ] or [ hint ].
  */
 export function renderClozeFront(text: string): string {
   return text.replace(CLOZE_REGEX, (_match, _answer: string, hint?: string) => {
-    const label = hint?.trim() ? hint.trim() : '•••';
-    return `**[ ${label} ]**`;
+    const label = hint?.trim() ? hint.trim() : '...';
+    return `**[${label}]**`;
   });
 }
 
@@ -36,7 +36,7 @@ export function renderClozeBack(text: string): string {
 }
 
 /**
- * Extracts all answers inside {{c1::...}} tags.
+ * Extracts all answers inside {{c1::...}} / [c1::...] tags.
  */
 export function extractClozeAnswers(text: string): string[] {
   const answers: string[] = [];

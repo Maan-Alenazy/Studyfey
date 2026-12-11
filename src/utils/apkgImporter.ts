@@ -12,8 +12,12 @@ import { guessMediaMimeType, saveMediaBlob } from './mediaStore';
 import { createInitialFsrsState } from './fsrs';
 import {
   getUniqueClozeIndices,
+  isAnkiImageOcclusionHashText,
+  normalizeMalformedClozeSyntax,
   renderClozeForIndex,
   stripAnkiFlagLines,
+  stripImageOcclusionNoiseLines,
+  unwrapAllClozesBalanced,
 } from './ankiCloze';
 
 let sqlJsPromise: Promise<SqlJsStatic> | null = null;
@@ -282,7 +286,8 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
   text = text.replace(/\[\[audio:[a-zA-Z0-9_-]+(?:\|[^\]]*)?\]\]/g, (m) => stash(m));
 
   // Protect & normalize Anki MathJax / LaTeX blocks (single- or double-escaped) BEFORE HTML tag stripping
-  text = text.replace(/(?:\\\\|\\)\[([\s\S]*?)(?:\\\\|\\)\]/g, (_, expr) =>
+  // Guard `\[` so escaped single-bracket clozes like `\[c1::answer\]` are NOT misclassified as display math
+  text = text.replace(/(?:\\\\|\\)\[(?!\s*c\d+\s*::)([\s\S]*?)(?:\\\\|\\)\]/gi, (_, expr) =>
     stash(cleanMathExpression(expr, true))
   );
   text = text.replace(/(?:\\\\|\\)\(([\s\S]*?)(?:\\\\|\\)\)/g, (_, expr) =>
@@ -299,6 +304,12 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
   );
   text = text.replace(/\$\$([\s\S]*?)\$\$/g, (_, expr) => stash(cleanMathExpression(expr, true)));
   text = text.replace(/(?<!\\)\$([^$\n]+?)\$/g, (_, expr) => stash(cleanMathExpression(expr, false)));
+
+  // Unwrap inline HTML tags sitting directly on cloze openers like `[<b>c1::</b>answer]`
+  text = text.replace(
+    /(\{\{|\[\[|\[|\{)\s*<(?:b|strong|i|em|span|font)\b[^>]*>\s*(c\d+\s*::)\s*<\/(?:b|strong|i|em|span|font)>/gi,
+    '$1$2'
+  );
 
   // Strip <img> tags (handled separately via media extraction)
   text = text
@@ -337,11 +348,13 @@ function sanitizeAnkiFieldToMarkdown(rawHtml: string): string {
   text = decodeHtmlEntities(text, false);
   text = text.replace(/@@SFTOK_(\d+)@@/g, (_, idxStr) => protectedTokens[Number(idxStr)] ?? '');
 
-  const normalized = text
-    .replace(/\u00a0/g, ' ')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  const normalized = normalizeMalformedClozeSyntax(
+    text
+      .replace(/\u00a0/g, ' ')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+  );
 
   return stripAnkiFlagLines(normalized);
 }
@@ -519,6 +532,11 @@ const INTERNAL_FLAG_FIELD_EXACT_NAMES = new Set([
   'masks',
   'original mask',
   'header mask',
+  'question mask',
+  'answer mask',
+  'occlusion',
+  'unique id',
+  'io id',
   'image occlusion',
 ]);
 
@@ -808,6 +826,9 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       }
 
       const candidateFields: ProcessedField[] = [];
+      let sawImageOcclusionHashField = false;
+      const isImageOcclusionModel = Boolean(modelMeta?.name && /image\s*occlusion/i.test(modelMeta.name));
+
       for (let fIdx = 0; fIdx < rawFields.length; fIdx++) {
         const rawFieldHtml = rawFields[fIdx] || '';
         const fieldName = fieldNames[fIdx] || '';
@@ -822,8 +843,26 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
           rawFieldHtml,
           resolveAndStoreAnkiAudio
         );
-        const markdown = sanitizeAnkiFieldToMarkdown(withAudioTokens);
+        const rawMarkdown = sanitizeAnkiFieldToMarkdown(withAudioTokens);
 
+        // Detect & strip Anki Image Occlusion hash-only text (`/^[a-f0-9]{32}\s+c\d+/i`)
+        // and built-in `image-occlusion:rect:...` coordinate metadata
+        if (isAnkiImageOcclusionHashText(rawMarkdown)) {
+          sawImageOcclusionHashField = true;
+          // Preserve non-SVG raster images if this field also embedded a diagram, otherwise skip
+          const nonSvgImgs = imgRefs.filter((src) => !/\.svg(?:$|\?)/i.test(src));
+          if (nonSvgImgs.length === 0) continue;
+          candidateFields.push({
+            originalIndex: fIdx,
+            name: fieldName,
+            rawHtml: rawFieldHtml,
+            imgRefs: nonSvgImgs,
+            markdown: '',
+          });
+          continue;
+        }
+
+        const markdown = stripImageOcclusionNoiseLines(rawMarkdown);
         if (!markdown && imgRefs.length === 0) continue;
 
         candidateFields.push({
@@ -837,11 +876,23 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
 
       if (candidateFields.length === 0) continue;
 
+      // Skip hash-only Anki Image Occlusion notes that have no real text content or only SVG masks
+      const hasAnyReadableText = candidateFields.some((f) => f.markdown.trim().length > 0);
+      const nonSvgRasterRefs = candidateFields
+        .flatMap((f) => f.imgRefs)
+        .filter((src) => !/\.svg(?:$|\?)/i.test(src));
+      if ((sawImageOcclusionHashField || isImageOcclusionModel) && !hasAnyReadableText) {
+        // Pure MD5 hash-only / mask-only Image Occlusion note with no text -> skip so it never clutters the queue
+        if (nonSvgRasterRefs.length === 0) continue;
+        // Even if a raster image exists without any label/answer text, skip hash-only IO stubs
+        if (sawImageOcclusionHashField) continue;
+      }
+
       const did = noteToDid.get(nid);
       const ankiDeckName = did ? deckNameByDid[did] || '' : '';
       const targetDeck = getOrCreateDeck(ankiDeckName);
 
-      // Check if any field contains Anki Cloze deletions (`{{cN::...}}` or `[cN::...]`)
+      // Check if any field contains Anki Cloze deletions (`{{cN::...}}`, `[[cN::...]]`, `[cN::...]`)
       const clozeFieldIdx = candidateFields.findIndex(
         (f) => getUniqueClozeIndices(f.markdown).length > 0
       );
@@ -884,25 +935,33 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
           .filter((t) => t.length > 0)
           .join('\n\n')
           .trim();
-        const extraMarkdown = stripAnkiFlagLines(
-          [
-            rawExtraMarkdown ? renderClozeForIndex(rawExtraMarkdown, -1, 'back') : '',
-            extraBackImagesMd,
-          ]
-            .filter(Boolean)
-            .join('\n\n')
+        const extraMarkdown = unwrapAllClozesBalanced(
+          stripAnkiFlagLines(
+            [
+              rawExtraMarkdown ? renderClozeForIndex(rawExtraMarkdown, -1, 'back') : '',
+              extraBackImagesMd,
+            ]
+              .filter(Boolean)
+              .join('\n\n')
+          )
         );
 
         for (const clozeNum of clozeNumbers) {
-          const frontBase = stripAnkiFlagLines(
-            renderClozeForIndex(mainField.markdown, clozeNum, 'front').trim()
+          const frontBase = unwrapAllClozesBalanced(
+            stripAnkiFlagLines(
+              renderClozeForIndex(mainField.markdown, clozeNum, 'front').trim()
+            )
           );
           const frontText = [frontBase, extraFrontImagesMd].filter(Boolean).join('\n\n').trim();
-          const revealedText = stripAnkiFlagLines(
-            renderClozeForIndex(mainField.markdown, clozeNum, 'back').trim()
+          const revealedText = unwrapAllClozesBalanced(
+            stripAnkiFlagLines(
+              renderClozeForIndex(mainField.markdown, clozeNum, 'back').trim()
+            )
           );
-          const backText = stripAnkiFlagLines(
-            extraMarkdown ? `${revealedText}\n\n---\n${extraMarkdown}` : revealedText
+          const backText = unwrapAllClozesBalanced(
+            stripAnkiFlagLines(
+              extraMarkdown ? `${revealedText}\n\n---\n${extraMarkdown}` : revealedText
+            )
           );
 
           if (!frontText && !frontImageId && !backText && !backImageId) {
@@ -945,20 +1004,24 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
       const extraFrontImagesMd = await resolveAdditionalInlineImages(frontField.imgRefs);
       const extraBackImagesMd = await resolveAdditionalInlineImages(backImgRefs);
 
-      const frontText = stripAnkiFlagLines(
-        [frontField.markdown, extraFrontImagesMd].filter(Boolean).join('\n\n')
+      const frontText = unwrapAllClozesBalanced(
+        stripAnkiFlagLines(
+          [frontField.markdown, extraFrontImagesMd].filter(Boolean).join('\n\n')
+        )
       );
-      const backText = stripAnkiFlagLines(
-        [
-          backFields
-            .map((f) => f.markdown)
-            .filter((t) => t.length > 0)
+      const backText = unwrapAllClozesBalanced(
+        stripAnkiFlagLines(
+          [
+            backFields
+              .map((f) => f.markdown)
+              .filter((t) => t.length > 0)
+              .join('\n\n')
+              .trim(),
+            extraBackImagesMd,
+          ]
+            .filter(Boolean)
             .join('\n\n')
-            .trim(),
-          extraBackImagesMd,
-        ]
-          .filter(Boolean)
-          .join('\n\n')
+        )
       );
 
       if (!frontText && !frontImageId && !backText && !backImageId) {

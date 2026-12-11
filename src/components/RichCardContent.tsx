@@ -16,9 +16,11 @@ import { getFlashcardMediaBlob } from '../db/flashcardMediaDb';
 import {
   decodeAnkiHtmlEntities,
   getUniqueClozeIndices,
+  isAnkiImageOcclusionHashText,
   normalizeMathJaxDelimiters,
   renderClozeForIndex,
   stripAnkiFlagLines,
+  stripImageOcclusionNoiseLines,
   unwrapAllClozesBalanced,
 } from '../utils/ankiCloze';
 
@@ -319,25 +321,43 @@ function buildRichCardPieces(
 ): ParsedRichPiece[] {
   if (!rawContent) return [];
 
-  // Stage 0: Strip trailing Anki metadata flag lines (`c1=1, c2=0`, `0, 1`) and
-  // cleanly expand or unwrap any raw `{{cN::...}}` / `[cN::...]` cloze tags using
-  // balanced bracket parsing so ZERO `[c2::` or stray `]` ever render.
-  let cleanedRaw = stripAnkiFlagLines(rawContent);
+  // Stage 0: Decode bracket/HTML entities first, strip trailing Anki metadata flag lines
+  // and Image Occlusion MD5 hash strings, then expand or unwrap ALL `{{cN::...}}` /
+  // `[[cN::...]]` / `[cN::...]` cloze tags so ZERO `[c2::` or stray `]` ever render.
+  let cleanedRaw = stripAnkiFlagLines(decodeAnkiHtmlEntities(rawContent, false));
+  if (!cleanedRaw) return [];
+
+  if (isAnkiImageOcclusionHashText(cleanedRaw)) {
+    return [
+      {
+        kind: 'html',
+        html: '<p class="my-1 text-xs italic text-oled-muted">Image Occlusion Diagram</p>',
+      },
+    ];
+  }
+  cleanedRaw = stripImageOcclusionNoiseLines(cleanedRaw);
   if (!cleanedRaw) return [];
 
   const rawClozeIndices = getUniqueClozeIndices(cleanedRaw);
   if (rawClozeIndices.length > 0) {
-    if (side === 'front' && !cleanedRaw.includes('[[cloze-blank:')) {
+    const alreadyHasBlank =
+      cleanedRaw.includes('[[cloze-blank:') || /\[\.\.\.\]/.test(cleanedRaw);
+    const alreadyHasReveal = cleanedRaw.includes('[[cloze-reveal:');
+
+    if (side === 'front' && !alreadyHasBlank) {
       cleanedRaw = renderClozeForIndex(cleanedRaw, rawClozeIndices[0], 'front');
-    } else if (side === 'back' && !cleanedRaw.includes('[[cloze-reveal:')) {
+    } else if (side === 'back' && !alreadyHasReveal) {
       cleanedRaw = renderClozeForIndex(cleanedRaw, rawClozeIndices[0], 'back');
     } else {
       cleanedRaw = unwrapAllClozesBalanced(cleanedRaw);
     }
   }
 
-  // Stage 1: Decode entities & convert Anki MathJax delimiters \(...\) / \[...\] (single- or double-escaped)
-  let working = normalizeMathJaxDelimiters(decodeAnkiHtmlEntities(cleanedRaw, false));
+  // Final guarantee: zero raw `[cN::` or `{{cN::` wrappers survive into Markdown/KaTeX
+  cleanedRaw = unwrapAllClozesBalanced(cleanedRaw);
+
+  // Stage 1: Convert Anki MathJax delimiters \(...\) / \[...\] (single- or double-escaped)
+  let working = normalizeMathJaxDelimiters(cleanedRaw);
 
   // Stage 2: Stash math blocks ($$...$$ and $...$) BEFORE Markdown & HTML sanitization
   const mathPlaceholders: Array<{ expr: string; displayMode: boolean }> = [];

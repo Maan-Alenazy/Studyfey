@@ -1,12 +1,15 @@
 /**
- * Shared offline Anki Cloze, MathJax delimiter normalization, and flag-line
- * cleanup utilities used by both `apkgImporter.ts` and `RichCardContent.tsx`.
+ * Shared offline Anki Cloze, MathJax delimiter normalization, Image Occlusion hash
+ * filtering, and flag-line cleanup utilities used by `apkgImporter.ts` and `RichCardContent.tsx`.
  *
  * Supports:
- * - Both double-curly `{{cN::answer::hint}}` and single-bracket `[cN::answer::hint]` clozes
+ * - Double-curly `{{cN::answer::hint}}`, double-bracket `[[cN::answer::hint]]`,
+ *   single-bracket `[cN::answer::hint]`, and single-curly `{cN::answer::hint}` clozes
+ * - Escaped/bold-wrapped cloze tags (`\[cN::...\]`, `[**cN::**...]`)
  * - Balanced nested `{...}` and `[...]` inside answers (e.g. `k[A]^m[B]^n`, `\frac{1}{x^2}`)
  * - Clozes inside or outside MathJax `\(...\)`, `\[...\]`, `$...$`, `$$...$$`
  * - Stripping trailing Anki internal flag lines (`c1=1, c2=0`, `0, 1`)
+ * - Detecting / stripping Anki Image Occlusion MD5 hash cards (`/^[a-f0-9]{32}\s+c\d+/i`)
  */
 
 export interface InnermostClozeMatch {
@@ -21,6 +24,11 @@ export function decodeAnkiHtmlEntities(input: string, forMath = false): string {
   if (!input) return '';
   let out = input
     .replace(/&nbsp;|&#160;|&#x0*a0;/gi, ' ')
+    .replace(/&lbrack;|&lsqb;|&#91;|&#x0*5b;/gi, '[')
+    .replace(/&rbrack;|&rsqb;|&#93;|&#x0*5d;/gi, ']')
+    .replace(/&lbrace;|&lcub;|&#123;|&#x0*7b;/gi, '{')
+    .replace(/&rbrace;|&rcub;|&#125;|&#x0*7d;/gi, '}')
+    .replace(/&colon;|&#58;|&#x0*3a;/gi, ':')
     .replace(/&times;|&#215;|&#x0*d7;/gi, forMath ? '\\times ' : '×')
     .replace(/&divide;|&#247;|&#x0*f7;/gi, forMath ? '\\div ' : '÷')
     .replace(/&plusmn;|&#177;|&#x0*b1;/gi, forMath ? '\\pm ' : '±')
@@ -63,8 +71,34 @@ export function decodeAnkiHtmlEntities(input: string, forMath = false): string {
 }
 
 /**
+ * Normalizes escaped or Markdown-bold-corrupted Anki cloze prefixes before parsing:
+ * - `\[c1::answer\]` -> `[c1::answer]` (prevents MathJax `\[...\]` from swallowing clozes)
+ * - `[**c1::**answer]` or `**[c1::**answer]` -> `[c1::answer]`
+ */
+export function normalizeMalformedClozeSyntax(input: string): string {
+  if (!input) return '';
+  let out = input;
+
+  // Unescape Markdown-escaped single-bracket clozes `\[c1::...\]`
+  out = out.replace(/\\\[(\s*c\d+\s*::[\s\S]*?)\\\]/gi, '[$1]');
+  out = out.replace(/\\\[(\s*c\d+\s*::)/gi, '[$1');
+
+  // Unwrap accidental Markdown bold/italic markers wrapped around the `cN::` prefix itself
+  out = out.replace(
+    /(\{\{|\[\[|\[|\{)\s*\*{1,2}\s*(c\d+\s*::)\s*\*{1,2}/gi,
+    '$1$2'
+  );
+  out = out.replace(
+    /\*{1,2}(\{\{|\[\[|\[|\{)\s*(c\d+\s*::)\s*\*{1,2}/gi,
+    '$1$2'
+  );
+
+  return out;
+}
+
+/**
  * Normalizes Anki MathJax / LaTeX delimiters into KaTeX `$ ... $` and `$$ ... $$`:
- * - `\[ ... \]` and double-escaped `\\[ ... \\]` -> `$$ ... $$`
+ * - `\[ ... \]` and double-escaped `\\[ ... \\]` -> `$$ ... $$` (never swallows `\[cN::...\]`)
  * - `\( ... \)` and double-escaped `\\( ... \\)` -> `$ ... $`
  * - `[$$]...[/$$]`, `[$]...[/$]`, `[latex]...[/latex]` -> `$$...$$` / `$...$`
  */
@@ -97,11 +131,71 @@ export function normalizeMathJaxDelimiters(input: string): string {
   };
 
   return input
-    .replace(/(?:\\\\|\\)\[([\s\S]*?)(?:\\\\|\\)\]/g, (_, expr) => formatBlock(expr))
+    .replace(/(?:\\\\|\\)\[(?!\s*c\d+\s*::)([\s\S]*?)(?:\\\\|\\)\]/gi, (_, expr) =>
+      formatBlock(expr)
+    )
     .replace(/(?:\\\\|\\)\(([\s\S]*?)(?:\\\\|\\)\)/g, (_, expr) => formatInline(expr))
     .replace(/\[\$\$\]([\s\S]*?)\[\/\$\$\]/gi, (_, expr) => formatBlock(expr))
     .replace(/\[\$\]([\s\S]*?)\[\/\$\]/gi, (_, expr) => formatInline(expr))
     .replace(/\[latex\]([\s\S]*?)\[\/latex\]/gi, (_, expr) => formatInline(expr));
+}
+
+/**
+ * Returns true if the text is an Anki Image Occlusion hash-only or occlusion-mask
+ * coordinate string that carries no human-readable study text:
+ * - `/^[a-f0-9]{32}\s+c\d+/i` (e.g. `a1b2c3d4e5f60718293a4b5c6d7e8f90 c1`)
+ * - `/^[a-f0-9]{32}(?:[-_](?:ao|io|q|a|mask)[-_]?\d*)?$/i` (IO Enhanced unique ID)
+ * - `image-occlusion:rect:...` / `{{c1::image-occlusion:...}}` (Anki 23.10+ native IO)
+ */
+export function isAnkiImageOcclusionHashText(text: string): boolean {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return false;
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+
+  return lines.every((line) => isAnkiImageOcclusionNoiseLine(line));
+}
+
+export function isAnkiImageOcclusionNoiseLine(line: string): boolean {
+  const t = (line || '').trim();
+  if (!t) return false;
+  // Classic & IO Enhanced MD5 hash lines: `a1b2...8f90 c1`, `a1b2...8f90-ao-1`, `a1b2...8f90`
+  if (
+    /^[a-f0-9]{32}(?:\s+c\d+|[\s_-]+(?:ao|io|mask|q|a)[\s_-]*\d*)*(?:\s*[,;|]\s*c\d+)*$/i.test(t)
+  ) {
+    return true;
+  }
+  // Anki 23.10+ built-in Image Occlusion coordinate clozes
+  if (
+    /^(?:(?:\{\{|\[\[|\[|\{)\s*c\d+\s*::\s*)?image-occlusion:(?:rect|ellipse|poly):[^\n]+$/i.test(
+      t
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Strips raw Anki Image Occlusion MD5 hash lines and coordinate metadata lines
+ * from card text while keeping any real header/explanation text intact.
+ */
+export function stripImageOcclusionNoiseLines(text: string): string {
+  if (!text) return '';
+  return text
+    .split(/\r?\n/)
+    .filter((rawLine) => {
+      const t = rawLine.trim();
+      if (!t) return true;
+      return !isAnkiImageOcclusionNoiseLine(t);
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 /**
@@ -158,16 +252,20 @@ export function stripAnkiFlagLines(text: string): string {
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+const CLOZE_ANY_OPEN_REGEX = /(?:\{\{|\[\[|\[|\{)\s*c(\d+)\s*::/gi;
+
 /**
- * Collects all unique positive cloze indices (`1, 2, 3, ...`) from BOTH
- * `{{cN::...}}` and `[cN::...]` syntax (case-insensitive).
+ * Collects all unique positive cloze indices (`1, 2, 3, ...`) from
+ * `{{cN::...}}`, `[[cN::...]]`, `[cN::...]`, and `{cN::...}` syntax (case-insensitive).
  */
 export function getUniqueClozeIndices(text: string): number[] {
-  if (!text || (!text.includes('{{') && !text.includes('['))) return [];
+  if (!text) return [];
+  const normalized = normalizeMalformedClozeSyntax(text);
+  if (!normalized.includes('::')) return [];
   const set = new Set<number>();
-  const regex = /(?:\{\{|\[)\s*c(\d+)\s*::/gi;
+  const regex = new RegExp(CLOZE_ANY_OPEN_REGEX.source, 'gi');
   let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
+  while ((match = regex.exec(normalized)) !== null) {
     const n = parseInt(match[1], 10);
     if (Number.isFinite(n) && n > 0) {
       set.add(n);
@@ -177,19 +275,23 @@ export function getUniqueClozeIndices(text: string): number[] {
 }
 
 /**
- * Finds all innermost cloze blocks in EITHER `{{cN::answer::optional_hint}}`
- * OR `[cN::answer::optional_hint]` syntax.
+ * Finds all innermost cloze blocks in `{{cN::answer::hint}}`, `[[cN::answer::hint]]`,
+ * `[cN::answer::hint]`, or `{cN::answer::hint}` syntax.
  * Tracks balanced `{...}` and `[...]` pairs so LaTeX/chemistry expressions
  * like `\frac{1}{x^{2}}`, `[A]^m[B]^n`, and `[H^+]` never terminate early.
  */
 export function findInnermostClozeMatches(text: string): InnermostClozeMatch[] {
   const matches: InnermostClozeMatch[] = [];
-  const openRegex = /(\{\{|\[)\s*c(\d+)\s*::/gi;
+  const openRegex = /(\{\{|\[\[|\[|\{)\s*c(\d+)\s*::/gi;
   let openMatch: RegExpExecArray | null;
 
   while ((openMatch = openRegex.exec(text)) !== null) {
     const start = openMatch.index;
-    const isCurly = openMatch[1] === '{{';
+    const opener = openMatch[1];
+    const isDoubleCurly = opener === '{{';
+    const isSingleCurly = opener === '{';
+    const isDoubleBracket = opener === '[[';
+    const isSingleBracket = opener === '[';
     const clozeNum = parseInt(openMatch[2], 10);
     if (!Number.isFinite(clozeNum) || clozeNum <= 0) continue;
 
@@ -200,12 +302,11 @@ export function findInnermostClozeMatches(text: string): InnermostClozeMatch[] {
     let hasNestedOpen = false;
 
     while (cursor < text.length) {
-      // Detect nested `{{cM::` or `[cM::` before this cloze closes
+      // Detect nested cloze opener before this cloze closes
+      const sliceHead = text.slice(cursor, cursor + 18);
       if (
-        (text[cursor] === '{' &&
-          text[cursor + 1] === '{' &&
-          /^\{\{\s*c\d+\s*::/i.test(text.slice(cursor, cursor + 18))) ||
-        (text[cursor] === '[' && /^\[\s*c\d+\s*::/i.test(text.slice(cursor, cursor + 18)))
+        (text[cursor] === '{' && /^\{\{?\s*c\d+\s*::/i.test(sliceHead)) ||
+        (text[cursor] === '[' && /^\[\[?\s*c\d+\s*::/i.test(sliceHead))
       ) {
         hasNestedOpen = true;
         break;
@@ -218,8 +319,12 @@ export function findInnermostClozeMatches(text: string): InnermostClozeMatch[] {
         continue;
       }
       if (ch === '}') {
-        if (isCurly && braceDepth === 0 && text[cursor + 1] === '}') {
+        if (isDoubleCurly && braceDepth === 0 && text[cursor + 1] === '}') {
           end = cursor + 2;
+          break;
+        }
+        if (isSingleCurly && braceDepth === 0 && bracketDepth === 0) {
+          end = cursor + 1;
           break;
         }
         if (braceDepth > 0) {
@@ -229,13 +334,16 @@ export function findInnermostClozeMatches(text: string): InnermostClozeMatch[] {
         continue;
       }
       if (ch === '[') {
-        // Escaped `\[` inside MathJax should still pair with `\]` via bracketDepth
         bracketDepth++;
         cursor++;
         continue;
       }
       if (ch === ']') {
-        if (!isCurly && bracketDepth === 0 && braceDepth === 0) {
+        if (isDoubleBracket && bracketDepth === 0 && braceDepth === 0 && text[cursor + 1] === ']') {
+          end = cursor + 2;
+          break;
+        }
+        if (isSingleBracket && bracketDepth === 0 && braceDepth === 0) {
           end = cursor + 1;
           break;
         }
@@ -253,14 +361,18 @@ export function findInnermostClozeMatches(text: string): InnermostClozeMatch[] {
       continue;
     }
 
-    const closeLen = isCurly ? 2 : 1;
+    const closeLen = isDoubleCurly || isDoubleBracket ? 2 : 1;
 
     if (end === -1) {
       // Fallback for unbalanced inner brackets (e.g. half-open interval `[a, b)` inside `[c1::[a, b)]`)
       const slice = text.slice(start);
-      const fallback = isCurly
+      const fallback = isDoubleCurly
         ? /^\{\{\s*c(\d+)\s*::([\s\S]*?)(?:::([\s\S]*?))?\}\}/i.exec(slice)
-        : /^\[\s*c(\d+)\s*::([\s\S]*?)(?:::([\s\S]*?))?\]/i.exec(slice);
+        : isDoubleBracket
+          ? /^\[\[\s*c(\d+)\s*::([\s\S]*?)(?:::([\s\S]*?))?\]\]/i.exec(slice)
+          : isSingleCurly
+            ? /^\{\s*c(\d+)\s*::([\s\S]*?)(?:::([\s\S]*?))?\}/i.exec(slice)
+            : /^\[\s*c(\d+)\s*::([\s\S]*?)(?:::([\s\S]*?))?\]/i.exec(slice);
       if (fallback) {
         end = start + fallback[0].length;
         matches.push({
@@ -309,7 +421,7 @@ export function findInnermostClozeMatches(text: string): InnermostClozeMatch[] {
 }
 
 /**
- * Expands BOTH `{{cN::answer::optional_hint}}` and `[cN::answer::optional_hint]`
+ * Expands ALL Anki cloze syntaxes (`{{cN::...}}`, `[[cN::...]]`, `[cN::...]`, `{cN::...}`)
  * for a given `targetIndex`:
  * - Active `cN` (`N === targetIndex`):
  *   - Front: `[[cloze-blank:hint]]` or `[[cloze-blank:...]]`
@@ -323,7 +435,7 @@ export function renderClozeForIndex(
   mode: 'front' | 'back'
 ): string {
   if (!text) return '';
-  let current = text;
+  let current = normalizeMalformedClozeSyntax(text);
 
   const formatMatch = (m: InnermostClozeMatch): string => {
     if (m.index !== targetIndex) {
@@ -349,39 +461,57 @@ export function renderClozeForIndex(
     return parts.join(' ');
   };
 
-  for (let pass = 0; pass < 20; pass++) {
-    if (!/(?:\{\{|\[)\s*c\d+\s*::/i.test(current)) break;
+  for (let pass = 0; pass < 24; pass++) {
+    if (!/(?:\{\{|\[\[|\[|\{)\s*c\d+\s*::/i.test(current)) break;
     const matches = findInnermostClozeMatches(current);
     if (matches.length === 0) {
       let next = current.replace(
         /\{\{\s*c(\d+)\s*::([\s\S]*?)(?:::([\s\S]*?))?\}\}/gi,
-        (_, numStr, ans, hint) => {
-          const idx = parseInt(String(numStr), 10);
-          return formatMatch({
+        (_, numStr, ans, hint) =>
+          formatMatch({
             start: 0,
             end: 0,
-            index: idx,
+            index: parseInt(String(numStr), 10),
             answer: String(ans || '').trim(),
             hint: String(hint || '').trim(),
-          });
-        }
+          })
+      );
+      next = next.replace(
+        /\[\[\s*c(\d+)\s*::([\s\S]*?)(?:::([\s\S]*?))?\]\]/gi,
+        (_, numStr, ans, hint) =>
+          formatMatch({
+            start: 0,
+            end: 0,
+            index: parseInt(String(numStr), 10),
+            answer: String(ans || '').trim(),
+            hint: String(hint || '').trim(),
+          })
       );
       next = next.replace(
         /\[\s*c(\d+)\s*::([\s\S]*?)(?:::([\s\S]*?))?\]/gi,
-        (_, numStr, ans, hint) => {
-          const idx = parseInt(String(numStr), 10);
-          return formatMatch({
+        (_, numStr, ans, hint) =>
+          formatMatch({
             start: 0,
             end: 0,
-            index: idx,
+            index: parseInt(String(numStr), 10),
             answer: String(ans || '').trim(),
             hint: String(hint || '').trim(),
-          });
-        }
+          })
+      );
+      next = next.replace(
+        /\{\s*c(\d+)\s*::([\s\S]*?)(?:::([\s\S]*?))?\}/gi,
+        (_, numStr, ans, hint) =>
+          formatMatch({
+            start: 0,
+            end: 0,
+            index: parseInt(String(numStr), 10),
+            answer: String(ans || '').trim(),
+            hint: String(hint || '').trim(),
+          })
       );
       if (next === current) {
         // Final safeguard for genuinely unclosed malformed tags like `[c2::orphan text`
-        next = current.replace(/(?:\{\{|\[)\s*c\d+\s*::/gi, '');
+        next = current.replace(/(?:\{\{|\[\[|\[|\{)\s*c\d+\s*::/gi, '');
         if (next === current) break;
       }
       current = next;
@@ -407,10 +537,12 @@ export function renderClozeForIndex(
 }
 
 /**
- * Unwraps ALL remaining `{{cN::...}}` and `[cN::...]` cloze tags to plain text
- * using the balanced bracket scanner so zero `[c2::` or stray `]` ever remain.
+ * Unwraps ALL remaining cloze tags (`{{cN::...}}`, `[[cN::...]]`, `[cN::...]`, `{cN::...}`)
+ * to plain text using the balanced bracket scanner so ZERO `[c2::` or stray `]` ever remain.
  */
 export function unwrapAllClozesBalanced(text: string): string {
-  if (!text || !/(?:\{\{|\[)\s*c\d+\s*::/i.test(text)) return text;
-  return renderClozeForIndex(text, -1, 'back');
+  if (!text) return text;
+  const normalized = normalizeMalformedClozeSyntax(text);
+  if (!/(?:\{\{|\[\[|\[|\{)\s*c\d+\s*::/i.test(normalized)) return text;
+  return renderClozeForIndex(normalized, -1, 'back');
 }

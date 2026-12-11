@@ -768,6 +768,90 @@ export const PdfExamImporterModal: React.FC<PdfExamImporterModalProps> = ({
                             className="w-full px-2.5 py-1.5 rounded-lg bg-oled-bg border border-oled-border text-xs text-emerald-300"
                           />
                         )}
+
+                        {q.type === 'matching' && q.matchingPairs && (
+                          <div className="space-y-1">
+                            {q.matchingPairs.map((pair) => (
+                              <div key={pair.id} className="grid grid-cols-2 gap-1.5">
+                                <input
+                                  type="text"
+                                  value={pair.left}
+                                  onChange={(e) =>
+                                    setQuestions((prev) =>
+                                      prev.map((item) =>
+                                        item.id === q.id
+                                          ? {
+                                              ...item,
+                                              matchingPairs: (item.matchingPairs || []).map((p) =>
+                                                p.id === pair.id
+                                                  ? { ...p, left: e.target.value }
+                                                  : p
+                                              ),
+                                            }
+                                          : item
+                                      )
+                                    )
+                                  }
+                                  className="px-2 py-1 rounded-lg bg-oled-bg border border-oled-border text-xs text-zinc-200"
+                                />
+                                <input
+                                  type="text"
+                                  value={pair.right}
+                                  onChange={(e) =>
+                                    setQuestions((prev) =>
+                                      prev.map((item) =>
+                                        item.id === q.id
+                                          ? {
+                                              ...item,
+                                              matchingPairs: (item.matchingPairs || []).map((p) =>
+                                                p.id === pair.id
+                                                  ? { ...p, right: e.target.value }
+                                                  : p
+                                              ),
+                                            }
+                                          : item
+                                      )
+                                    )
+                                  }
+                                  className="px-2 py-1 rounded-lg bg-oled-bg border border-oled-border text-xs text-emerald-300"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {q.type === 'sequence' && q.sequenceItems && (
+                          <div className="space-y-1">
+                            {q.sequenceItems.map((seqItem, sIdx) => (
+                              <div key={seqItem.id} className="flex items-center gap-1.5">
+                                <span className="w-5 h-5 rounded-md bg-brand-500/20 border border-brand-500/40 text-[10px] font-bold text-brand-300 flex items-center justify-center shrink-0">
+                                  {sIdx + 1}
+                                </span>
+                                <input
+                                  type="text"
+                                  value={seqItem.text}
+                                  onChange={(e) =>
+                                    setQuestions((prev) =>
+                                      prev.map((item) =>
+                                        item.id === q.id
+                                          ? {
+                                              ...item,
+                                              sequenceItems: (item.sequenceItems || []).map((si) =>
+                                                si.id === seqItem.id
+                                                  ? { ...si, text: e.target.value }
+                                                  : si
+                                              ),
+                                            }
+                                          : item
+                                      )
+                                    )
+                                  }
+                                  className="flex-1 px-2 py-1 rounded-lg bg-oled-bg border border-oled-border text-xs text-zinc-200"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     ))
                   )}
