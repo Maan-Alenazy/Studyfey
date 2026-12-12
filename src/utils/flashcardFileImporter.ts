@@ -1,5 +1,3 @@
-import { GlobalWorkerOptions, getDocument } from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { db } from '../db';
 import type { Deck, Flashcard, FlashcardImportSummary } from '../types';
 import { importAnkiApkgFile } from './apkgImporter';
@@ -9,8 +7,7 @@ import {
   getFlashcardAiAvailability,
 } from './flashcardAi';
 import { createInitialFsrsState } from './fsrs';
-
-GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+import { cleanupPdfPageProxy, openPdfDocumentFromBlob } from './pdfStreamLoader';
 
 export interface ParsedCardPair {
   front: string;
@@ -177,7 +174,7 @@ function isLikelyHeaderRow(row: string[]): { isHeader: boolean; frontIdx: number
 }
 
 /**
- * Parses NotebookLM / Anki CSV (or TSV / TXT delimited) flashcard text into Front/Back pairs.
+ * Parses Anki / standard CSV (or TSV / TXT delimited) flashcard text into Front/Back pairs.
  * Handles quoted fields with commas/newlines, escaped quotes, UTF-8 BOM, Anki `#separator:` lines,
  * and automatically skips header rows like `Front,Back` or `Question,Answer`.
  */
@@ -361,29 +358,31 @@ function parseJsonCards(text: string, fallbackTitle: string): { deckTitle: strin
 }
 
 async function extractTextFromPdfFile(file: File, maxPages = 18): Promise<string> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const loadingTask = getDocument({ data: bytes });
+  const loadingTask = await openPdfDocumentFromBlob(file);
   const pdfDoc = await loadingTask.promise;
   const pageCount = Math.min(pdfDoc.numPages, maxPages);
   const parts: string[] = [];
 
-  for (let p = 1; p <= pageCount; p++) {
-    const page = await pdfDoc.getPage(p);
-    const content = await page.getTextContent();
-    const pageText = content.items
-      .map((item) => ('str' in item ? item.str : ''))
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (pageText) {
-      parts.push(pageText);
-    }
-  }
-
   try {
-    await loadingTask.destroy();
-  } catch {
-    // ignore cleanup error
+    for (let p = 1; p <= pageCount; p++) {
+      const page = await pdfDoc.getPage(p);
+      try {
+        const content = await page.getTextContent();
+        const pageText = content.items
+          .map((item) => ('str' in item ? item.str : ''))
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (pageText) {
+          parts.push(pageText);
+        }
+      } finally {
+        cleanupPdfPageProxy(page);
+      }
+    }
+  } finally {
+    await pdfDoc.cleanup().catch(() => {});
+    await loadingTask.destroy().catch(() => {});
   }
   return parts.join('\n\n');
 }

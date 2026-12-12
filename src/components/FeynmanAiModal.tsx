@@ -512,7 +512,7 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
                       </span>
                     </div>
                     <p className="text-xs text-oled-muted mt-1 leading-relaxed">
-                      Copies a pre-formatted Feynman prompt with your topic &amp; notes to the clipboard and opens Claude, Gemini, ChatGPT, or NotebookLM in a new tab.
+                      Copies a pre-formatted Feynman prompt with your topic &amp; notes to the clipboard and opens Claude, Gemini, or ChatGPT in a new tab.
                     </p>
                   </div>
                 </button>
@@ -867,7 +867,7 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
               </div>
 
               {/* 1-Click Launch Buttons */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <button
                   type="button"
                   onClick={() =>
@@ -908,23 +908,6 @@ export const FeynmanAiModal: React.FC<FeynmanAiModalProps> = ({
                     <span className="text-[10px] text-oled-muted">chat.openai.com</span>
                   </div>
                   <ExternalLink className="w-4 h-4 text-emerald-400 group-hover:translate-x-0.5 transition" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleLaunchExternalApp(
-                      'NotebookLM',
-                      'https://notebooklm.google.com'
-                    )
-                  }
-                  className="p-3 rounded-2xl bg-oled-card border border-oled-border hover:border-accent-400 flex items-center justify-between gap-2 transition group"
-                >
-                  <div className="text-left">
-                    <span className="text-xs font-bold text-white block">Open NotebookLM</span>
-                    <span className="text-[10px] text-oled-muted">notebooklm.google.com</span>
-                  </div>
-                  <ExternalLink className="w-4 h-4 text-accent-400 group-hover:translate-x-0.5 transition" />
                 </button>
               </div>
             </div>

@@ -1,10 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  GlobalWorkerOptions,
-  getDocument,
-  type PDFDocumentProxy,
-} from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist';
+import { openPdfDocumentFromBlob } from '../utils/pdfStreamLoader';
 import {
   ChevronLeft,
   ChevronRight,
@@ -62,7 +58,6 @@ import {
   type PageInkActionSignal,
 } from './AnnotatableDocPage';
 
-GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface DocumentNoteAnnotatorProps {
   noteId: string;
@@ -112,7 +107,7 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
 
   // PDF & EPUB parsed state
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
-  const pdfTaskRef = useRef<ReturnType<typeof getDocument> | null>(null);
+  const pdfTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
   const [parsedEpub, setParsedEpub] = useState<ParsedEpub | null>(null);
   const [epubPaper, setEpubPaper] = useState<EpubPaperMode>('light');
 
@@ -180,16 +175,19 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
         }
 
         if (sourceFileType === 'pdf') {
-          const bytes = new Uint8Array(await record.blob.arrayBuffer());
-          const task = getDocument({ data: bytes });
+          const task = await openPdfDocumentFromBlob(record.blob);
+          if (cancelled) {
+            await task.destroy().catch(() => {});
+            return;
+          }
+          pdfTaskRef.current = task;
           const doc = await task.promise;
           if (cancelled) {
-            await doc.cleanup();
-            await task.destroy();
+            await doc.cleanup().catch(() => {});
+            await task.destroy().catch(() => {});
             return;
           }
           loadedPdf = doc;
-          pdfTaskRef.current = task;
           setPdfDoc(doc);
           setTotalPages(doc.numPages);
           onPageCountResolved?.(doc.numPages);
@@ -433,7 +431,16 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
 
   const palette = activeTool === 'highlighter' ? HIGHLIGHTER_COLORS : PEN_COLORS;
   const activeColor = activeTool === 'highlighter' ? highlighterColor : penColor;
-  const pageNumbers = Array.from({ length: totalPages }, (_, idx) => idx + 1);
+  // Strict ±1 page buffer so massive 1,000+ page PDFs never mount hundreds of canvases
+  const pageNumbers = useMemo(() => {
+    const start = Math.max(1, currentPage - 1);
+    const end = Math.min(Math.max(1, totalPages), currentPage + 1);
+    const windowPages: number[] = [];
+    for (let p = start; p <= end; p++) {
+      windowPages.push(p);
+    }
+    return windowPages;
+  }, [currentPage, totalPages]);
 
   return (
     <div className="flex flex-col h-full w-full bg-oled-bg overflow-hidden relative">

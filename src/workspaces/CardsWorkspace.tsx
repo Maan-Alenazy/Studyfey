@@ -158,7 +158,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
   const [studyFinished, setStudyFinished] = useState(false);
   const [previewClock, setPreviewClock] = useState<number>(() => Date.now());
 
-  // Direct NotebookLM / Anki CSV Flashcard Import state
+  // Direct Anki / CSV Flashcard Import state
   const [csvImportDraft, setCsvImportDraft] = useState<{
     fileName: string;
     pairs: ParsedCardPair[];
@@ -871,7 +871,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
         className="sr-only"
       />
 
-      {/* Dedicated Anki (.apkg) & NotebookLM/Anki CSV Flashcards file picker */}
+      {/* Dedicated Anki (.apkg) & CSV Flashcards file picker */}
       <input
         ref={csvImportInputRef}
         type="file"
@@ -922,17 +922,17 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Quick Offline Deck Package & Dedicated NotebookLM / Anki CSV Import Buttons */}
+        {/* Quick Offline Deck Package & Dedicated Anki / CSV Import Buttons */}
         <div className="px-3 pt-3 space-y-2">
           <button
             type="button"
             onClick={handleTriggerCsvImport}
             data-testid="import_csv_flashcards_button"
             className="w-full min-h-[42px] py-2 px-3 rounded-xl bg-emerald-500/15 border border-emerald-500/35 hover:bg-emerald-500/25 text-emerald-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition text-center"
-            title="Import two-column CSV/TXT flashcards from NotebookLM or Anki with FSRS scheduling"
+            title="Import two-column CSV/TXT flashcards from Anki or spreadsheets with FSRS scheduling"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 flex-shrink-0" />
-            <span className="truncate">Import CSV Flashcards (NotebookLM / Anki)</span>
+            <span className="truncate">Import CSV Flashcards (Anki / CSV)</span>
           </button>
           {onRequestImportFile && (
             <button
@@ -1413,7 +1413,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                     type="button"
                     onClick={handleTriggerCsvImport}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 text-xs font-medium transition"
-                    title="Import Anki (.apkg) or CSV Flashcards (NotebookLM / Anki)"
+                    title="Import Anki (.apkg) or CSV Flashcards"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
                     <span>Import .apkg / CSV</span>
@@ -1995,7 +1995,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
         </div>
       )}
 
-      {/* NotebookLM / Anki CSV Flashcard Import Modal */}
+      {/* Anki / CSV Flashcard Import Modal */}
       <CsvFlashcardImportModal
         isOpen={Boolean(csvImportDraft)}
         fileName={csvImportDraft?.fileName || ''}

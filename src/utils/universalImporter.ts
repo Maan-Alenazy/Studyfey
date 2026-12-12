@@ -1,11 +1,12 @@
 import JSZip from 'jszip';
 import mammoth from 'mammoth';
 import * as XLSX from 'xlsx';
+import { getDocument, type PDFDocumentLoadingTask } from 'pdfjs-dist';
 import {
-  GlobalWorkerOptions,
-  getDocument,
-} from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+  cleanupPdfPageProxy,
+  openPdfDocumentFromBlob,
+  releasePdfCanvas,
+} from './pdfStreamLoader';
 import { db } from '../db';
 import { getFileBlob } from '../db/mediaAndTemplatesDb';
 import type {
@@ -32,9 +33,6 @@ import { compressAndSaveFlashcardImage } from './flashcardMedia';
 import { createInitialFsrsState } from './fsrs';
 import { loadNoteDefaults, PAGE_DIMENSIONS, PAGE_TOP_MARGIN } from './noteDefaults';
 import { dataUrlToUint8Array } from './epubParser';
-
-// Ensure pdfjs-dist worker is always configured locally with zero CDN dependency
-GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export const IMAGE_IMPORT_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'gif'] as const;
 export const AUDIO_IMPORT_EXTENSIONS = ['mp3', 'm4a', 'wav', 'ogg', 'aac', 'webm'] as const;
@@ -1465,51 +1463,57 @@ export async function sendPdfBookPageToStylusCanvas(
     throw new Error('Only PDF books can be rendered as a PDF canvas background.');
   }
 
-  let bytes: Uint8Array;
+  let loadingTask: PDFDocumentLoadingTask;
   if (book.blobId) {
     const stored = await getFileBlob(book.blobId);
     if (!stored?.blob) {
       throw new Error('Could not load PDF file from local storage.');
     }
-    bytes = new Uint8Array(await stored.blob.arrayBuffer());
+    loadingTask = await openPdfDocumentFromBlob(stored.blob);
   } else if (book.contentOrData) {
-    bytes = dataUrlToUint8Array(book.contentOrData);
+    const bytes = dataUrlToUint8Array(book.contentOrData);
+    loadingTask = getDocument({ data: bytes });
   } else {
     throw new Error('PDF data is unavailable for this book.');
   }
 
-  const loadingTask = getDocument({ data: bytes });
   const pdfDoc = await loadingTask.promise;
   try {
     const safePage = Math.min(pdfDoc.numPages, Math.max(1, pageNumber || 1));
     const page = await pdfDoc.getPage(safePage);
-
-    const baseViewport = page.getViewport({ scale: 1 });
-    const targetWidth = 1100;
-    const renderScale = Math.min(2.2, Math.max(1.25, targetWidth / Math.max(1, baseViewport.width)));
-    const viewport = page.getViewport({ scale: renderScale });
-
     const canvas = document.createElement('canvas');
-    canvas.width = Math.floor(viewport.width);
-    canvas.height = Math.floor(viewport.height);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Could not initialize canvas renderer.');
 
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    let blob: Blob;
+    try {
+      const baseViewport = page.getViewport({ scale: 1 });
+      const targetWidth = 1100;
+      const renderScale = Math.min(2.2, Math.max(1.25, targetWidth / Math.max(1, baseViewport.width)));
+      const viewport = page.getViewport({ scale: renderScale });
 
-    await page.render({
-      canvasContext: ctx,
-      canvas,
-      viewport,
-    }).promise;
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Could not initialize canvas renderer.');
 
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('Failed to encode PDF page image.'))),
-        'image/png'
-      );
-    });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({
+        canvasContext: ctx,
+        canvas,
+        viewport,
+      }).promise;
+
+      blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('Failed to encode PDF page image.'))),
+          'image/png'
+        );
+      });
+    } finally {
+      cleanupPdfPageProxy(page);
+      releasePdfCanvas(canvas);
+    }
 
     const saved = await saveMediaBlob(blob, {
       kind: 'image',

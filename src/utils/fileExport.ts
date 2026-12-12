@@ -28,6 +28,7 @@ import {
   PAGE_DIMENSIONS,
 } from './noteDefaults';
 import { saveBlobToDevice } from './nativeBridge';
+import { readPdfPageCountOnly } from './pdfStreamLoader';
 
 export const FLASHCARD_ONLY_EXTENSIONS = ['apkg', 'colpkg', 'tsv'] as const;
 export const MULTI_PURPOSE_IMPORT_EXTENSIONS = [
@@ -1019,7 +1020,14 @@ export async function importFileWithDestination(
     let totalPages = 1;
     const noteSummaryLines: string[] = [];
 
-    if (ext === 'epub') {
+    if (ext === 'pdf') {
+      try {
+        // Stream only PDF metadata (`numPages`) via range chunks — never extract full text or render thumbnails on import
+        totalPages = await readPdfPageCountOnly(file);
+      } catch (err) {
+        console.warn('PDF metadata page-count warning during import:', err);
+      }
+    } else if (ext === 'epub') {
       try {
         const parsed = await parseEpubFromBlob(file, blobRecord.id);
         if (parsed.title && parsed.title !== 'Untitled EPUB') {

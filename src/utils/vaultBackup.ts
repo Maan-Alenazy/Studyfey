@@ -323,11 +323,20 @@ export async function buildVaultSnapshot(options?: {
   let serializedBlobs: SerializedFileBlob[] | undefined;
   let serializedFlashcardMedia: SerializedFileBlob[] | undefined;
   if (includeBinaries) {
+    const MAX_BACKUP_BLOB_BASE64_BYTES = 15 * 1024 * 1024;
     try {
       const allBlobs = await listAllFileBlobs();
       serializedBlobs = [];
       for (const rec of allBlobs) {
         if (!rec.blob) continue;
+        if (rec.blob.size > MAX_BACKUP_BLOB_BASE64_BYTES) {
+          console.warn(
+            `Skipping Base64 serialization for large file "${rec.name}" (${Math.round(
+              rec.blob.size / (1024 * 1024)
+            )} MB) to prevent WebView OOM.`
+          );
+          continue;
+        }
         const base64 = await blobToBase64(rec.blob);
         serializedBlobs.push({
           id: rec.id,

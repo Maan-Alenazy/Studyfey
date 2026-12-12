@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
+import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import {
   CheckCircle2,
   ChevronLeft,
@@ -16,10 +16,14 @@ import {
 } from 'lucide-react';
 import type { Exam, ExamOption, ExamQuestion, ExamQuestionType } from '../../types/exam';
 import {
+  PDF_EXAM_AUTO_PARSE_LIMIT,
+  PDF_EXAM_DEFAULT_RANGE_SIZE,
+  PDF_EXAM_MAX_RANGE_SPAN,
   extractPdfPagesWithLayout,
-  loadPdfDocumentFromBytes,
+  loadPdfDocumentFromBlob,
   parseQuestionsFromPdfPages,
 } from '../../utils/pdfExamParser';
+import { cleanupPdfPageProxy, releasePdfCanvas } from '../../utils/pdfStreamLoader';
 import { saveExam } from '../../db/examsStore';
 import { saveMediaBlob } from '../../utils/mediaStore';
 import { dataUrlToBlob } from '../../utils/flashcardMedia';
@@ -56,6 +60,12 @@ export const PdfExamImporterModal: React.FC<PdfExamImporterModalProps> = ({
   const [questions, setQuestions] = useState<ExamQuestion[]>([]);
   const [detectedKeyCount, setDetectedKeyCount] = useState<number>(0);
   const [isSaving, setIsSaving] = useState<boolean>(false);
+
+  // Page-range guard for large PDFs (> 50 pages) so textbooks never auto-parse all 1,800+ pages
+  const [rangeStartPage, setRangeStartPage] = useState<number>(1);
+  const [rangeEndPage, setRangeEndPage] = useState<number>(PDF_EXAM_DEFAULT_RANGE_SIZE);
+  const [awaitingRangeSelection, setAwaitingRangeSelection] = useState<boolean>(false);
+  const [isParsingRange, setIsParsingRange] = useState<boolean>(false);
 
   // Mode B: Visual Snip-to-Question draft state
   const [snipTarget, setSnipTarget] = useState<SnipTarget>('prompt');
@@ -104,10 +114,11 @@ export const PdfExamImporterModal: React.FC<PdfExamImporterModalProps> = ({
     };
   }, [pdfDoc]);
 
-  // Render active PDF page onto high-DPI canvas
+  // Render active PDF page onto high-DPI canvas and clean up PDFPageProxy / GPU textures
   useEffect(() => {
     if (!isOpen || !pdfDoc || !pdfCanvasRef.current) return;
     let cancelled = false;
+    let activePage: PDFPageProxy | null = null;
 
     const renderPage = async () => {
       if (renderTaskRef.current) {
@@ -116,18 +127,23 @@ export const PdfExamImporterModal: React.FC<PdfExamImporterModalProps> = ({
         } catch {
           // ignore
         }
+        renderTaskRef.current = null;
       }
       try {
         const page = await pdfDoc.getPage(currentPage);
-        if (cancelled) return;
-        const viewport = page.getViewport({ scale: 1.75 });
+        if (cancelled) {
+          cleanupPdfPageProxy(page);
+          return;
+        }
+        activePage = page;
+        const viewport = page.getViewport({ scale: 1.5 });
         const canvas = pdfCanvasRef.current;
         if (!canvas) return;
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
+        canvas.width = Math.max(1, Math.floor(viewport.width));
+        canvas.height = Math.max(1, Math.floor(viewport.height));
 
         const task = page.render({
           canvasContext: ctx,
@@ -136,6 +152,9 @@ export const PdfExamImporterModal: React.FC<PdfExamImporterModalProps> = ({
         });
         renderTaskRef.current = task;
         await task.promise;
+        renderTaskRef.current = null;
+        cleanupPdfPageProxy(page);
+        activePage = null;
       } catch (err) {
         if (!cancelled && (err as { name?: string })?.name !== 'RenderingCancelledException') {
           console.warn('PDF render error:', err);
@@ -146,55 +165,118 @@ export const PdfExamImporterModal: React.FC<PdfExamImporterModalProps> = ({
     void renderPage();
     return () => {
       cancelled = true;
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        renderTaskRef.current = null;
+      }
+      if (activePage) {
+        cleanupPdfPageProxy(activePage);
+        activePage = null;
+      }
+      releasePdfCanvas(pdfCanvasRef.current);
     };
   }, [isOpen, pdfDoc, currentPage]);
 
-  const handleLoadPdfFile = useCallback(async (file: File) => {
-    setErrorMsg(null);
-    setStatusMessage('Loading PDF locally (100% offline)...');
-    setIsLoadingPdf(true);
-    try {
-      const buf = await file.arrayBuffer();
-      const doc = await loadPdfDocumentFromBytes(new Uint8Array(buf));
-      setPdfDoc((prev) => {
-        if (prev) {
-          const closable = prev as PDFDocumentProxy & { destroy?: () => Promise<void> };
-          void (closable.destroy ? closable.destroy() : prev.cleanup());
+  const parseSelectedPageRange = useCallback(
+    async (doc: PDFDocumentProxy, startInput: number, endInput: number) => {
+      const safeStart = Math.max(1, Math.min(doc.numPages, Math.floor(startInput || 1)));
+      const clampedEnd = Math.max(
+        safeStart,
+        Math.min(doc.numPages, Math.floor(endInput || safeStart), safeStart + PDF_EXAM_MAX_RANGE_SPAN - 1)
+      );
+      setRangeStartPage(safeStart);
+      setRangeEndPage(clampedEnd);
+      setErrorMsg(null);
+      setIsParsingRange(true);
+      setStatusMessage(
+        `Extracting text & answer key from pages ${safeStart}–${clampedEnd} of ${doc.numPages}...`
+      );
+
+      try {
+        const pages = await extractPdfPagesWithLayout(doc, {
+          startPage: safeStart,
+          endPage: clampedEnd,
+          maxPages: PDF_EXAM_MAX_RANGE_SPAN,
+        });
+        const parsed = parseQuestionsFromPdfPages(pages);
+        setQuestions(parsed.questions);
+        setDetectedKeyCount(parsed.detectedAnswerKeyCount);
+        setAwaitingRangeSelection(false);
+        setCurrentPage(safeStart);
+
+        if (parsed.questions.length === 0) {
+          setMode('snip');
+          setStatusMessage(
+            `No selectable questions found on pages ${safeStart}–${clampedEnd}. Try another range or use the Visual Snip-to-Question Cropper!`
+          );
+        } else {
+          setMode('auto');
+          setStatusMessage(
+            `Parsed pages ${safeStart}–${clampedEnd}: detected ${parsed.questions.length} question(s)${
+              parsed.detectedAnswerKeyCount > 0
+                ? ` and matched ${parsed.detectedAnswerKeyCount} Answer Key item(s)`
+                : ''
+            }.`
+          );
         }
-        return doc;
-      });
-      setNumPages(doc.numPages);
-      setCurrentPage(1);
-      setPdfTitle(file.name.replace(/\.pdf$/i, '').trim() || 'PDF Past Paper Exam');
-
-      setStatusMessage(`Extracting text & answer key from ${doc.numPages} page(s)...`);
-      const pages = await extractPdfPagesWithLayout(doc);
-      const parsed = parseQuestionsFromPdfPages(pages);
-      setQuestions(parsed.questions);
-      setDetectedKeyCount(parsed.detectedAnswerKeyCount);
-
-      if (parsed.questions.length === 0) {
-        setMode('snip');
-        setStatusMessage(
-          'Scanned / image-heavy PDF detected (no selectable questions found). Switched to Visual Snip-to-Question Cropper!'
-        );
-      } else {
-        setMode('auto');
-        setStatusMessage(
-          `Detected ${parsed.questions.length} question(s)${
-            parsed.detectedAnswerKeyCount > 0
-              ? ` and matched ${parsed.detectedAnswerKeyCount} Answer Key item(s)`
-              : ''
-          }. Review, edit, or switch to Snip Tool for graphs & diagrams.`
-        );
+      } catch (err) {
+        setErrorMsg((err as Error)?.message || 'Failed to parse selected PDF pages.');
+        setStatusMessage(null);
+      } finally {
+        setIsParsingRange(false);
       }
-    } catch (err) {
-      setErrorMsg((err as Error)?.message || 'Failed to parse PDF file.');
-      setStatusMessage(null);
-    } finally {
-      setIsLoadingPdf(false);
-    }
-  }, []);
+    },
+    []
+  );
+
+  const handleLoadPdfFile = useCallback(
+    async (file: File) => {
+      setErrorMsg(null);
+      setStatusMessage('Opening PDF stream locally (100% offline)...');
+      setIsLoadingPdf(true);
+      setAwaitingRangeSelection(false);
+      setQuestions([]);
+      setDetectedKeyCount(0);
+      try {
+        const doc = await loadPdfDocumentFromBlob(file);
+        setPdfDoc((prev) => {
+          if (prev) {
+            const closable = prev as PDFDocumentProxy & { destroy?: () => Promise<void> };
+            void (closable.destroy ? closable.destroy() : prev.cleanup());
+          }
+          return doc;
+        });
+        setNumPages(doc.numPages);
+        setCurrentPage(1);
+        setPdfTitle(file.name.replace(/\.pdf$/i, '').trim() || 'PDF Past Paper Exam');
+
+        if (doc.numPages > PDF_EXAM_AUTO_PARSE_LIMIT) {
+          // Guard against full-textbook OOM: never auto-loop through > 50 pages
+          const defaultEnd = Math.min(doc.numPages, PDF_EXAM_DEFAULT_RANGE_SIZE);
+          setRangeStartPage(1);
+          setRangeEndPage(defaultEnd);
+          setAwaitingRangeSelection(true);
+          setMode('auto');
+          setStatusMessage(
+            `Large PDF detected (${doc.numPages} pages). Select a page range (up to ${PDF_EXAM_MAX_RANGE_SPAN} pages at a time) to extract exam questions safely, or switch to Visual Snip Cropper.`
+          );
+          return;
+        }
+
+        await parseSelectedPageRange(doc, 1, doc.numPages);
+      } catch (err) {
+        setErrorMsg((err as Error)?.message || 'Failed to parse PDF file.');
+        setStatusMessage(null);
+      } finally {
+        setIsLoadingPdf(false);
+      }
+    },
+    [parseSelectedPageRange]
+  );
 
   const triggerPickPdf = async () => {
     if (isAndroidNativeBridgeAvailable()) {
@@ -519,6 +601,105 @@ export const PdfExamImporterModal: React.FC<PdfExamImporterModalProps> = ({
                 Answer Key Auto-Matched ({detectedKeyCount})
               </span>
             )}
+          </div>
+        )}
+
+        {/* Large-PDF Page-Range Selector Guard (> 50 pages) */}
+        {pdfDoc && numPages > PDF_EXAM_AUTO_PARSE_LIMIT && (
+          <div
+            data-testid="pdf_exam_page_range_bar"
+            className={`px-4 py-2.5 border-b border-oled-border flex flex-wrap items-center justify-between gap-2 text-xs ${
+              awaitingRangeSelection
+                ? 'bg-amber-500/15 text-amber-100'
+                : 'bg-oled-panel/70 text-zinc-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-bold text-amber-300">
+                Large PDF ({numPages} pages) · Page Range:
+              </span>
+              <label className="inline-flex items-center gap-1">
+                <span className="text-[11px] text-oled-muted">From</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={numPages}
+                  value={rangeStartPage}
+                  onChange={(e) => {
+                    const nextStart = Math.max(
+                      1,
+                      Math.min(numPages, parseInt(e.target.value, 10) || 1)
+                    );
+                    setRangeStartPage(nextStart);
+                    if (rangeEndPage < nextStart) {
+                      setRangeEndPage(
+                        Math.min(numPages, nextStart + PDF_EXAM_DEFAULT_RANGE_SIZE - 1)
+                      );
+                    } else if (rangeEndPage - nextStart + 1 > PDF_EXAM_MAX_RANGE_SPAN) {
+                      setRangeEndPage(Math.min(numPages, nextStart + PDF_EXAM_MAX_RANGE_SPAN - 1));
+                    }
+                  }}
+                  data-testid="pdf_exam_range_start_input"
+                  className="w-16 px-2 py-1 rounded-lg bg-oled-card border border-oled-border text-xs font-mono text-white text-center"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1">
+                <span className="text-[11px] text-oled-muted">To</span>
+                <input
+                  type="number"
+                  min={rangeStartPage}
+                  max={Math.min(numPages, rangeStartPage + PDF_EXAM_MAX_RANGE_SPAN - 1)}
+                  value={rangeEndPage}
+                  onChange={(e) => {
+                    const raw = parseInt(e.target.value, 10) || rangeStartPage;
+                    const clamped = Math.max(
+                      rangeStartPage,
+                      Math.min(numPages, raw, rangeStartPage + PDF_EXAM_MAX_RANGE_SPAN - 1)
+                    );
+                    setRangeEndPage(clamped);
+                  }}
+                  data-testid="pdf_exam_range_end_input"
+                  className="w-16 px-2 py-1 rounded-lg bg-oled-card border border-oled-border text-xs font-mono text-white text-center"
+                />
+              </label>
+              <span className="text-[10px] text-oled-muted">
+                (max {PDF_EXAM_MAX_RANGE_SPAN} pages per parse)
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={isParsingRange}
+                onClick={() => {
+                  const end = Math.min(numPages, currentPage + PDF_EXAM_DEFAULT_RANGE_SIZE - 1);
+                  setRangeStartPage(currentPage);
+                  setRangeEndPage(end);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-oled-card border border-oled-border text-[11px] text-zinc-200 hover:text-white disabled:opacity-40"
+              >
+                Use Current Page ({currentPage}–
+                {Math.min(numPages, currentPage + PDF_EXAM_DEFAULT_RANGE_SIZE - 1)})
+              </button>
+              <button
+                type="button"
+                disabled={isParsingRange}
+                onClick={() => void parseSelectedPageRange(pdfDoc, rangeStartPage, rangeEndPage)}
+                data-testid="pdf_exam_parse_range_button"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold disabled:opacity-40 min-h-[32px]"
+              >
+                {isParsingRange ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isParsingRange
+                    ? 'Parsing...'
+                    : `Parse Pages ${rangeStartPage}–${rangeEndPage}`}
+                </span>
+              </button>
+            </div>
           </div>
         )}
 

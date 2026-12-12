@@ -1,9 +1,7 @@
 import {
-  GlobalWorkerOptions,
   getDocument,
   type PDFDocumentProxy,
 } from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type {
   ExamOption,
   ExamQuestion,
@@ -11,9 +9,14 @@ import type {
   SequenceItem,
 } from '../types/exam';
 import { parseNumericValue } from './examGrading';
+import {
+  cleanupPdfPageProxy,
+  openPdfDocumentFromBlob,
+} from './pdfStreamLoader';
 
-// Configure local bundled pdfjs worker — 100% offline, zero external CDN dependency
-GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+export const PDF_EXAM_AUTO_PARSE_LIMIT = 50;
+export const PDF_EXAM_DEFAULT_RANGE_SIZE = 30;
+export const PDF_EXAM_MAX_RANGE_SPAN = 50;
 
 export interface PdfExtractedPage {
   pageNumber: number;
@@ -37,6 +40,13 @@ type SectionKind =
   | 'ordering'
   | 'short_answer';
 
+export async function loadPdfDocumentFromBlob(
+  blob: Blob
+): Promise<PDFDocumentProxy> {
+  const task = await openPdfDocumentFromBlob(blob);
+  return task.promise;
+}
+
 export async function loadPdfDocumentFromBytes(
   data: Uint8Array
 ): Promise<PDFDocumentProxy> {
@@ -54,72 +64,94 @@ interface PositionedTextItem {
   width: number;
 }
 
+export interface PdfExtractRangeOptions {
+  startPage?: number;
+  endPage?: number;
+  maxPages?: number;
+}
+
 /**
- * Extracts layout-ordered lines from every page of a PDF using pdf.js `getTextContent()`
- * and each text item's `[a,b,c,d,tx,ty]` transform coordinates.
+ * Extracts layout-ordered lines from a bounded range of PDF pages using pdf.js `getTextContent()`
+ * and each text item's `[a,b,c,d,tx,ty]` transform coordinates. Cleans up every PDFPageProxy
+ * immediately after extraction so RAM remains flat even on 1,800+ page textbooks.
  */
 export async function extractPdfPagesWithLayout(
   pdfDoc: PDFDocumentProxy,
-  maxPages = 80
+  options: number | PdfExtractRangeOptions = PDF_EXAM_MAX_RANGE_SPAN
 ): Promise<PdfExtractedPage[]> {
-  const total = Math.min(pdfDoc.numPages, maxPages);
+  const opts: PdfExtractRangeOptions =
+    typeof options === 'number' ? { maxPages: options } : options;
+  const maxSpan = Math.max(1, opts.maxPages ?? PDF_EXAM_MAX_RANGE_SPAN);
+  const startPage = Math.max(1, Math.min(pdfDoc.numPages, Math.floor(opts.startPage ?? 1)));
+  const requestedEnd =
+    typeof opts.endPage === 'number'
+      ? Math.floor(opts.endPage)
+      : Math.min(pdfDoc.numPages, startPage + maxSpan - 1);
+  const endPage = Math.max(
+    startPage,
+    Math.min(pdfDoc.numPages, requestedEnd, startPage + maxSpan - 1)
+  );
   const pages: PdfExtractedPage[] = [];
 
-  for (let p = 1; p <= total; p++) {
+  for (let p = startPage; p <= endPage; p++) {
     const page = await pdfDoc.getPage(p);
-    const content = await page.getTextContent();
-    const items: PositionedTextItem[] = [];
+    try {
+      const content = await page.getTextContent();
+      const items: PositionedTextItem[] = [];
 
-    for (const rawItem of content.items) {
-      if (!('str' in rawItem)) continue;
-      const str = rawItem.str;
-      if (!str || !str.trim()) continue;
-      const transform = rawItem.transform as number[] | undefined;
-      const x = transform?.[4] ?? 0;
-      const y = transform?.[5] ?? 0;
-      const width = typeof rawItem.width === 'number' ? rawItem.width : str.length * 4;
-      items.push({ str, x, y, width });
-    }
-
-    // Group items into horizontal line bands (top-to-bottom = descending Y in PDF coordinates)
-    items.sort((a, b) => {
-      if (Math.abs(a.y - b.y) > 3.5) return b.y - a.y;
-      return a.x - b.x;
-    });
-
-    const lineGroups: Array<{ y: number; items: PositionedTextItem[] }> = [];
-    for (const item of items) {
-      const existing = lineGroups.find((g) => Math.abs(g.y - item.y) <= 3.5);
-      if (existing) {
-        existing.items.push(item);
-      } else {
-        lineGroups.push({ y: item.y, items: [item] });
+      for (const rawItem of content.items) {
+        if (!('str' in rawItem)) continue;
+        const str = rawItem.str;
+        if (!str || !str.trim()) continue;
+        const transform = rawItem.transform as number[] | undefined;
+        const x = transform?.[4] ?? 0;
+        const y = transform?.[5] ?? 0;
+        const width = typeof rawItem.width === 'number' ? rawItem.width : str.length * 4;
+        items.push({ str, x, y, width });
       }
-    }
 
-    const lines: string[] = [];
-    for (const group of lineGroups) {
-      group.items.sort((a, b) => a.x - b.x);
-      let lineStr = '';
-      let prevEndX = -Infinity;
-      for (const item of group.items) {
-        const gap = item.x - prevEndX;
-        if (lineStr.length > 0 && gap > 2.2) {
-          // Preserve visible multi-column table separation (`gap > 15pt`) with 3 spaces
-          lineStr += gap > 15 ? '   ' : ' ';
+      // Group items into horizontal line bands (top-to-bottom = descending Y in PDF coordinates)
+      items.sort((a, b) => {
+        if (Math.abs(a.y - b.y) > 3.5) return b.y - a.y;
+        return a.x - b.x;
+      });
+
+      const lineGroups: Array<{ y: number; items: PositionedTextItem[] }> = [];
+      for (const item of items) {
+        const existing = lineGroups.find((g) => Math.abs(g.y - item.y) <= 3.5);
+        if (existing) {
+          existing.items.push(item);
+        } else {
+          lineGroups.push({ y: item.y, items: [item] });
         }
-        lineStr += item.str;
-        prevEndX = item.x + item.width;
       }
-      const cleaned = lineStr.replace(/\s+$/g, '').trim();
-      if (cleaned) lines.push(cleaned);
-    }
 
-    pages.push({
-      pageNumber: p,
-      lines,
-      rawText: lines.join('\n'),
-    });
+      const lines: string[] = [];
+      for (const group of lineGroups) {
+        group.items.sort((a, b) => a.x - b.x);
+        let lineStr = '';
+        let prevEndX = -Infinity;
+        for (const item of group.items) {
+          const gap = item.x - prevEndX;
+          if (lineStr.length > 0 && gap > 2.2) {
+            // Preserve visible multi-column table separation (`gap > 15pt`) with 3 spaces
+            lineStr += gap > 15 ? '   ' : ' ';
+          }
+          lineStr += item.str;
+          prevEndX = item.x + item.width;
+        }
+        const cleaned = lineStr.replace(/\s+$/g, '').trim();
+        if (cleaned) lines.push(cleaned);
+      }
+
+      pages.push({
+        pageNumber: p,
+        lines,
+        rawText: lines.join('\n'),
+      });
+    } finally {
+      cleanupPdfPageProxy(page);
+    }
   }
 
   return pages;

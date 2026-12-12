@@ -44,7 +44,8 @@ import type {
 } from '../types';
 import { MarkdownWithMath } from '../utils/katex';
 import { parseEpubFromBlob, parseEpubFromDataUrl, type ParsedEpub } from '../utils/epubParser';
-import { getFileBlob } from '../db/mediaAndTemplatesDb';
+import { deleteFileBlob, getFileBlob, saveFileBlob } from '../db/mediaAndTemplatesDb';
+import { readPdfPageCountOnly } from '../utils/pdfStreamLoader';
 import {
   PdfReaderView,
   type PdfTocEntry,
@@ -650,17 +651,25 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
     };
 
     if (type === 'pdf' || type === 'epub') {
-      reader.onload = async (event) => {
+      void (async () => {
         try {
-          const base64Data = event.target?.result as string;
+          const mime = type === 'pdf' ? 'application/pdf' : 'application/epub+zip';
+          // Never convert PDFs/EPUBs to Base64 strings — persist the native File/Blob directly in IndexedDB
+          const blobRecord = await saveFileBlob(file, file.name, file.type || mime);
           let resolvedTitle = file.name.replace(/\.[^/.]+$/, '');
           let resolvedAuthor: string | undefined;
           let totalPages = 1;
           const bookId = `book-${Date.now()}`;
 
-          if (type === 'epub') {
+          if (type === 'pdf') {
             try {
-              const parsed = await parseEpubFromDataUrl(base64Data, bookId);
+              totalPages = await readPdfPageCountOnly(file);
+            } catch (err) {
+              console.warn('PDF metadata page-count warning:', err);
+            }
+          } else if (type === 'epub') {
+            try {
+              const parsed = await parseEpubFromBlob(file, blobRecord.id);
               if (parsed.title && parsed.title !== 'Untitled EPUB') {
                 resolvedTitle = parsed.title;
               }
@@ -676,7 +685,8 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
             title: resolvedTitle,
             author: resolvedAuthor,
             type,
-            contentOrData: base64Data,
+            contentOrData: '',
+            blobId: blobRecord.id,
             fileSize: file.size,
             progress: 0,
             currentPage: 1,
@@ -693,8 +703,7 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
         } catch (err) {
           showToast('error', `Failed to import "${file.name}": ${(err as Error).message}`);
         }
-      };
-      reader.readAsDataURL(file);
+      })();
     } else {
       reader.onload = async (event) => {
         try {
@@ -752,7 +761,19 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
   const handleDeleteBook = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (window.confirm('Delete this book from your local library?')) {
+      const target = books.find((b) => b.id === id);
       await db.books.delete(id);
+      if (target?.blobId) {
+        const stillUsedByNote = await db.notes
+          .filter((n) => n.sourceBlobId === target.blobId)
+          .count();
+        const stillUsedByBook = await db.books
+          .filter((b) => b.blobId === target.blobId)
+          .count();
+        if (stillUsedByNote === 0 && stillUsedByBook === 0) {
+          await deleteFileBlob(target.blobId).catch(() => {});
+        }
+      }
       setBooks((prev) => prev.filter((b) => b.id !== id));
       if (selectedBook?.id === id) setSelectedBook(null);
     }
@@ -1914,31 +1935,63 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
                           </button>
                         );
                       })
-                    ) : (
-                      Array.from({ length: Math.max(1, selectedBook.totalPages) }).map(
-                        (_, idx) => {
-                          const pageNum = idx + 1;
-                          const active = selectedBook.currentPage === pageNum;
-                          return (
+                    ) : (() => {
+                      const total = Math.max(1, selectedBook.totalPages);
+                      const cur = Math.min(Math.max(1, selectedBook.currentPage || 1), total);
+                      const windowRadius = 15;
+                      const startPage = Math.max(1, cur - windowRadius);
+                      const endPage = Math.min(total, cur + windowRadius);
+                      const pageWindow: number[] = [];
+                      for (let p = startPage; p <= endPage; p++) {
+                        pageWindow.push(p);
+                      }
+                      return (
+                        <div className="space-y-1">
+                          {startPage > 1 && (
                             <button
-                              key={`pdf-p-${pageNum}`}
                               type="button"
-                              onClick={() => handleJumpToPageOrChapter(pageNum)}
-                              className={`w-full text-left px-3 py-1.5 rounded-xl text-xs transition flex items-center justify-between ${
-                                active
-                                  ? 'bg-brand-500/20 text-brand-300 font-semibold'
-                                  : 'text-zinc-300 hover:bg-oled-hover hover:text-white'
-                              }`}
+                              onClick={() =>
+                                handleJumpToPageOrChapter(Math.max(1, startPage - windowRadius))
+                              }
+                              className="w-full text-center px-2 py-1.5 rounded-xl text-[11px] font-mono text-brand-300 bg-brand-500/10 hover:bg-brand-500/20 transition"
                             >
-                              <span>Page {pageNum}</span>
-                              {selectedBook.bookmarks.includes(pageNum) && (
-                                <Bookmark className="w-3 h-3 text-amber-400 fill-amber-400" />
-                              )}
+                              ↑ Earlier pages (1–{startPage - 1})
                             </button>
-                          );
-                        }
-                      )
-                    ))}
+                          )}
+                          {pageWindow.map((pageNum) => {
+                            const active = cur === pageNum;
+                            return (
+                              <button
+                                key={`pdf-p-${pageNum}`}
+                                type="button"
+                                onClick={() => handleJumpToPageOrChapter(pageNum)}
+                                className={`w-full text-left px-3 py-1.5 rounded-xl text-xs transition flex items-center justify-between ${
+                                  active
+                                    ? 'bg-brand-500/20 text-brand-300 font-semibold'
+                                    : 'text-zinc-300 hover:bg-oled-hover hover:text-white'
+                                }`}
+                              >
+                                <span>Page {pageNum}</span>
+                                {selectedBook.bookmarks.includes(pageNum) && (
+                                  <Bookmark className="w-3 h-3 text-amber-400 fill-amber-400" />
+                                )}
+                              </button>
+                            );
+                          })}
+                          {endPage < total && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleJumpToPageOrChapter(Math.min(total, endPage + windowRadius))
+                              }
+                              className="w-full text-center px-2 py-1.5 rounded-xl text-[11px] font-mono text-brand-300 bg-brand-500/10 hover:bg-brand-500/20 transition"
+                            >
+                              ↓ More pages ({endPage + 1}–{total})
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })())}
 
                   {(selectedBook.type === 'md' || selectedBook.type === 'txt') &&
                     textTocItems.map((item) => (

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
+import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import { Layers, X } from 'lucide-react';
+import { cleanupPdfPageProxy, releasePdfCanvas } from '../utils/pdfStreamLoader';
 import type {
   FlashcardBoundingBox,
   FlashcardSourceRef,
@@ -167,6 +168,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pdfRenderTaskRef = useRef<RenderTask | null>(null);
+  const pdfPageRef = useRef<PDFPageProxy | null>(null);
   const epubSurfaceRef = useRef<HTMLDivElement | null>(null);
   const inkLayerContainerRef = useRef<HTMLDivElement | null>(null);
   const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -307,26 +309,42 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     }
   }, [inkActionSignal]);
 
-  // Render PDF page background canvas
+  // Render PDF page background canvas and immediately clean up PDFPageProxy / GPU textures on unmount
   useEffect(() => {
     if (sourceFileType !== 'pdf' || !pdfDoc || !inView) return;
     let cancelled = false;
 
-    const renderPdfPage = async () => {
-      const canvas = pdfCanvasRef.current;
-      if (!canvas) return;
-
+    const cleanupPdfResources = (releaseCanvasMemory: boolean) => {
       if (pdfRenderTaskRef.current) {
         try {
           pdfRenderTaskRef.current.cancel();
         } catch {
           // ignore
         }
+        pdfRenderTaskRef.current = null;
       }
+      if (pdfPageRef.current) {
+        cleanupPdfPageProxy(pdfPageRef.current);
+        pdfPageRef.current = null;
+      }
+      if (releaseCanvasMemory) {
+        releasePdfCanvas(pdfCanvasRef.current);
+      }
+    };
+
+    const renderPdfPage = async () => {
+      const canvas = pdfCanvasRef.current;
+      if (!canvas) return;
+
+      cleanupPdfResources(false);
 
       try {
         const page = await pdfDoc.getPage(pageNumber);
-        if (cancelled) return;
+        if (cancelled) {
+          cleanupPdfPageProxy(page);
+          return;
+        }
+        pdfPageRef.current = page;
 
         const baseViewport = page.getViewport({ scale: 1 });
         const baseScale = 820 / Math.max(1, baseViewport.width);
@@ -334,11 +352,11 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
         const logicalHeight = Math.round(baseViewport.height * baseScale);
         setPageDims({ width: logicalWidth, height: logicalHeight });
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
         const renderViewport = page.getViewport({ scale: baseScale * zoom * dpr });
 
-        canvas.width = Math.round(renderViewport.width);
-        canvas.height = Math.round(renderViewport.height);
+        canvas.width = Math.max(1, Math.round(renderViewport.width));
+        canvas.height = Math.max(1, Math.round(renderViewport.height));
         canvas.style.width = `${Math.round(logicalWidth * zoom)}px`;
         canvas.style.height = `${Math.round(logicalHeight * zoom)}px`;
 
@@ -353,6 +371,13 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
         const task = page.render({ canvasContext: ctx, viewport: renderViewport, canvas });
         pdfRenderTaskRef.current = task;
         await task.promise;
+        pdfRenderTaskRef.current = null;
+
+        // Release internal PDF.js page resources once painted to canvas
+        cleanupPdfPageProxy(page);
+        if (pdfPageRef.current === page) {
+          pdfPageRef.current = null;
+        }
       } catch (err) {
         const errName = (err as { name?: string })?.name;
         if (!cancelled && errName !== 'RenderingCancelledException') {
@@ -364,8 +389,18 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     void renderPdfPage();
     return () => {
       cancelled = true;
+      cleanupPdfResources(true);
     };
   }, [sourceFileType, pdfDoc, pageNumber, zoom, inView]);
+
+  // Release ink canvas backing memory on unmount so flipping pages stays flat in RAM
+  useEffect(() => {
+    return () => {
+      releasePdfCanvas(committedCanvasRef.current);
+      releasePdfCanvas(liveCanvasRef.current);
+      liveCtxRef.current = null;
+    };
+  }, []);
 
   // Measure EPUB chapter height so transparent ink canvas matches 1:1
   useEffect(() => {
