@@ -317,11 +317,12 @@ const ALLOWED_CARD_HTML_ATTR = ['class', 'src', 'alt', 'title', 'data-testid'];
 function buildRichCardPieces(
   rawContent: string,
   audioIndex: AudioAvailabilityIndex | null,
-  side?: 'front' | 'back'
+  side?: 'front' | 'back',
+  activeCloze = 1
 ): ParsedRichPiece[] {
   if (!rawContent) return [];
 
-  // Stage 0: Decode bracket/HTML entities first, strip trailing Anki metadata flag lines
+  // Stage 0: Decode bracket/HTML entities first, strip trailing Anki `c1=1, c2=1...` flag lines
   // and Image Occlusion MD5 hash strings, then expand or unwrap ALL `{{cN::...}}` /
   // `[[cN::...]]` / `[cN::...]` cloze tags so ZERO `[c2::` or stray `]` ever render.
   let cleanedRaw = stripAnkiFlagLines(decodeAnkiHtmlEntities(rawContent, false));
@@ -338,6 +339,11 @@ function buildRichCardPieces(
   cleanedRaw = stripImageOcclusionNoiseLines(cleanedRaw);
   if (!cleanedRaw) return [];
 
+  const targetCloze =
+    typeof activeCloze === 'number' && Number.isFinite(activeCloze) && activeCloze > 0
+      ? Math.floor(activeCloze)
+      : 1;
+
   const rawClozeIndices = getUniqueClozeIndices(cleanedRaw);
   if (rawClozeIndices.length > 0) {
     const alreadyHasBlank =
@@ -345,9 +351,9 @@ function buildRichCardPieces(
     const alreadyHasReveal = cleanedRaw.includes('[[cloze-reveal:');
 
     if (side === 'front' && !alreadyHasBlank) {
-      cleanedRaw = renderClozeForIndex(cleanedRaw, rawClozeIndices[0], 'front');
+      cleanedRaw = renderClozeForIndex(cleanedRaw, targetCloze, 'front');
     } else if (side === 'back' && !alreadyHasReveal) {
-      cleanedRaw = renderClozeForIndex(cleanedRaw, rawClozeIndices[0], 'back');
+      cleanedRaw = renderClozeForIndex(cleanedRaw, targetCloze, 'back');
     } else {
       cleanedRaw = unwrapAllClozesBalanced(cleanedRaw);
     }
@@ -525,7 +531,7 @@ function buildRichCardPieces(
               )}]</span>`;
             } else {
               const revealed = inner.slice('cloze-reveal:'.length);
-              out += `<span data-testid="cloze_reveal_highlight" class="inline-block px-1.5 py-0.5 mx-0.5 rounded-md bg-brand-500/20 border-b-2 border-brand-400 text-brand-200 font-bold">${revealed}</span>`;
+              out += `<strong data-testid="cloze_reveal_highlight" class="inline-block px-1.5 py-0.5 mx-0.5 rounded-md bg-brand-500/20 border-b-2 border-brand-400 text-brand-200 font-bold">${revealed}</strong>`;
             }
             i = closeIdx + 2;
             continue;
@@ -738,6 +744,8 @@ export interface RichCardContentProps {
   compact?: boolean;
   className?: string;
   side?: 'front' | 'back';
+  /** Active Anki cloze index (1, 2, 3...) for runtime cloze rendering; defaults to 1 */
+  activeCloze?: number;
 }
 
 /**
@@ -745,7 +753,7 @@ export interface RichCardContentProps {
  * and Card Editor previews.
  */
 export const RichCardContent: React.FC<RichCardContentProps> = React.memo(
-  ({ content, compact = false, className = '', side }) => {
+  ({ content, compact = false, className = '', side, activeCloze = 1 }) => {
     const hasAudioTokens = Boolean(
       content &&
         (/\[sound:/i.test(content) ||
@@ -781,8 +789,8 @@ export const RichCardContent: React.FC<RichCardContentProps> = React.memo(
     }, [hasAudioTokens]);
 
     const pieces = useMemo(
-      () => buildRichCardPieces(content, audioIndex, side),
-      [content, audioIndex, side]
+      () => buildRichCardPieces(content, audioIndex, side, activeCloze),
+      [content, audioIndex, side, activeCloze]
     );
 
     if (!content || pieces.length === 0) return null;

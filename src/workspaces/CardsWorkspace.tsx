@@ -1230,6 +1230,7 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               <RichCardContent
                                 content={activeStudyCard.back}
                                 side="back"
+                                activeCloze={activeStudyCard.activeCloze}
                                 className="!text-emerald-200"
                               />
                             </div>
@@ -1256,7 +1257,11 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                           )}
                           {activeStudyCard.front && (
                             <div className="w-full">
-                              <RichCardContent content={activeStudyCard.front} side="front" />
+                              <RichCardContent
+                                content={activeStudyCard.front}
+                                side="front"
+                                activeCloze={activeStudyCard.activeCloze}
+                              />
                             </div>
                           )}
                         </div>
@@ -1689,7 +1694,14 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               />
                             </div>
                           )}
-                          {card.front && <RichCardContent content={card.front} side="front" compact />}
+                          {card.front && (
+                            <RichCardContent
+                              content={card.front}
+                              side="front"
+                              activeCloze={card.activeCloze}
+                              compact
+                            />
+                          )}
                         </div>
 
                         <div className="space-y-1.5">
@@ -1728,7 +1740,14 @@ export const CardsWorkspace: React.FC<CardsWorkspaceProps> = ({
                               />
                             </div>
                           )}
-                          {card.back && <RichCardContent content={card.back} side="back" compact />}
+                          {card.back && (
+                            <RichCardContent
+                              content={card.back}
+                              side="back"
+                              activeCloze={card.activeCloze}
+                              compact
+                            />
+                          )}
                         </div>
                       </div>
 

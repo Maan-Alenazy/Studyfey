@@ -973,6 +973,7 @@ export async function importAnkiApkgFile(file: File): Promise<FlashcardImportSum
             deckId: targetDeck.id,
             front: frontText || (frontImageId ? 'Identify this diagram / image:' : '(Front)'),
             back: backText || (backImageId ? 'See attached answer diagram.' : '(No answer)'),
+            activeCloze: clozeNum,
             ...(frontImageId ? { frontImageId } : {}),
             ...(backImageId ? { backImageId } : {}),
             fsrs: createInitialFsrsState(now),

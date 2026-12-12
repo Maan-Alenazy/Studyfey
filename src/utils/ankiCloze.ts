@@ -200,13 +200,14 @@ export function stripImageOcclusionNoiseLines(text: string): string {
 
 /**
  * Strips Anki internal flag/metadata lines matching:
- * - `/^(c\d+\s*=\s*\d+[,\s;]*)+$/i` (e.g. `c1=1, c2=0`)
+ * - `/^(c\d+\s*[:=]\s*(?:\d+|true|false|yes|no)[,\s;.|]*)+$/i` (e.g. `c1=1, c2=1...`)
+ * - Inline trailing flag lists (e.g. `Answer text  c1=1, c2=1`)
  * - `/^[01,\s;|]+$/` trailing lines (e.g. `0, 1` or `1 0 1`) or multi-flag binary lines
  */
 export function stripAnkiFlagLines(text: string): string {
   if (!text) return '';
   const isFlagAssignmentLine = (line: string): boolean =>
-    /^(?:c\d+\s*=\s*\d+[,\s;]*)+$/i.test(line);
+    /^(?:c\d+\s*[:=]\s*(?:\d+|true|false|yes|no)\s*(?:[,;|.\s]+|$))+$/i.test(line);
   const isMultiBinaryFlagLine = (line: string): boolean =>
     /^[01](?:[,\s;|]+[01])+[,\s;|]*$/.test(line);
   const isTrailingBinaryFlagLine = (line: string): boolean =>
@@ -214,18 +215,37 @@ export function stripAnkiFlagLines(text: string): string {
     /^(?:true|false|yes|no)(?:[,\s;|]+(?:true|false|yes|no))*$/i.test(line);
 
   const rawLines = text.split(/\r?\n/);
-  const lines = rawLines.filter((rawLine) => {
-    const t = rawLine.trim();
-    if (!t) return true;
-    if (isFlagAssignmentLine(t)) return false;
-    if (isMultiBinaryFlagLine(t)) return false;
-    return true;
-  });
+  const lines: string[] = [];
 
-  // Pop trailing binary/boolean flag lines whenever real content precedes them
+  for (const rawLine of rawLines) {
+    const t = rawLine.trim();
+    if (!t) {
+      lines.push(rawLine);
+      continue;
+    }
+    if (isFlagAssignmentLine(t) || isMultiBinaryFlagLine(t)) {
+      continue;
+    }
+    // Strip inline trailing `c1=1, c2=1...` flag metadata appended to the end of a content line
+    const cleanedLine = rawLine
+      .replace(
+        /(?:\s+|(?:\s*[,;|]\s*))(?:c\d+\s*=\s*(?:\d+|true|false)\s*(?:[,;|.\s]+|$)){2,}$/i,
+        ''
+      )
+      .trimEnd();
+    if (cleanedLine.trim()) {
+      lines.push(cleanedLine);
+    }
+  }
+
+  // Pop trailing binary/boolean flag lines and any dangling `---` dividers left behind
   while (lines.length > 0) {
     const lastTrimmed = lines[lines.length - 1].trim();
     if (!lastTrimmed) {
+      lines.pop();
+      continue;
+    }
+    if (lastTrimmed === '---' || lastTrimmed === '***') {
       lines.pop();
       continue;
     }
@@ -235,15 +255,6 @@ export function stripAnkiFlagLines(text: string): string {
     });
     if (precedingRealLines.length > 0 && isTrailingBinaryFlagLine(lastTrimmed)) {
       lines.pop();
-      while (lines.length > 0 && !lines[lines.length - 1].trim()) {
-        lines.pop();
-      }
-      if (
-        lines.length > 0 &&
-        (lines[lines.length - 1].trim() === '---' || lines[lines.length - 1].trim() === '***')
-      ) {
-        lines.pop();
-      }
       continue;
     }
     break;

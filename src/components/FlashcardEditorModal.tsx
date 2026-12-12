@@ -540,7 +540,12 @@ export const FlashcardEditorModal: React.FC<FlashcardEditorModalProps> = ({
             <span className="block text-[9px] font-bold uppercase tracking-wider text-oled-muted">
               Live Preview
             </span>
-            <RichCardContent content={value} compact />
+            <RichCardContent
+              content={value}
+              side={side}
+              activeCloze={editingCard?.activeCloze}
+              compact
+            />
           </div>
         )}
 

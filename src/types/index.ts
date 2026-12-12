@@ -331,6 +331,8 @@ export interface Flashcard {
   feynmanNodeId?: string;
   front: string;
   back: string;
+  /** Active Anki cloze index (1, 2, 3...) for cloze cards; defaults to 1 if unset */
+  activeCloze?: number;
   frontImageId?: string;
   backImageId?: string;
   frontAudioId?: string;
