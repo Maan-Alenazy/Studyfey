@@ -2025,8 +2025,14 @@ export const BooksWorkspace: React.FC<BooksWorkspaceProps> = ({
               onScroll={handleScroll}
               onMouseUp={handleCaptureSelection}
               onTouchEnd={handleCaptureSelection}
-              className={`ebook-reader-surface ${surfaceThemeClass} flex-1 min-w-0 h-full overflow-y-auto overflow-x-hidden p-4 sm:p-6 md:p-10 transition-colors duration-200 selection:bg-brand-500/40 select-text`}
-              style={{ fontSize: `${fontSize}px`, WebkitOverflowScrolling: 'touch' }}
+              className={`ebook-reader-surface ${surfaceThemeClass} flex-1 min-w-0 h-full overflow-y-auto ${
+                selectedBook.type === 'pdf' ? 'overflow-x-auto' : 'overflow-x-hidden'
+              } p-4 sm:p-6 md:p-10 transition-colors duration-200 selection:bg-brand-500/40 select-text`}
+              style={{
+                fontSize: `${fontSize}px`,
+                WebkitOverflowScrolling: 'touch',
+                overflowAnchor: 'none',
+              }}
             >
               <div
                 className={

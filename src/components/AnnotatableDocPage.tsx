@@ -131,11 +131,34 @@ interface AnnotatableDocPageProps {
   inkActionSignal: PageInkActionSignal | null;
   highlightBox: FlashcardBoundingBox | null;
   pulseWholePage: boolean;
+  isPinchingRef?: React.MutableRefObject<boolean>;
+  pinchCooldownUntilRef?: React.MutableRefObject<number>;
+  onRegisterCancelTouchStroke?: (pageNumber: number, cancelFn: (() => void) | null) => void;
   onActivatePage: (pageNumber: number) => void;
   onRegisterEl?: (pageNumber: number, el: HTMLDivElement | null) => void;
   onInkStatsChange?: (pageNumber: number, stats: { strokeCount: number; canUndo: boolean; canRedo: boolean }) => void;
   onCreateFlashcard?: (draft: QuickCardDraft) => void;
   onTextSelectionCapture?: (text: string, pageNumber: number) => void;
+}
+
+/**
+ * Returns true if the pointer is a stylus/S-Pen event (including S-Pen side-button presses
+ * or WebView stylus events reporting pressure > 0 with non-touch pointerType).
+ */
+function isAcceptedStylusPointer(
+  pointerType: string,
+  pressure: number | undefined
+): boolean {
+  if (pointerType === 'pen') return true;
+  if (
+    pointerType !== 'touch' &&
+    typeof pressure === 'number' &&
+    Number.isFinite(pressure) &&
+    pressure > 0
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
@@ -159,6 +182,9 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   inkActionSignal,
   highlightBox,
   pulseWholePage,
+  isPinchingRef,
+  pinchCooldownUntilRef,
+  onRegisterCancelTouchStroke,
   onActivatePage,
   onRegisterEl,
   onInkStatsChange,
@@ -182,6 +208,8 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     width: 820,
     height: 1060,
   });
+  // Debounced zoom for sharp PDF raster re-rendering after pinch-to-zoom settles (keeps live pinch 60fps)
+  const [settledPdfZoom, setSettledPdfZoom] = useState<number>(zoom);
 
   // Per-page strokes + undo/redo
   const [strokes, setStrokes] = useState<Stroke[]>([]);
@@ -193,10 +221,20 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   // Drawing & clip-region refs/state (zero React setState during pointermove)
   const isDrawingRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
+  const activePointerTypeRef = useRef<string>('');
+  const activePenStrokeRef = useRef(false);
   const currentPointsRef = useRef<StrokePoint[]>([]);
   const clipStartRef = useRef<{ x: number; y: number } | null>(null);
   const [clipRect, setClipRect] = useState<FlashcardBoundingBox | null>(null);
   const [clipFinished, setClipFinished] = useState(false);
+
+  // Debounce PDF raster sharpness updates so active pinch-to-zoom scales smoothly via CSS transform
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setSettledPdfZoom((prev) => (Math.abs(prev - zoom) >= 0.08 ? zoom : prev));
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [zoom]);
 
   useEffect(() => {
     strokesRef.current = strokes;
@@ -352,13 +390,15 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
         const logicalHeight = Math.round(baseViewport.height * baseScale);
         setPageDims({ width: logicalWidth, height: logicalHeight });
 
+        // Render PDF canvas at crisp settled DPI inside the 1x logical shared scaled container
         const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-        const renderViewport = page.getViewport({ scale: baseScale * zoom * dpr });
+        const qualityMultiplier = Math.min(2.25, Math.max(1, settledPdfZoom) * dpr);
+        const renderViewport = page.getViewport({ scale: baseScale * qualityMultiplier });
 
         canvas.width = Math.max(1, Math.round(renderViewport.width));
         canvas.height = Math.max(1, Math.round(renderViewport.height));
-        canvas.style.width = `${Math.round(logicalWidth * zoom)}px`;
-        canvas.style.height = `${Math.round(logicalHeight * zoom)}px`;
+        canvas.style.width = `${logicalWidth}px`;
+        canvas.style.height = `${logicalHeight}px`;
 
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
@@ -391,7 +431,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       cancelled = true;
       cleanupPdfResources(true);
     };
-  }, [sourceFileType, pdfDoc, pageNumber, zoom, inView]);
+  }, [sourceFileType, pdfDoc, pageNumber, settledPdfZoom, inView]);
 
   // Release ink canvas backing memory on unmount so flipping pages stays flat in RAM
   useEffect(() => {
@@ -402,24 +442,27 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     };
   }, []);
 
-  // Measure EPUB chapter height so transparent ink canvas matches 1:1
+  // Measure unscaled 1x EPUB chapter height so transparent ink canvas matches 1:1 inside shared scaled container
   useEffect(() => {
     if (sourceFileType !== 'epub' || !inView) return;
     const el = epubSurfaceRef.current;
     if (!el) return;
 
     const updateSize = () => {
-      const rect = el.getBoundingClientRect();
-      const unzoomedWidth = Math.max(600, Math.round(rect.width / Math.max(0.25, zoom)));
+      const unzoomedWidth = Math.max(600, Math.round(el.offsetWidth || 820));
       const unzoomedHeight = Math.max(880, Math.round(el.scrollHeight));
-      setPageDims({ width: unzoomedWidth, height: unzoomedHeight });
+      setPageDims((prev) =>
+        prev.width === unzoomedWidth && prev.height === unzoomedHeight
+          ? prev
+          : { width: unzoomedWidth, height: unzoomedHeight }
+      );
     };
 
     updateSize();
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [sourceFileType, epubChapter, zoom, inView]);
+  }, [sourceFileType, epubChapter, inView]);
 
   const clearLiveLayer = useCallback(() => {
     lastDrawnIndexRef.current = 0;
@@ -436,17 +479,15 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     }
   }, []);
 
-  // Redraw bottom committed ink canvas ONLY on commit, undo/redo, erase, page resize, or zoom change
+  // Redraw bottom committed ink canvas in 1x logical coordinates (scaled seamlessly by shared parent transform)
   const redrawCommittedCanvas = useCallback(() => {
     const committedCanvas = committedCanvasRef.current;
     const liveCanvas = liveCanvasRef.current;
     if (!committedCanvas) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const cssW = Math.round(pageDims.width * zoom);
-    const cssH = Math.round(pageDims.height * zoom);
-    const pixelW = Math.max(1, Math.round(cssW * dpr));
-    const pixelH = Math.max(1, Math.round(cssH * dpr));
+    const pixelW = Math.max(1, Math.round(pageDims.width * dpr));
+    const pixelH = Math.max(1, Math.round(pageDims.height * dpr));
 
     if (committedCanvas.width !== pixelW || committedCanvas.height !== pixelH) {
       committedCanvas.width = pixelW;
@@ -469,19 +510,81 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, committedCanvas.width, committedCanvas.height);
-    ctx.scale(zoom * dpr, zoom * dpr);
+    ctx.scale(dpr, dpr);
 
     for (const stroke of strokesRef.current) {
       renderSingleStroke(ctx, stroke);
     }
     ctx.restore();
-  }, [pageDims.width, pageDims.height, zoom]);
+  }, [pageDims.width, pageDims.height]);
 
   useEffect(() => {
     redrawCommittedCanvas();
-  }, [strokes, pageDims, zoom, redrawCommittedCanvas]);
+  }, [strokes, pageDims, redrawCommittedCanvas]);
 
-  // Continuous, zero-clearRect incremental live stroke renderer (invoked directly in pointerdown/pointermove)
+  const baseTouchAction =
+    activeTool === 'scroll' || (stylusOnly && activeTool !== 'clipcard')
+      ? 'pan-x pan-y'
+      : 'none';
+
+  // Keep ink overlay touchAction synchronized when mode/tool changes
+  useEffect(() => {
+    const surface = inkLayerContainerRef.current;
+    if (!surface || activePenStrokeRef.current) return;
+    surface.style.touchAction = baseTouchAction;
+  }, [baseTouchAction]);
+
+  // Android WebView / Samsung S-Pen guard: prevent browser scroll-hijack during active pen strokes
+  // while leaving single-finger touch scroll completely untouched in Stylus Only mode.
+  useEffect(() => {
+    const surface = inkLayerContainerRef.current;
+    if (!surface) return;
+
+    const handleNativeTouchMove = (ev: TouchEvent) => {
+      if (activePenStrokeRef.current) {
+        ev.preventDefault();
+        return;
+      }
+      if (isDrawingRef.current && (!stylusOnly || activeTool === 'clipcard')) {
+        ev.preventDefault();
+      }
+    };
+
+    surface.addEventListener('touchmove', handleNativeTouchMove, { passive: false });
+    return () => {
+      surface.removeEventListener('touchmove', handleNativeTouchMove);
+    };
+  }, [stylusOnly, activeTool]);
+
+  // Register synchronous touch-stroke cancellation so two-finger pinch-to-zoom never leaves stray ink dots
+  const cancelActiveTouchStroke = useCallback(() => {
+    if (activePointerTypeRef.current !== 'touch') return;
+    const surface = inkLayerContainerRef.current;
+    if (surface && activePointerIdRef.current !== null) {
+      try {
+        surface.releasePointerCapture(activePointerIdRef.current);
+      } catch {
+        // ignore
+      }
+    }
+    activePointerIdRef.current = null;
+    activePointerTypeRef.current = '';
+    isDrawingRef.current = false;
+    clipStartRef.current = null;
+    currentPointsRef.current = [];
+    setClipRect(null);
+    setClipFinished(false);
+    clearLiveLayer();
+  }, [clearLiveLayer]);
+
+  useEffect(() => {
+    onRegisterCancelTouchStroke?.(pageNumber, cancelActiveTouchStroke);
+    return () => {
+      onRegisterCancelTouchStroke?.(pageNumber, null);
+    };
+  }, [pageNumber, cancelActiveTouchStroke, onRegisterCancelTouchStroke]);
+
+  // Continuous, zero-clearRect incremental live stroke renderer (1x logical coords inside shared scaled container)
   const renderLiveStrokeIncremental = useCallback(() => {
     if (!isDrawingRef.current) return;
     const pts = currentPointsRef.current;
@@ -495,7 +598,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     if (!liveCtx || liveCanvas.width <= 0 || liveCanvas.height <= 0) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const scale = zoom * dpr;
+    const scale = dpr;
     const tool = activeTool as StrokeTool;
     const color = tool === 'highlighter' ? highlighterColor : penColor;
     const size = tool === 'highlighter' ? Math.max(14, strokeSize * 4) : strokeSize;
@@ -531,8 +634,10 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       liveCtx.restore();
       lastDrawnIndexRef.current = pts.length;
     }
-  }, [activeTool, highlighterColor, penColor, strokeSize, zoom]);
+  }, [activeTool, highlighterColor, penColor, strokeSize]);
 
+  // Convert viewport clientX/Y into 1x logical page coordinates using the live post-transform DOMRect
+  // so ink stays 1:1 aligned at every zoom level (0.5x – 3.0x).
   const toLogicalPoint = (
     clientX: number,
     clientY: number,
@@ -540,10 +645,12 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     pointerType: string,
     rect: DOMRect
   ): StrokePoint => {
-    const x = (clientX - rect.left) / Math.max(0.1, zoom);
-    const y = (clientY - rect.top) / Math.max(0.1, zoom);
+    const scaleX = rect.width / Math.max(1, pageDims.width);
+    const scaleY = rect.height / Math.max(1, pageDims.height);
+    const x = (clientX - rect.left) / Math.max(0.01, scaleX);
+    const y = (clientY - rect.top) / Math.max(0.01, scaleY);
     const pressure =
-      pointerType === 'pen' &&
+      (pointerType === 'pen' || (pointerType !== 'touch' && typeof rawPressure === 'number' && rawPressure > 0)) &&
       typeof rawPressure === 'number' &&
       Number.isFinite(rawPressure) &&
       rawPressure > 0
@@ -584,14 +691,50 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     }
   };
 
+  const handlePointerEnter = (e: React.PointerEvent<HTMLDivElement>) => {
+    const surface = inkLayerContainerRef.current || e.currentTarget;
+    if (!surface || activeTool === 'scroll') return;
+    // Samsung S-Pen hover detection: disable browser scroll-hijack while S-Pen nib hovers over canvas
+    if (e.pointerType === 'pen') {
+      surface.style.touchAction = 'none';
+    }
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     onActivatePage(pageNumber);
     if (activeTool === 'scroll') return;
-    if (stylusOnly && activeTool !== 'clipcard' && e.pointerType === 'touch') return;
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
 
     const surface = inkLayerContainerRef.current || e.currentTarget;
     if (!surface) return;
+
+    // Never leave stray ink dots from touch events during or immediately after a 2-finger pinch
+    if (
+      e.pointerType === 'touch' &&
+      (isPinchingRef?.current ||
+        (pinchCooldownUntilRef && Date.now() < pinchCooldownUntilRef.current))
+    ) {
+      return;
+    }
+
+    // Stylus-Only mode: allow single-finger touch to pan/scroll smoothly; accept S-Pen (including side button)
+    if (stylusOnly && activeTool !== 'clipcard') {
+      if (!isAcceptedStylusPointer(e.pointerType, e.pressure)) {
+        // Restore pan-x pan-y immediately so single-finger touch scrolls smoothly
+        if (!activePenStrokeRef.current) {
+          surface.style.touchAction = 'pan-x pan-y';
+        }
+        return;
+      }
+    }
+
+    // For mouse only, require primary left button; for S-Pen accept primary & side-button presses
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    const isPenInput = isAcceptedStylusPointer(e.pointerType, e.pressure) && e.pointerType !== 'mouse';
+    if (isPenInput) {
+      activePenStrokeRef.current = true;
+      surface.style.touchAction = 'none';
+    }
 
     e.preventDefault();
     try {
@@ -600,6 +743,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       // Mobile browsers (Samsung Internet / Chrome) may throw InvalidStateError/NotFoundError
     }
     activePointerIdRef.current = e.pointerId;
+    activePointerTypeRef.current = e.pointerType;
     const rect = surface.getBoundingClientRect();
     const pt = toLogicalPoint(e.clientX, e.clientY, e.pressure, e.pointerType, rect);
 
@@ -615,7 +759,11 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     activeStylusSettingsRef.current = loadStylusSettings();
     currentPointsRef.current = [pt];
 
-    if (activeTool === 'eraser') {
+    // Treat S-Pen side-button eraser (button 5 / buttons bit 32) or active eraser tool as erasing
+    const isPenSideEraser =
+      e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0);
+
+    if (activeTool === 'eraser' || isPenSideEraser) {
       applyEraserAtPoint(pt);
     } else {
       renderLiveStrokeIncremental();
@@ -623,9 +771,25 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (activePointerIdRef.current !== e.pointerId) return;
     const surface = inkLayerContainerRef.current || e.currentTarget;
     if (!surface) return;
+
+    // While hovering with S-Pen in Stylus-Only mode, keep touchAction='none' so pen down never triggers scroll
+    if (activePointerIdRef.current === null) {
+      if (e.pointerType === 'pen' && activeTool !== 'scroll') {
+        surface.style.touchAction = 'none';
+      }
+      return;
+    }
+
+    if (activePointerIdRef.current !== e.pointerId) return;
+
+    // Abort touch drawing immediately if a second finger started pinching
+    if (e.pointerType === 'touch' && isPinchingRef?.current) {
+      cancelActiveTouchStroke();
+      return;
+    }
+
     const rect = surface.getBoundingClientRect();
 
     if (activeTool === 'clipcard' && clipStartRef.current) {
@@ -645,7 +809,10 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     if (!isDrawingRef.current) return;
     e.preventDefault();
 
-    if (activeTool === 'eraser') {
+    const isPenSideEraser =
+      e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0);
+
+    if (activeTool === 'eraser' || isPenSideEraser) {
       const pt = toLogicalPoint(e.clientX, e.clientY, e.pressure, e.pointerType, rect);
       applyEraserAtPoint(pt);
       return;
@@ -662,9 +829,12 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     let addedAny = false;
     for (const sEvt of samples) {
       const effType = sEvt.pointerType || e.pointerType;
-      if (stylusOnly && effType === 'touch') continue;
+      const effPressure = typeof sEvt.pressure === 'number' ? sEvt.pressure : e.pressure;
+      if (stylusOnly && activeTool !== 'clipcard' && !isAcceptedStylusPointer(effType, effPressure)) {
+        continue;
+      }
       currentPointsRef.current.push(
-        toLogicalPoint(sEvt.clientX, sEvt.clientY, sEvt.pressure, effType, rect)
+        toLogicalPoint(sEvt.clientX, sEvt.clientY, effPressure, effType, rect)
       );
       addedAny = true;
     }
@@ -674,13 +844,36 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (activePointerIdRef.current !== e.pointerId) return;
+  const finishPointerStroke = (e: React.PointerEvent<HTMLDivElement>, wasCancelled: boolean) => {
+    const surface = inkLayerContainerRef.current || e.currentTarget;
+    if (activePointerIdRef.current !== e.pointerId) {
+      if (e.pointerType === 'pen' && surface && !activePenStrokeRef.current) {
+        surface.style.touchAction = baseTouchAction;
+      }
+      return;
+    }
+
+    const pointerType = activePointerTypeRef.current || e.pointerType;
     activePointerIdRef.current = null;
+    activePointerTypeRef.current = '';
+    activePenStrokeRef.current = false;
+    if (surface) {
+      surface.style.touchAction = baseTouchAction;
+    }
+
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // ignore
+    }
+
+    // If a touch stroke was cancelled (e.g. second finger started pinch-to-zoom), discard cleanly without stray dots
+    if (wasCancelled && pointerType === 'touch') {
+      isDrawingRef.current = false;
+      clipStartRef.current = null;
+      currentPointsRef.current = [];
+      clearLiveLayer();
+      return;
     }
 
     if (activeTool === 'clipcard' && clipStartRef.current) {
@@ -699,7 +892,10 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
 
-    if (activeTool === 'eraser') {
+    const isPenSideEraser =
+      pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0);
+
+    if (activeTool === 'eraser' || isPenSideEraser) {
       currentPointsRef.current = [];
       clearLiveLayer();
       return;
@@ -771,8 +967,22 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     void persistInk(next);
   };
 
-  const handlePointerLeave = (_e: React.PointerEvent<HTMLDivElement>) => {
-    // Do not reset or commit an active stroke on stray pointerleave events while pointer capture is active.
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    finishPointerStroke(e, false);
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    finishPointerStroke(e, true);
+  };
+
+  const handlePointerLeave = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Restore pan-x pan-y when hovering S-Pen leaves the page surface without an active stroke
+    if (activePointerIdRef.current === null && !activePenStrokeRef.current) {
+      const surface = inkLayerContainerRef.current || e.currentTarget;
+      if (surface) {
+        surface.style.touchAction = baseTouchAction;
+      }
+    }
   };
 
   // Capture cropped PNG snapshot of the selected region (PDF canvas + stylus ink, or EPUB ink + excerpt)
@@ -873,160 +1083,187 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       ? 'bg-[#F4ECD8] text-[#3d2e1e]'
       : 'bg-[#14161A] text-zinc-100';
 
-  const cssWidth = Math.round(pageDims.width * zoom);
-  const cssHeight = Math.round(pageDims.height * zoom);
+  const scaledWidth = Math.round(pageDims.width * zoom);
+  const scaledHeight = Math.round(pageDims.height * zoom);
 
   return (
     <div
       ref={wrapperRef}
       data-doc-page={pageNumber}
       onPointerDown={() => onActivatePage(pageNumber)}
-      className={`relative flex flex-col items-center flex-shrink-0 snap-center transition-all ${
+      style={{ overflowAnchor: 'none' }}
+      className={`relative mx-auto flex flex-col items-center flex-shrink-0 snap-center ${
         pulseWholePage
           ? 'ring-4 ring-amber-400 rounded-2xl shadow-[0_0_32px_rgba(251,191,36,0.5)]'
           : ''
       }`}
     >
+      {/* Outer zoom-sized layout box so scrollbars & scrollWidth/scrollHeight match zoomed page 1:1 */}
       <div
         className={`relative shadow-sm rounded-xl overflow-hidden border ${
           isActivePage ? 'border-brand-500/50' : 'border-zinc-800'
         }`}
         style={{
-          width: `${cssWidth}px`,
-          minHeight: `${cssHeight}px`,
+          width: `${scaledWidth}px`,
+          height: `${scaledHeight}px`,
+          minHeight: `${scaledHeight}px`,
+          overflowAnchor: 'none',
         }}
       >
-        {/* Layer 1: Underlying Document Page (Read-Only Source Blob) */}
-        {sourceFileType === 'pdf' ? (
-          <canvas ref={pdfCanvasRef} className="block bg-white" />
-        ) : (
+        {/* Single shared scaled container wrapping BOTH the document page and the S-Pen ink overlay */}
+        <div
+          style={{
+            width: `${pageDims.width}px`,
+            height: `${pageDims.height}px`,
+            transform: `scale(${zoom})`,
+            transformOrigin: 'top left',
+            willChange: 'transform',
+          }}
+          className="relative"
+        >
+          {/* Layer 1: Underlying Document Page (Read-Only Source Blob in 1x logical coordinates) */}
+          {sourceFileType === 'pdf' ? (
+            <canvas
+              ref={pdfCanvasRef}
+              style={{
+                width: `${pageDims.width}px`,
+                height: `${pageDims.height}px`,
+              }}
+              className="block bg-white"
+            />
+          ) : (
+            <div
+              ref={epubSurfaceRef}
+              onMouseUp={handleEpubSelectionCapture}
+              onTouchEnd={handleEpubSelectionCapture}
+              className={`${epubSurfaceClass} p-8 sm:p-10 select-text transition-colors`}
+              style={{
+                width: `${pageDims.width}px`,
+                minHeight: `${pageDims.height}px`,
+              }}
+            >
+              {epubChapter ? (
+                <>
+                  <div className="pb-3 mb-5 border-b border-current/15">
+                    <div className="text-[11px] font-mono uppercase tracking-wider opacity-60">
+                      Chapter {pageNumber} of {totalPages}
+                    </div>
+                    <h2 className="text-xl font-bold mt-0.5">{epubChapter.title}</h2>
+                  </div>
+                  <article
+                    className="epub-prose leading-relaxed font-serif text-[15px]"
+                    dangerouslySetInnerHTML={{ __html: epubChapter.html }}
+                  />
+                </>
+              ) : (
+                <p className="text-xs opacity-60">No readable chapter found on this page.</p>
+              )}
+            </div>
+          )}
+
+          {/* Layer 2: Dual-Layer Interactive S-Pen Ink Surface (always pointer-events: auto for drawing tools) */}
           <div
-            ref={epubSurfaceRef}
-            onMouseUp={handleEpubSelectionCapture}
-            onTouchEnd={handleEpubSelectionCapture}
-            className={`${epubSurfaceClass} p-8 sm:p-10 select-text transition-colors`}
+            ref={inkLayerContainerRef}
+            onPointerEnter={handlePointerEnter}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerCancel}
+            onPointerLeave={handlePointerLeave}
+            onContextMenu={(e) => {
+              if (activeTool !== 'scroll') e.preventDefault();
+            }}
             style={{
               width: `${pageDims.width}px`,
-              transform: `scale(${zoom})`,
-              transformOrigin: 'top left',
+              height: `${pageDims.height}px`,
+              touchAction: baseTouchAction,
+              userSelect: 'none',
+              WebkitUserSelect: 'none',
+              pointerEvents: activeTool === 'scroll' ? 'none' : 'auto',
             }}
+            className="absolute inset-0 z-10 cursor-crosshair"
           >
-            {epubChapter ? (
-              <>
-                <div className="pb-3 mb-5 border-b border-current/15">
-                  <div className="text-[11px] font-mono uppercase tracking-wider opacity-60">
-                    Chapter {pageNumber} of {totalPages}
-                  </div>
-                  <h2 className="text-xl font-bold mt-0.5">{epubChapter.title}</h2>
-                </div>
-                <article
-                  className="epub-prose leading-relaxed font-serif text-[15px]"
-                  dangerouslySetInnerHTML={{ __html: epubChapter.html }}
-                />
-              </>
-            ) : (
-              <p className="text-xs opacity-60">No readable chapter found on this page.</p>
-            )}
+            <canvas
+              ref={committedCanvasRef}
+              style={{
+                width: `${pageDims.width}px`,
+                height: `${pageDims.height}px`,
+                pointerEvents: 'none',
+                touchAction: 'none',
+              }}
+              className="absolute inset-0 pointer-events-none touch-none"
+            />
+            <canvas
+              ref={liveCanvasRef}
+              style={{
+                width: `${pageDims.width}px`,
+                height: `${pageDims.height}px`,
+                pointerEvents: 'none',
+                touchAction: 'none',
+              }}
+              className="absolute inset-0 pointer-events-none touch-none"
+            />
           </div>
-        )}
 
-        {/* Layer 2: Dual-Layer Interactive Stylus Ink Surface (committedCanvasRef + desynchronized liveCanvasRef) */}
-        <div
-          ref={inkLayerContainerRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          onPointerLeave={handlePointerLeave}
-          style={{
-            width: `${cssWidth}px`,
-            height: `${cssHeight}px`,
-            touchAction:
-              activeTool === 'scroll' || (stylusOnly && activeTool !== 'clipcard')
-                ? 'pan-x pan-y'
-                : 'none',
-            userSelect: 'none',
-            WebkitUserSelect: 'none',
-            pointerEvents: activeTool === 'scroll' ? 'none' : 'auto',
-          }}
-          className="absolute inset-0 z-10 cursor-crosshair"
-        >
-          <canvas
-            ref={committedCanvasRef}
-            style={{
-              width: `${cssWidth}px`,
-              height: `${cssHeight}px`,
-              pointerEvents: 'none',
-              touchAction: 'none',
-            }}
-            className="absolute inset-0 pointer-events-none touch-none"
-          />
-          <canvas
-            ref={liveCanvasRef}
-            style={{
-              width: `${cssWidth}px`,
-              height: `${cssHeight}px`,
-              pointerEvents: 'none',
-              touchAction: 'none',
-            }}
-            className="absolute inset-0 pointer-events-none touch-none"
-          />
+          {/* Layer 3: Clip-Region-to-Card Selection Box & Floating Action (1x logical coordinates) */}
+          {clipRect && (
+            <div
+              className="absolute z-30 border-2 border-dashed border-brand-400 bg-brand-500/15 rounded-lg pointer-events-none"
+              style={{
+                left: `${clipRect.x}px`,
+                top: `${clipRect.y}px`,
+                width: `${Math.max(4, clipRect.width)}px`,
+                height: `${Math.max(4, clipRect.height)}px`,
+              }}
+            >
+              {clipFinished && onCreateFlashcard && (
+                <div
+                  className="absolute -bottom-11 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/90 border border-brand-400/60 shadow-2xl pointer-events-auto whitespace-nowrap"
+                  style={{
+                    transform: `translateX(-50%) scale(${Math.min(1.4, Math.max(0.6, 1 / Math.max(0.5, zoom)))})`,
+                    transformOrigin: 'top center',
+                  }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    onClick={handleMakeFlashcardFromClip}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold transition"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>Make Flashcard</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setClipRect(null);
+                      setClipFinished(false);
+                    }}
+                    className="p-1 rounded-lg text-zinc-400 hover:text-white"
+                    title="Cancel selection"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Layer 4: Jump-Back Animated Highlight Outline (1x logical coordinates) */}
+          {highlightBox && (
+            <div
+              className="absolute z-30 border-2 border-amber-400 bg-amber-400/20 rounded-xl pointer-events-none animate-pulse shadow-[0_0_26px_rgba(251,191,36,0.65)]"
+              style={{
+                left: `${highlightBox.x}px`,
+                top: `${highlightBox.y}px`,
+                width: `${Math.max(24, highlightBox.width)}px`,
+                height: `${Math.max(24, highlightBox.height)}px`,
+              }}
+            />
+          )}
         </div>
 
-        {/* Layer 3: Clip-Region-to-Card Selection Box & Floating Action */}
-        {clipRect && (
-          <div
-            className="absolute z-30 border-2 border-dashed border-brand-400 bg-brand-500/15 rounded-lg pointer-events-none"
-            style={{
-              left: `${clipRect.x * zoom}px`,
-              top: `${clipRect.y * zoom}px`,
-              width: `${Math.max(4, clipRect.width * zoom)}px`,
-              height: `${Math.max(4, clipRect.height * zoom)}px`,
-            }}
-          >
-            {clipFinished && onCreateFlashcard && (
-              <div
-                className="absolute -bottom-11 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/90 border border-brand-400/60 shadow-2xl pointer-events-auto whitespace-nowrap"
-                onPointerDown={(e) => e.stopPropagation()}
-              >
-                <button
-                  type="button"
-                  onClick={handleMakeFlashcardFromClip}
-                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold transition"
-                >
-                  <Layers className="w-3.5 h-3.5" />
-                  <span>Make Flashcard</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setClipRect(null);
-                    setClipFinished(false);
-                  }}
-                  className="p-1 rounded-lg text-zinc-400 hover:text-white"
-                  title="Cancel selection"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Layer 4: Jump-Back Animated Highlight Outline */}
-        {highlightBox && (
-          <div
-            className="absolute z-30 border-2 border-amber-400 bg-amber-400/20 rounded-xl pointer-events-none animate-pulse shadow-[0_0_26px_rgba(251,191,36,0.65)]"
-            style={{
-              left: `${highlightBox.x * zoom}px`,
-              top: `${highlightBox.y * zoom}px`,
-              width: `${Math.max(24, highlightBox.width * zoom)}px`,
-              height: `${Math.max(24, highlightBox.height * zoom)}px`,
-            }}
-          />
-        )}
-
-        {/* Subtle Page Badge */}
+        {/* Subtle Page Badge (stays crisp at 1x outside scaled inner container) */}
         <div className="absolute bottom-2 right-2 z-20 px-2 py-0.5 rounded-md bg-black/65 text-[10px] font-mono text-zinc-200 pointer-events-none">
           {sourceFileType === 'epub' ? 'Ch' : 'p.'} {pageNumber}/{totalPages} · {strokes.length}{' '}
           ink stroke{strokes.length === 1 ? '' : 's'}

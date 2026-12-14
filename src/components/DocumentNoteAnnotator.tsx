@@ -72,6 +72,25 @@ interface DocumentNoteAnnotatorProps {
 const PEN_COLORS = ['#ef4444', '#2563eb', '#10b981', '#f59e0b', '#a855f7', '#111827', '#ffffff'];
 const HIGHLIGHTER_COLORS = ['#fde047', '#86efac', '#7dd3fc', '#f9a8d4', '#fdba74'];
 
+const MIN_DOC_ZOOM = 0.5;
+const MAX_DOC_ZOOM = 3.0;
+const DOC_ZOOM_STEP = 0.2;
+
+function clampDocZoom(value: number): number {
+  return Math.min(MAX_DOC_ZOOM, Math.max(MIN_DOC_ZOOM, Number(value.toFixed(3))));
+}
+
+interface PinchGestureState {
+  startDist: number;
+  startZoom: number;
+  startMidX: number;
+  startMidY: number;
+  startScrollLeft: number;
+  startScrollTop: number;
+  rectLeft: number;
+  rectTop: number;
+}
+
 export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
   noteId,
   title,
@@ -88,6 +107,11 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
   const [totalPages, setTotalPages] = useState(1);
   const [pageInput, setPageInput] = useState('1');
   const [zoom, setZoom] = useState(1);
+  const zoomRef = useRef(1);
+
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
 
   // Navigation mode for Notes (default: 'vertical' Scroll Down)
   const [navMode, setNavMode] = useState<BookNavMode>(
@@ -111,10 +135,16 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
   const [parsedEpub, setParsedEpub] = useState<ParsedEpub | null>(null);
   const [epubPaper, setEpubPaper] = useState<EpubPaperMode>('light');
 
-  // Scroll container & page element registry
+  // Scroll container, page element registry, and two-finger pinch-to-zoom tracking
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageElMapRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const programmaticScrollRef = useRef<number>(0);
+  const touchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const isPinchingRef = useRef<boolean>(false);
+  const pinchCooldownUntilRef = useRef<number>(0);
+  const pinchGestureRef = useRef<PinchGestureState | null>(null);
+  const pinchScrollRafRef = useRef<number | null>(null);
+  const cancelTouchStrokeMapRef = useRef<Map<number, () => void>>(new Map());
 
   // Per-page ink stats + toolbar action dispatch signal
   const [activePageStats, setActivePageStats] = useState<{
@@ -273,8 +303,139 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
     return () => {
       if (pageSaveTimerRef.current) window.clearTimeout(pageSaveTimerRef.current);
       if (jumpTimerRef.current) window.clearTimeout(jumpTimerRef.current);
+      if (pinchScrollRafRef.current !== null) window.cancelAnimationFrame(pinchScrollRafRef.current);
     };
   }, []);
+
+  const registerCancelTouchStroke = useCallback(
+    (pageNum: number, cancelFn: (() => void) | null) => {
+      if (cancelFn) cancelTouchStrokeMapRef.current.set(pageNum, cancelFn);
+      else cancelTouchStrokeMapRef.current.delete(pageNum);
+    },
+    []
+  );
+
+  const cancelAllActiveTouchStrokes = useCallback(() => {
+    cancelTouchStrokeMapRef.current.forEach((cancelFn) => cancelFn());
+  }, []);
+
+  // Prevent browser native zoom/bounce while two fingers are actively pinching inside the viewport
+  useEffect(() => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+
+    const handleNativeTouchMove = (ev: TouchEvent) => {
+      if (ev.touches.length >= 2 || isPinchingRef.current) {
+        ev.preventDefault();
+      }
+    };
+
+    const handleWindowPointerEnd = (ev: PointerEvent) => {
+      if (ev.pointerType !== 'touch') return;
+      if (!touchPointersRef.current.has(ev.pointerId)) return;
+      touchPointersRef.current.delete(ev.pointerId);
+      if (touchPointersRef.current.size < 2) {
+        pinchGestureRef.current = null;
+        if (touchPointersRef.current.size === 0) {
+          if (isPinchingRef.current) {
+            pinchCooldownUntilRef.current = Date.now() + 140;
+          }
+          isPinchingRef.current = false;
+        }
+      }
+    };
+
+    scroller.addEventListener('touchmove', handleNativeTouchMove, { passive: false });
+    window.addEventListener('pointerup', handleWindowPointerEnd);
+    window.addEventListener('pointercancel', handleWindowPointerEnd);
+    return () => {
+      scroller.removeEventListener('touchmove', handleNativeTouchMove);
+      window.removeEventListener('pointerup', handleWindowPointerEnd);
+      window.removeEventListener('pointercancel', handleWindowPointerEnd);
+    };
+  }, []);
+
+  const handleViewportPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch') return;
+    touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (touchPointersRef.current.size >= 2) {
+      isPinchingRef.current = true;
+      cancelAllActiveTouchStrokes();
+
+      const pts = Array.from(touchPointersRef.current.values());
+      const p1 = pts[0];
+      const p2 = pts[1];
+      const scroller = scrollContainerRef.current;
+      const rect = scroller?.getBoundingClientRect();
+      pinchGestureRef.current = {
+        startDist: Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y)),
+        startZoom: zoomRef.current,
+        startMidX: (p1.x + p2.x) / 2,
+        startMidY: (p1.y + p2.y) / 2,
+        startScrollLeft: scroller?.scrollLeft || 0,
+        startScrollTop: scroller?.scrollTop || 0,
+        rectLeft: rect?.left || 0,
+        rectTop: rect?.top || 0,
+      };
+    }
+  };
+
+  const handleViewportPointerMoveCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch') return;
+    if (!touchPointersRef.current.has(e.pointerId)) return;
+    touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (!isPinchingRef.current || touchPointersRef.current.size < 2 || !pinchGestureRef.current) {
+      return;
+    }
+
+    e.preventDefault();
+    const pts = Array.from(touchPointersRef.current.values());
+    const p1 = pts[0];
+    const p2 = pts[1];
+    const start = pinchGestureRef.current;
+    const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const nextZoom = clampDocZoom(start.startZoom * (dist / start.startDist));
+
+    if (Math.abs(nextZoom - zoomRef.current) < 0.004) return;
+    zoomRef.current = nextZoom;
+    setZoom(nextZoom);
+
+    const newMidX = (p1.x + p2.x) / 2;
+    const newMidY = (p1.y + p2.y) / 2;
+    const contentX =
+      (start.startScrollLeft + (start.startMidX - start.rectLeft)) / Math.max(0.1, start.startZoom);
+    const contentY =
+      (start.startScrollTop + (start.startMidY - start.rectTop)) / Math.max(0.1, start.startZoom);
+    const targetScrollLeft = Math.max(0, contentX * nextZoom - (newMidX - start.rectLeft));
+    const targetScrollTop = Math.max(0, contentY * nextZoom - (newMidY - start.rectTop));
+
+    if (pinchScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(pinchScrollRafRef.current);
+    }
+    pinchScrollRafRef.current = window.requestAnimationFrame(() => {
+      pinchScrollRafRef.current = null;
+      const scroller = scrollContainerRef.current;
+      if (!scroller) return;
+      scroller.scrollLeft = targetScrollLeft;
+      scroller.scrollTop = targetScrollTop;
+    });
+  };
+
+  const handleViewportPointerEndCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch') return;
+    touchPointersRef.current.delete(e.pointerId);
+    if (touchPointersRef.current.size < 2) {
+      pinchGestureRef.current = null;
+      if (touchPointersRef.current.size === 0) {
+        if (isPinchingRef.current) {
+          pinchCooldownUntilRef.current = Date.now() + 140;
+        }
+        isPinchingRef.current = false;
+      }
+    }
+  };
 
   const registerPageEl = useCallback((pageNum: number, el: HTMLDivElement | null) => {
     if (el) pageElMapRef.current.set(pageNum, el);
@@ -544,24 +705,38 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
             </select>
           )}
 
-          {/* Zoom */}
+          {/* Zoom Controls (-, Reset 100%, +) synchronized with Pinch-to-Zoom (0.5x – 3.0x) */}
           <div className="flex items-center gap-0.5 bg-oled-card border border-oled-border rounded-xl px-1 py-1">
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.15).toFixed(2))))}
-              className="p-1 rounded-lg text-oled-muted hover:text-white"
+              disabled={zoom <= MIN_DOC_ZOOM + 0.001}
+              onClick={() => setZoom((z) => clampDocZoom(z - DOC_ZOOM_STEP))}
+              className="p-1 rounded-lg text-oled-muted hover:text-white disabled:opacity-35 transition"
               title="Zoom out"
+              aria-label="Zoom out"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
-            <span className="px-1 text-[10px] font-mono text-zinc-300">
-              {Math.round(zoom * 100)}%
-            </span>
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
-              className="p-1 rounded-lg text-oled-muted hover:text-white"
+              onClick={() => setZoom(1)}
+              className={`px-1.5 py-0.5 rounded-lg text-[10px] font-mono transition ${
+                Math.abs(zoom - 1) > 0.01
+                  ? 'text-brand-300 bg-brand-500/15 hover:bg-brand-500/25 font-semibold'
+                  : 'text-zinc-300 hover:text-white hover:bg-oled-hover'
+              }`}
+              title="Reset zoom to 100%"
+              aria-label="Reset zoom to 100%"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              disabled={zoom >= MAX_DOC_ZOOM - 0.001}
+              onClick={() => setZoom((z) => clampDocZoom(z + DOC_ZOOM_STEP))}
+              className="p-1 rounded-lg text-oled-muted hover:text-white disabled:opacity-35 transition"
               title="Zoom in"
+              aria-label="Zoom in"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
@@ -733,9 +908,9 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
                 ? 'bg-accent-500/20 border-accent-500/40 text-accent-300'
                 : 'bg-oled-card border-oled-border text-oled-muted hover:text-white'
             }`}
-            title="When enabled, finger touch scrolls pages while stylus draws ink"
+            title="When enabled, finger touch pans/scrolls pages while S-Pen draws ink"
           >
-            {stylusOnly ? 'Stylus Only' : 'Touch + Pen'}
+            {stylusOnly ? 'Stylus Only' : 'Pen & Finger'}
           </button>
 
           <button
@@ -820,11 +995,21 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
             </div>
           )}
 
-          {/* Scrollable Pages Viewport */}
+          {/* Scrollable Pages Viewport with Two-Finger Pinch-to-Zoom Tracking */}
           <div
             ref={scrollContainerRef}
             onScroll={handleViewportScroll}
+            onPointerDownCapture={handleViewportPointerDownCapture}
+            onPointerMoveCapture={handleViewportPointerMoveCapture}
+            onPointerUpCapture={handleViewportPointerEndCapture}
+            onPointerCancelCapture={handleViewportPointerEndCapture}
             onWheel={(e) => {
+              if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+                const delta = e.deltaY < 0 ? 0.12 : -0.12;
+                setZoom((z) => clampDocZoom(z + delta));
+                return;
+              }
               if (navMode !== 'horizontal') return;
               const scroller = scrollContainerRef.current;
               if (!scroller) return;
@@ -844,11 +1029,15 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
                 }
               }
             }}
-            style={{ WebkitOverflowScrolling: 'touch' }}
+            style={{
+              WebkitOverflowScrolling: 'touch',
+              overflowAnchor: 'none',
+              touchAction: activeTool === 'scroll' || stylusOnly ? 'pan-x pan-y' : 'none',
+            }}
             className={`flex-1 min-w-0 min-h-0 p-4 sm:p-6 relative ${
               navMode === 'horizontal'
                 ? 'overflow-x-auto overflow-y-auto flex flex-row items-start gap-6 snap-x snap-mandatory overscroll-x-contain'
-                : 'overflow-y-auto overflow-x-auto flex flex-col items-center gap-6'
+                : 'overflow-y-auto overflow-x-auto flex flex-col items-start gap-6'
             }`}
           >
 
@@ -904,6 +1093,9 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
                   activeJumpHighlight.pageNumber === currentPage &&
                   !activeJumpHighlight.boundingBox
               )}
+              isPinchingRef={isPinchingRef}
+              pinchCooldownUntilRef={pinchCooldownUntilRef}
+              onRegisterCancelTouchStroke={registerCancelTouchStroke}
               onActivatePage={setCurrentPage}
               onInkStatsChange={handleInkStatsChange}
               onCreateFlashcard={onCreateFlashcard}
@@ -949,6 +1141,9 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
                     activeJumpHighlight.pageNumber === pNum &&
                     !activeJumpHighlight.boundingBox
                 )}
+                isPinchingRef={isPinchingRef}
+                pinchCooldownUntilRef={pinchCooldownUntilRef}
+                onRegisterCancelTouchStroke={registerCancelTouchStroke}
                 onActivatePage={setCurrentPage}
                 onRegisterEl={registerPageEl}
                 onInkStatsChange={handleInkStatsChange}

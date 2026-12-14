@@ -157,11 +157,32 @@ export async function extractPdfPagesWithLayout(
   return pages;
 }
 
+const RUNNING_HEADER_FOOTER_REGEXES: RegExp[] = [
+  /^.*Examination\s*(?:[-–—|•·]\s*Page\s+\d+(?:\s+of\s+\d+)?)?\s*$/i,
+  /^Page\s+\d+\s+of\s+\d+\s*$/i,
+  /^Page\s+\d+\s*$/i,
+];
+
+function isRunningHeaderOrFooter(line: string, isPageEdge = false): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (isPageEdge && /^\d{1,4}$/.test(trimmed)) return true;
+  return RUNNING_HEADER_FOOTER_REGEXES.some((rx) => rx.test(trimmed));
+}
+
+const ANSWER_KEY_HEADER_REGEX =
+  /^(?:(?:Part|Section)\s+[IVX\dA-Z]+[:.\-–—\s]\s*)?(?:Complete\s+|Official\s+|Detailed\s+|Full\s+|Exam\s+)?(?:Answer\s+Key|Answers|Mark(?:ing)?\s+Scheme|Solutions|Correct\s+Answers|Answer\s+Rubrics?)\b.*$/i;
+
 const SECTION_HEADER_LINE_REGEX =
   /^(?:Section|Part)\s+[A-Z0-9]+(?:[:.\s\-–—]|$)/i;
 
 const INLINE_SECTION_HEADER_SPLIT_REGEX =
   /(?:\s{2,}|\s+(?=(?:Section|Part)\s+[A-Z0-9]+\s*[:.\-–—]))(?=(?:Section|Part)\s+[A-Z0-9]+(?:[:.\s\-–—]|$))/i;
+
+const MCQ_OPTION_LINE_REGEX = /^\(?([A-E])\)?[.):]\s+(.+)$/;
+
+const EXPLICIT_NUMBERED_LETTERED_MATCH_ROW_REGEX =
+  /^\(?(\d{1,2})\)?[.):]\s+.+(?:\s*\|\s*|\t+|\s{2,})\(?([A-Z])\)?[.):]\s+.+$/;
 
 function detectSectionKindFromText(text: string): SectionKind {
   if (/\bmatch(?:ing)?\b/i.test(text)) return 'matching';
@@ -171,7 +192,7 @@ function detectSectionKindFromText(text: string): SectionKind {
   if (/\btrue\s*(?:or|\/)\s*false\b|\bt\s*\/\s*f\b/i.test(text)) return 'true_false';
   if (/\bfill\b.*\bblank/i.test(text)) return 'fill_blank';
   if (/\bmultiple\s*choice\b|\bmcq\b/i.test(text)) return 'mcq';
-  if (/\bshort\s*answer\b|\bopen[\s-]ended\b|\bessay\b|\bwritten\s*response\b/i.test(text)) {
+  if (/\bshort\s*answer\b|\bopen[\s-]ended\b|\bessay\b|\bwritten\s*response\b|\bfree\s*response\b/i.test(text)) {
     return 'short_answer';
   }
   return 'none';
@@ -262,54 +283,74 @@ function stripTrailingSectionHeaderFromContentLine(line: string): {
 
 /**
  * Normalizes a parsed Answer Key value:
+ * - Strips leading `Answer:` / `Answer Rubric (...):` prefixes when present
  * - `(C)`, `[C]`, `Option C`, `C.` -> `C` (when purely a letter answer)
- * - Preserves full text for non-MCQ answers (`True`, `9.81`, `B, D, C, A`, `1-C, 2-A`, etc.)
+ * - Preserves full text / multi-line rubrics for non-MCQ answers
  */
-function normalizeAnswerKeyValue(raw: string): string {
-  const trimmed = raw
+function normalizeAnswerKeyValue(raw: string, preserveMultiline = false): string {
+  let cleaned = raw
+    .replace(
+      /^(?:Correct\s+)?(?:Answer\s+Rubric|Scoring\s+Rubric|Rubric|Model\s+Answer|Sample\s+Answer|Answer|Ans)(?:\s*\([^)]*\))?\s*[:\-–—]?\s*/i,
+      ''
+    )
     .replace(/^[\s:|–—-]+/, '')
-    .replace(/[\s,;]+$/, '')
     .trim();
-  if (!trimmed) return '';
+
+  if (!preserveMultiline) {
+    cleaned = cleaned.replace(/[\s,;]+$/, '').trim();
+  }
+  if (!cleaned) return '';
 
   // Pure letter formats: `C`, `(C)`, `[C]`, `C.`, `Option C`, `Choice C`
-  const pureLetter = trimmed.match(/^(?:option|choice)?\s*[\(\[]?([A-E])[\)\]]?\.?$/i);
+  const pureLetter = cleaned.match(/^(?:option|choice)?\s*[\(\[]?([A-E])[\)\]]?\.?$/i);
   if (pureLetter) {
     return pureLetter[1].toUpperCase();
   }
 
-  return trimmed;
+  return cleaned;
 }
 
 /**
- * Extracts a trailing Answer Key / Mark Scheme section from combined PDF lines
+ * Extracts a trailing Answer Key / Mark Scheme / Rubric section from combined PDF lines
  * and maps every answer STRICTLY by its explicit question number `N` (never positional index).
+ * Lines inside the Answer Key section are NEVER returned in `bodyLines`.
  */
 function splitBodyAndAnswerKey(allLines: string[]): {
   bodyLines: string[];
   answerKeyMap: Record<number, string>;
+  explanationMap: Record<number, string>;
+  rubricQuestionNums: Set<number>;
 } {
   const answerKeyMap: Record<number, string> = {};
+  const explanationMap: Record<number, string> = {};
+  const rubricQuestionNums = new Set<number>();
   let keyStartIndex = -1;
 
-  // Scan from 20% onward for an Answer Key / Mark Scheme heading
-  const scanStart = Math.floor(allLines.length * 0.2);
-  for (let i = scanStart; i < allLines.length; i++) {
+  // Track once we've seen at least one numbered question line so we never mistake a cover title for the key
+  let seenNumberedQuestion = false;
+  for (let i = 0; i < allLines.length; i++) {
     const line = allLines[i].trim();
+    if (!line) continue;
+
     if (
-      /^(?:answer\s*key|answers|mark\s*scheme|marking\s*scheme|solutions|correct\s*answers)\s*(?::|[-–—]|$)/i.test(
-        line
-      )
+      i >= 2 &&
+      (seenNumberedQuestion || i >= Math.floor(allLines.length * 0.15))
     ) {
-      keyStartIndex = i;
-      break;
-    }
-    if (/^key\s*:?\s*$/i.test(line) && i + 1 < allLines.length) {
-      const nextLine = allLines[i + 1].trim();
-      if (/^(?:Q\.?\s*|#)?\d{1,3}(?:\s*[.):\-–—]|\s+[A-E\d(])/i.test(nextLine)) {
+      if (ANSWER_KEY_HEADER_REGEX.test(line)) {
         keyStartIndex = i;
         break;
       }
+      if (/^key\s*:?\s*$/i.test(line) && i + 1 < allLines.length) {
+        const nextLine = allLines[i + 1].trim();
+        if (/^(?:Q\.?\s*|#)?\d{1,3}(?:\s*[.):\-–—]|\s+[A-E\d(])/i.test(nextLine)) {
+          keyStartIndex = i;
+          break;
+        }
+      }
+    }
+
+    if (/^(?:Questions?\s+|Q\.?\s*)?\d{1,3}(?:\s*[-–—]\s*\d{1,3})?\s*[.):]\s+\S/i.test(line)) {
+      seenNumberedQuestion = true;
     }
   }
 
@@ -317,14 +358,13 @@ function splitBodyAndAnswerKey(allLines: string[]): {
   const bodyLines = keyStartIndex >= 0 ? allLines.slice(0, keyStartIndex) : allLines;
 
   if (keyLines.length === 0) {
-    return { bodyLines, answerKeyMap };
+    return { bodyLines, answerKeyMap, explanationMap, rubricQuestionNums };
   }
 
-  const assignAnswer = (rawNum: string, rawVal: string) => {
+  const assignAnswer = (rawNum: string, rawVal: string, preserveMultiline = false) => {
     const qNum = parseInt(rawNum, 10);
-    const val = normalizeAnswerKeyValue(rawVal);
+    const val = normalizeAnswerKeyValue(rawVal, preserveMultiline);
     if (!Number.isFinite(qNum) || qNum <= 0 || qNum > 500 || !val) return;
-    // Never overwrite an already captured explicit key unless empty
     if (!answerKeyMap[qNum]) {
       answerKeyMap[qNum] = val;
     }
@@ -340,23 +380,65 @@ function splitBodyAndAnswerKey(allLines: string[]): {
     );
   };
 
+  // Multi-line accumulator for structured Answer / Answer Rubric entries (e.g. Q26-30 rubrics)
+  let activeKeyNum: number | null = null;
+  let activeKeyIsRubric = false;
+  let activeKeyLines: string[] = [];
+  let activeExplanationLines: string[] = [];
+  let collectingExplanation = false;
+
+  const flushActiveKey = () => {
+    if (activeKeyNum !== null) {
+      const joined = activeKeyLines.join('\n').trim();
+      if (joined) {
+        const val = normalizeAnswerKeyValue(joined, activeKeyIsRubric || activeKeyLines.length > 1);
+        if (val && !answerKeyMap[activeKeyNum]) {
+          answerKeyMap[activeKeyNum] = val;
+        }
+      }
+      if (activeKeyIsRubric) {
+        rubricQuestionNums.add(activeKeyNum);
+      }
+      const joinedExpl = activeExplanationLines.join('\n').trim();
+      if (joinedExpl && !explanationMap[activeKeyNum]) {
+        explanationMap[activeKeyNum] = joinedExpl;
+      }
+    }
+    activeKeyNum = null;
+    activeKeyIsRubric = false;
+    activeKeyLines = [];
+    activeExplanationLines = [];
+    collectingExplanation = false;
+  };
+
+  const explicitAnswerOrRubricRegex =
+    /^(?:Question\s+|Q\.?\s*|#)?(\d{1,3})\s*[.):]\s*(?:Correct\s+)?(Answer\s+Rubric|Scoring\s+Rubric|Rubric|Model\s+Answer|Sample\s+Answer|Answer|Ans)(?:\s*\(([^)]*)\))?\s*[:\-–—]?\s*(.*)$/i;
+
+  const rangeAnswerRegex =
+    /^(?:Questions?\s+|Q\.?\s*|#)?(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*[.):]\s*(?:(?:Correct\s+)?(?:Answer|Ans)(?:\s*\([^)]*\))?\s*[:\-–—]?\s*)?(.+)$/i;
+
+  const explanationLineRegex = /^(?:Explanation|Rationale|Justification|Note|Feedback)\s*[:\-–—]\s*(.*)$/i;
+
   for (let i = 0; i < keyLines.length; i++) {
     let line = keyLines[i].trim();
     if (!line) continue;
 
-    // Strip the leading `Answer Key:` label on the first key line, keeping inline answers if present
+    // Skip the opening Answer Key header line (keeping any inline answers if appended on the same line)
     if (i === 0) {
       line = line
         .replace(
-          /^(?:answer\s*key|answers|mark\s*scheme|marking\s*scheme|solutions|correct\s*answers|key)\s*[:\-–—]?\s*/i,
+          /^(?:(?:Part|Section)\s+[IVX\dA-Z]+[:.\-–—\s]\s*)?(?:Complete\s+|Official\s+|Detailed\s+|Full\s+|Exam\s+)?(?:Answer\s+Key|Answers|Mark(?:ing)?\s+Scheme|Solutions|Correct\s+Answers|Answer\s+Rubrics?)\s*[:\-–—]?\s*/i,
           ''
         )
         .trim();
       if (!line) continue;
+      // If remainder looks like a subtitle (e.g. "& Scoring Rubrics"), skip it
+      if (/^[&/]\s*[A-Za-z\s]+$/.test(line)) continue;
     }
 
-    // Skip section headers inside the Answer Key (e.g. `Section A: Multiple Choice (1-5)`)
+    // Section headers inside the Answer Key (e.g. `Part I: Multiple Choice` or `Section C: Short Answer`)
     if (SECTION_HEADER_LINE_REGEX.test(line)) {
+      flushActiveKey();
       const inspected = inspectSectionHeaderLine(line);
       if (inspected.trailingQuestionLine) {
         line = inspected.trailingQuestionLine;
@@ -364,16 +446,70 @@ function splitBodyAndAnswerKey(allLines: string[]): {
         continue;
       }
     }
-    if (isKeyTableHeader(line)) continue;
-    // Skip range subtitles like `Questions 1-5` or `Items 1–10`
-    if (/^(?:questions?|items?|problems?)\s+\d+\s*[-–—]\s*\d+/i.test(line)) continue;
+    if (isKeyTableHeader(line)) {
+      flushActiveKey();
+      continue;
+    }
+    // Skip range subtitles like `Questions 1-5` or `Items 1–10` (when no answer follows on the line)
+    if (/^(?:questions?|items?|problems?)\s+\d+\s*[-–—]\s*\d+\s*(?:\([^)]*\))?\s*[:\-–—]?\s*$/i.test(line)) {
+      flushActiveKey();
+      continue;
+    }
 
-    // 1. Check for a single-question composite Matching or Ordering answer line:
+    // 1. Explicit `N. Answer: ...` or `N. Answer Rubric (...): ...` (supports multi-line rubrics!)
+    const explicitMatch = line.match(explicitAnswerOrRubricRegex);
+    if (explicitMatch) {
+      flushActiveKey();
+      const qNum = parseInt(explicitMatch[1], 10);
+      const keyword = explicitMatch[2].toLowerCase();
+      const parenMeta = explicitMatch[3]?.trim();
+      const rest = explicitMatch[4].trim();
+      const isRubric = /rubric|model|sample/.test(keyword);
+
+      if (Number.isFinite(qNum) && qNum >= 1 && qNum <= 500) {
+        activeKeyNum = qNum;
+        activeKeyIsRubric = isRubric;
+        if (rest) {
+          activeKeyLines = [isRubric && parenMeta ? `(${parenMeta}) ${rest}` : rest];
+        } else if (isRubric && parenMeta) {
+          activeKeyLines = [`(${parenMeta})`];
+        } else {
+          activeKeyLines = [];
+        }
+      }
+      continue;
+    }
+
+    // 1b. Combined range answer line like `24-25. Answer: Carbon-12; 8`
+    const rangeAnsMatch = line.match(rangeAnswerRegex);
+    if (rangeAnsMatch) {
+      const startN = parseInt(rangeAnsMatch[1], 10);
+      const endN = parseInt(rangeAnsMatch[2], 10);
+      if (endN > startN && endN - startN <= 10) {
+        flushActiveKey();
+        const parts = rangeAnsMatch[3]
+          .split(/\s*[;|/]\s*|\s*,\s*(?=(?:\[\d+\]|\d+[.):])?)/)
+          .map((p) => p.replace(/^(?:\[\d+\]|\d+\s*[.):\-–—])\s*/, '').trim())
+          .filter(Boolean);
+        for (let k = 0; k <= endN - startN; k++) {
+          if (parts[k]) {
+            assignAnswer(String(startN + k), parts[k]);
+          }
+        }
+        continue;
+      }
+    }
+
+    // Guard against numbered rubric sub-criteria (e.g. `1. Defines...`, `1 pt: ...`) inside an active rubric
+    const isRubricContinuationNumber = (candidateNum: number): boolean =>
+      activeKeyIsRubric && activeKeyNum !== null && candidateNum <= activeKeyNum;
+
+    // 2. Check for a single-question composite Matching or Ordering answer line:
     //    e.g. `6. 1-C, 2-A, 3-B` or `7. B, D, C, A` or `6: Amount of Substance -> Mole; Pressure -> Pascal`
     const compositeMatch = line.match(
       /^(?:Question\s+|Q\.?\s*|#)?(\d{1,3})\s*[.):]\s+(.+)$/i
     );
-    if (compositeMatch) {
+    if (compositeMatch && !isRubricContinuationNumber(parseInt(compositeMatch[1], 10))) {
       const rest = compositeMatch[2].trim();
       const looksLikeCompositeAnswer =
         /(?:->|=>|→)/.test(rest) ||
@@ -382,12 +518,13 @@ function splitBodyAndAnswerKey(allLines: string[]): {
         /^(?:[A-E]\s*[-=:]\s*\d+\s*[,;]?\s*){2,}$/i.test(rest);
       const hasSecondInlineQuestion = /\s{2,}(?:Q\.?\s*|#)?\d{1,3}\s*[.):]\s+\S/.test(rest);
       if (looksLikeCompositeAnswer && !hasSecondInlineQuestion) {
+        flushActiveKey();
         assignAnswer(compositeMatch[1], rest);
         continue;
       }
     }
 
-    // 2. Check tabular pipe / tab / wide-space separated columns:
+    // 3. Check tabular pipe / tab / wide-space separated columns:
     //    e.g. `1 | C`, `1   C`, `1   C   6   True`, `1. C   2. C   3. B`
     const rawCells = line
       .replace(/^\|\s*/, '')
@@ -397,7 +534,7 @@ function splitBodyAndAnswerKey(allLines: string[]): {
       .filter(Boolean);
 
     if (rawCells.length >= 2) {
-      // Pattern 2a: Even number of cells alternating [Q#, Answer, Q#, Answer...]
+      // Pattern 3a: Even number of cells alternating [Q#, Answer, Q#, Answer...]
       let allAlternatingPairs = rawCells.length % 2 === 0;
       if (allAlternatingPairs) {
         for (let c = 0; c < rawCells.length; c += 2) {
@@ -408,6 +545,7 @@ function splitBodyAndAnswerKey(allLines: string[]): {
         }
       }
       if (allAlternatingPairs) {
+        flushActiveKey();
         for (let c = 0; c < rawCells.length; c += 2) {
           const numM = rawCells[c].match(/(\d{1,3})/);
           if (numM) assignAnswer(numM[1], rawCells[c + 1]);
@@ -415,42 +553,121 @@ function splitBodyAndAnswerKey(allLines: string[]): {
         continue;
       }
 
-      // Pattern 2b: Each cell is itself a punctuated entry like `1. C`, `2) B`, `3 -> A`
+      // Pattern 3b: Each cell is itself a punctuated entry like `1. C`, `2) B`, `3 -> A`
       let matchedCellCount = 0;
+      const pendingCellPairs: Array<[string, string]> = [];
       for (const cell of rawCells) {
         const cm = cell.match(
           /^(?:Question\s+|Q\.?\s*|#)?(\d{1,3})\s*(?:[.):]|->|=>|→|\s+[-–—]\s+)\s*(.+)$/i
         );
         if (cm) {
-          assignAnswer(cm[1], cm[2]);
+          pendingCellPairs.push([cm[1], cm[2]]);
           matchedCellCount++;
         }
       }
-      if (matchedCellCount > 0) continue;
+      if (matchedCellCount >= 2 || (matchedCellCount === 1 && activeKeyNum === null)) {
+        flushActiveKey();
+        for (const [nStr, vStr] of pendingCellPairs) {
+          assignAnswer(nStr, vStr);
+        }
+        continue;
+      }
     }
 
-    // 3. Inline comma/semicolon/space-separated entries on one line:
+    // 4. Inline comma/semicolon/space-separated entries on one line:
     //    e.g. `1. C, 2. C, 3. B` or `1) C  2) C  3) B` or `1 -> C, 2 -> B`
-    const inlineEntryRegex =
-      /(?:^|[\s,;])(?:Question\s+|Q\.?\s*|#)?(\d{1,3})\s*(?:[.):]|->|=>|→|\s+[-–—]\s+)\s*(.+?)(?=(?:\s*[,;]\s*|\s+)(?:Question\s+|Q\.?\s*|#)?\d{1,3}\s*(?:[.):]|->|=>|→|\s+[-–—]\s+)|$)/gi;
-    let inlineMatched = false;
-    let m: RegExpExecArray | null;
-    while ((m = inlineEntryRegex.exec(line)) !== null) {
-      assignAnswer(m[1], m[2]);
-      inlineMatched = true;
-    }
-    if (inlineMatched) continue;
+    //    Guard: Do NOT let rubric bullet points like `1 pt: Defines ...` or `1. States ...` match as Q1/Q2!
+    const looksLikeRubricPointsBullet =
+      activeKeyIsRubric && /^(?:[-•*]\s*)?\d{1,2}\s*(?:pts?|points?|marks?)\s*[:.\-–—]/i.test(line);
 
-    // 4. Bare single-space pair on its own line: `1 C`, `2 True`, `3 (B)`
+    if (!looksLikeRubricPointsBullet) {
+      // Single numbered entry on its own line (e.g. `26. The reaction shifts right...` or `1. C`)
+      const singleLineNumbered = line.match(
+        /^(?:Question\s+|Q\.?\s*|#)?(\d{1,3})\s*(?:[.):]|->|=>|→|\s+[-–—]\s+)\s*(.+)$/i
+      );
+      const hasMultipleInlineEntries =
+        /(?:\s*[,;]\s*|\s{2,})(?:Question\s+|Q\.?\s*|#)?\d{1,3}\s*(?:[.):]|->|=>|→|\s+[-–—]\s+)\s*\S/i.test(
+          line
+        );
+
+      if (singleLineNumbered && !hasMultipleInlineEntries) {
+        const qNum = parseInt(singleLineNumbered[1], 10);
+        if (!isRubricContinuationNumber(qNum)) {
+          flushActiveKey();
+          const valText = singleLineNumbered[2].trim();
+          if (Number.isFinite(qNum) && qNum >= 1 && qNum <= 500) {
+            activeKeyNum = qNum;
+            activeKeyIsRubric = valText.length > 35 && !/^(?:option|choice)?\s*[\(\[]?[A-E][\)\]]?\.?$/i.test(valText);
+            activeKeyLines = [valText];
+            continue;
+          }
+        }
+      }
+
+      if (!activeKeyIsRubric) {
+        const inlineEntryRegex =
+          /(?:^|[\s,;])(?:Question\s+|Q\.?\s*|#)?(\d{1,3})\s*(?:[.):]|->|=>|→|\s+[-–—]\s+)\s*(.+?)(?=(?:\s*[,;]\s*|\s+)(?:Question\s+|Q\.?\s*|#)?\d{1,3}\s*(?:[.):]|->|=>|→|\s+[-–—]\s+)|$)/gi;
+        const matches: Array<[string, string]> = [];
+        let m: RegExpExecArray | null;
+        while ((m = inlineEntryRegex.exec(line)) !== null) {
+          matches.push([m[1], m[2]]);
+        }
+        if (matches.length > 0) {
+          flushActiveKey();
+          for (const [nStr, vStr] of matches) {
+            assignAnswer(nStr, vStr);
+          }
+          continue;
+        }
+      }
+    }
+
+    // 5. Bare single-space pair on its own line: `1 C`, `2 True`, `3 (B)`
     const barePair = line.match(
       /^(?:Question\s+|Q\.?\s*|#)?(\d{1,3})\s+([(\[]?[A-E][)\]]?|True|False|T|F)$/i
     );
-    if (barePair) {
+    if (barePair && !isRubricContinuationNumber(parseInt(barePair[1], 10))) {
+      flushActiveKey();
       assignAnswer(barePair[1], barePair[2]);
+      continue;
+    }
+
+    // 6. Continuation lines for an active numbered Answer / Rubric entry
+    if (activeKeyNum !== null) {
+      const explMatch = line.match(explanationLineRegex);
+      if (explMatch && !activeKeyIsRubric && activeKeyLines.length > 0) {
+        collectingExplanation = true;
+        if (explMatch[1].trim()) {
+          activeExplanationLines.push(explMatch[1].trim());
+        }
+        continue;
+      }
+
+      if (collectingExplanation) {
+        activeExplanationLines.push(line);
+      } else if (activeKeyIsRubric || activeKeyLines.length === 0) {
+        activeKeyLines.push(line);
+      } else {
+        // Check if the active answer is already a short atomic key (`C`, `True`, `12.01`)
+        const firstNorm = normalizeAnswerKeyValue(activeKeyLines[0]);
+        const isAtomicShortKey =
+          /^[A-E]$/.test(firstNorm) ||
+          /^(?:true|false|t|f)$/i.test(firstNorm) ||
+          (firstNorm.length <= 24 && parseNumericValue(firstNorm, true) !== null);
+        if (isAtomicShortKey) {
+          // Treat extra prose beneath an atomic MCQ/T-F/Numeric key as explanation instead of corrupting the key
+          activeExplanationLines.push(line);
+          collectingExplanation = true;
+        } else {
+          activeKeyLines.push(line);
+        }
+      }
     }
   }
 
-  return { bodyLines, answerKeyMap };
+  flushActiveKey();
+
+  return { bodyLines, answerKeyMap, explanationMap, rubricQuestionNums };
 }
 
 function makeId(prefix: string, idx: number): string {
@@ -486,6 +703,7 @@ interface ParsedTwoColumnRow {
   rightLabel?: string;
   left: string;
   right: string;
+  isExplicitNumberedLettered?: boolean;
 }
 
 const MATCHING_TABLE_HEADER_LEFT =
@@ -517,27 +735,30 @@ function stripLeadingColumnLabel(
 
 /**
  * Attempts to parse a line as a two-column Term | Definition row for Matching questions.
- * Supports:
- * - Pipe tables (`Amount of Substance | Mole`, `| Pressure | Pascal |`)
- * - Tab-delimited rows (`Amount of Substance\tMole`)
- * - Arrow pairs (`Amount of Substance -> Mole`, `Amount of Substance → Mole`)
- * - Multi-space PDF columns (`Amount of Substance   Mole`, `1. Amount of Substance   A. Pascal`)
- * - Dash pairs inside explicit matching context (`Amount of Substance — Mole`)
+ * Strict guards prevent false positives on MCQ options containing chemical arrows (`→`)
+ * or colons (`:`), fill-in-the-blank lines containing `______`, and point badges like `(2 pts)`.
  */
 function parseTwoColumnPair(
   rawLine: string,
-  allowDashSeparator = false
+  options: { allowArrowAndDash?: boolean; explicitMatchingContext?: boolean } = {}
 ): ParsedTwoColumnRow | null {
+  const { allowArrowAndDash = false, explicitMatchingContext = false } = options;
   const line = rawLine.trim();
   if (!line || SECTION_HEADER_LINE_REGEX.test(line)) return null;
   if (/^(?:Answer|Ans|Correct\s*Answer)\s*:/i.test(line)) return null;
   // Do not treat Markdown table divider rows as pairs
   if (/^\|?[\s:-]+\|[\s:|-]+\|?$/.test(line)) return null;
+  // NEVER treat an MCQ option line (`A. 2H2 + O2 → 2H2O`, `B. Rate: fast`) as a matching row
+  if (MCQ_OPTION_LINE_REGEX.test(line)) return null;
+  // NEVER treat fill-in-the-blank lines (`____`) or bracketed table placeholders (`[24]`) as matching rows
+  if (/_{3,}/.test(line) || /\[\d{1,3}\]/.test(line)) return null;
+
+  const isExplicitNumLetter = EXPLICIT_NUMBERED_LETTERED_MATCH_ROW_REGEX.test(line);
 
   let rawLeft = '';
   let rawRight = '';
 
-  // 1. Pipe-delimited (`Amount of Substance | Mole`)
+  // 1. Pipe-delimited (`Amount of Substance | Mole`, `1. Term | A. Def`)
   if (line.includes('|')) {
     const cells = line
       .replace(/^\|\s*/, '')
@@ -545,7 +766,7 @@ function parseTwoColumnPair(
       .split('|')
       .map((s) => s.trim())
       .filter(Boolean);
-    if (cells.length === 2) {
+    if (cells.length === 2 && (explicitMatchingContext || isExplicitNumLetter)) {
       rawLeft = cells[0];
       rawRight = cells[1];
     }
@@ -557,14 +778,30 @@ function parseTwoColumnPair(
       .split(/\t+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    if (cells.length === 2) {
+    if (cells.length === 2 && (explicitMatchingContext || isExplicitNumLetter)) {
       rawLeft = cells[0];
       rawRight = cells[1];
     }
   }
 
-  // 3. Explicit arrow (`->`, `→`, `=>`)
-  if (!rawLeft && /\s*(?:->|→|=>)\s*/.test(line)) {
+  // 3. Wide-gap PDF columns (2+ spaces, typically 3 spaces from extractPdfPagesWithLayout)
+  if (!rawLeft && /\s{2,}/.test(line)) {
+    const cells = line
+      .split(/\s{2,}/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (cells.length === 2 && (explicitMatchingContext || isExplicitNumLetter)) {
+      const bothOptionLetters =
+        /^\(?[A-E]\)?[.):]\s+/.test(cells[0]) && /^\(?[A-E]\)?[.):]\s+/.test(cells[1]);
+      if (!bothOptionLetters) {
+        rawLeft = cells[0];
+        rawRight = cells[1];
+      }
+    }
+  }
+
+  // 4. Explicit arrow (`->`, `→`, `=>`) ONLY inside explicit matching context (never chemistry MCQs)
+  if (!rawLeft && allowArrowAndDash && /\s*(?:->|→|=>)\s*/.test(line)) {
     const cells = line
       .split(/\s*(?:->|→|=>)\s*/)
       .map((s) => s.trim())
@@ -575,25 +812,8 @@ function parseTwoColumnPair(
     }
   }
 
-  // 4. Wide-gap PDF columns (2+ spaces, typically 3 spaces from extractPdfPagesWithLayout)
-  if (!rawLeft && /\s{2,}/.test(line)) {
-    const cells = line
-      .split(/\s{2,}/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (cells.length === 2) {
-      // Guard: never mistake two inline MCQ options (`A. Mitosis   B. Meiosis`) for a matching pair
-      const bothOptionLetters =
-        /^\(?[A-E]\)?[.):]\s+/.test(cells[0]) && /^\(?[A-E]\)?[.):]\s+/.test(cells[1]);
-      if (!bothOptionLetters) {
-        rawLeft = cells[0];
-        rawRight = cells[1];
-      }
-    }
-  }
-
-  // 5. Spaced dash separator inside explicit matching context (`Amount of Substance — Mole`)
-  if (!rawLeft && allowDashSeparator && /\s+[—–-]\s+/.test(line)) {
+  // 5. Spaced dash separator ONLY inside explicit matching context (`Amount of Substance — Mole`)
+  if (!rawLeft && allowArrowAndDash && /\s+[—–-]\s+/.test(line)) {
     const cells = line
       .split(/\s+[—–-]\s+/)
       .map((s) => s.trim())
@@ -608,6 +828,8 @@ function parseTwoColumnPair(
   if (rawLeft.length > 140 || rawRight.length > 180) return null;
   // Ignore prompt sentences ending with `?` or `:` on the left
   if (/[?:]$/.test(rawLeft)) return null;
+  // Ignore trailing point badges like `(2 pts)` or `[3 marks]`
+  if (/^[\(\[]\s*\d+\s*(?:pts?|points?|marks?)\s*[\)\]]$/i.test(rawRight)) return null;
 
   const leftParsed = stripLeadingColumnLabel(rawLeft);
   const rightParsed = stripLeadingColumnLabel(rawRight);
@@ -620,6 +842,7 @@ function parseTwoColumnPair(
     rightLabel: rightParsed.label,
     left: leftParsed.text,
     right: rightParsed.text,
+    isExplicitNumberedLettered: isExplicitNumLetter,
   };
 }
 
@@ -727,26 +950,109 @@ function isSequenceAnswerKey(resolvedKey: string): boolean {
 
 interface ParsedQuestionBlock {
   number: number;
+  rangeEnd?: number;
   sectionKind: SectionKind;
   lines: string[];
 }
 
 /**
+ * Builds individual `fill_blank` ExamQuestions for a combined-range block (e.g. `24-25.`)
+ * containing bracketed placeholders `[24]` and `[25]` or table blanks, mapping each question
+ * strictly to its corresponding Answer Key entry (`answerKeyMap[24]`, `answerKeyMap[25]`).
+ */
+function buildRangeFillBlankQuestions(
+  startNum: number,
+  endNum: number,
+  rawPromptText: string,
+  answerKeyMap: Record<number, string>,
+  explanationMap: Record<number, string>,
+  idStartIdx: number
+): ExamQuestion[] {
+  const results: ExamQuestion[] = [];
+  const rangeCount = endNum - startNum + 1;
+
+  for (let offset = 0; offset < rangeCount; offset++) {
+    const qNum = startNum + offset;
+    const keyVal = (answerKeyMap[qNum] || '').trim();
+    const explVal = explanationMap[qNum];
+    const tokenReplacement = `{{${keyVal || 'blank'}}}`;
+
+    // Match `[24]`, `___ [24]`, `[24] ___`, or `(24)` when used as a fill-in placeholder
+    const bracketPlaceholderRegex = new RegExp(
+      `(?:_{2,}\\s*)?\\[${qNum}\\](?:\\s*_{2,})?`,
+      'g'
+    );
+    const parenPlaceholderRegex = new RegExp(
+      `(?:_{2,}\\s*)?\\(${qNum}\\)(?:\\s*_{2,})?`,
+      'g'
+    );
+
+    let itemPrompt = rawPromptText;
+    if (bracketPlaceholderRegex.test(itemPrompt)) {
+      bracketPlaceholderRegex.lastIndex = 0;
+      itemPrompt = itemPrompt.replace(bracketPlaceholderRegex, tokenReplacement);
+    } else if (parenPlaceholderRegex.test(itemPrompt)) {
+      parenPlaceholderRegex.lastIndex = 0;
+      itemPrompt = itemPrompt.replace(parenPlaceholderRegex, tokenReplacement);
+    } else if (/_{3,}/.test(itemPrompt)) {
+      let blankIdx = 0;
+      let replaced = false;
+      itemPrompt = itemPrompt.replace(/_{3,}/g, (matchStr) => {
+        const currentIdx = blankIdx++;
+        if (currentIdx === offset) {
+          replaced = true;
+          return tokenReplacement;
+        }
+        return matchStr;
+      });
+      if (!replaced) {
+        itemPrompt = itemPrompt.replace(/_{3,}/, tokenReplacement);
+      }
+    } else {
+      itemPrompt = `${itemPrompt}\n\nItem ${qNum}: ${tokenReplacement}`;
+    }
+
+    // Prefix clear item context when multiple questions share the same stem/table
+    const finalPrompt = `[Question ${qNum}] ${itemPrompt.trim()}`;
+
+    results.push({
+      id: makeId('q-pdf', idStartIdx + offset),
+      type: 'fill_blank',
+      prompt: finalPrompt,
+      blankAnswers: keyVal ? [[keyVal]] : [['']],
+      explanation: explVal,
+      points: 1,
+      tags: ['PDF Import'],
+    });
+  }
+
+  return results;
+}
+
+/**
  * Parses extracted PDF lines into structured StudyFey ExamQuestions (MCQ, True/False,
  * Matching, Sequence/Ordering, Fill-in-the-Blank, Numeric, or Short Answer) and merges
- * any detected Answer Key strictly by explicit question number.
+ * any detected Answer Key & Rubrics strictly by explicit question number.
  */
 export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseResult {
-  const allLines = pages
-    .flatMap((p) => p.lines)
-    .filter((l) => !/^page\s+\d+(?:\s+of\s+\d+)?$/i.test(l.trim()) && !/^\d+$/.test(l.trim()));
+  // 1. Strip running page headers/footers (e.g. `...Examination`, `Page X of Y`) before splitting
+  const allLines = pages.flatMap((p) =>
+    p.lines
+      .map((l) => l.trim())
+      .filter((l, idx, arr) => !isRunningHeaderOrFooter(l, idx === 0 || idx === arr.length - 1))
+  );
 
-  const { bodyLines, answerKeyMap } = splitBodyAndAnswerKey(allLines);
+  // 2. Strictly split Question Body vs. Answer Key so Answer Key lines are NEVER parsed as questions
+  const { bodyLines, answerKeyMap, explanationMap, rubricQuestionNums } =
+    splitBodyAndAnswerKey(allLines);
   const normalizedLines = expandInlineOptionLines(bodyLines);
 
   // Split into question blocks while cleanly stripping Section headers so they NEVER
-  // bleed into option D / prompts, and grouping Matching two-column rows into ONE block.
+  // bleed into option D / prompts, supporting combined range items (`24-25.`), and
+  // grouping explicit Matching two-column rows into ONE block.
   const blocks: ParsedQuestionBlock[] = [];
+  const qRangeStartRegex =
+    /^(?:Questions?\s+|Q\.?\s*)?(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*[.):]\s*(.*)$/i;
   const qStartRegex = /^(?:Question\s+|Q\.?\s*)?(\d{1,3})\s*[.):]\s+(.+)$/i;
 
   const parserState: {
@@ -761,15 +1067,22 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
     syntheticBlockNumber: 1000,
   };
 
+  const getLastRealQuestionNum = (): number =>
+    blocks
+      .filter((b) => b.number < 1000)
+      .reduce((max, b) => Math.max(max, b.rangeEnd ?? b.number), 0);
+
   const pushNewBlock = (
     num: number,
     firstLine: string,
-    sectionKind: SectionKind
+    sectionKind: SectionKind,
+    rangeEnd?: number
   ): ParsedQuestionBlock => {
     const block: ParsedQuestionBlock = {
       number: num,
+      rangeEnd,
       sectionKind,
-      lines: [firstLine],
+      lines: firstLine ? [firstLine] : [],
     };
     blocks.push(block);
     parserState.activeBlock = block;
@@ -821,36 +1134,46 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
       continue;
     }
 
-    // 3. Detect if we are inside a Matching section or an active Matching question block
+    // 3. Check if we are strictly inside an explicit Matching context (NOT inside an MCQ or range table)
     const currentBlock = parserState.activeBlock;
-    const activeBlockLooksMatching =
+    const activeBlockIsRange = Boolean(currentBlock?.rangeEnd);
+    const activeBlockHasMcqOptions =
+      currentBlock !== null && currentBlock.lines.some((l) => MCQ_OPTION_LINE_REGEX.test(l.trim()));
+    const activeBlockExplicitMatching =
       currentBlock !== null &&
+      !activeBlockIsRange &&
+      !activeBlockHasMcqOptions &&
       (currentBlock.sectionKind === 'matching' ||
-        /\bmatch(?:ing)?\b/i.test(currentBlock.lines[0] || '') ||
-        currentBlock.lines.some((l) => parseTwoColumnPair(l, false) !== null));
+        /\bmatch(?:ing|es)?\b/i.test(currentBlock.lines[0] || ''));
 
-    const pairOnLine = parseTwoColumnPair(
-      line,
-      parserState.currentSectionKind === 'matching' || activeBlockLooksMatching
-    );
+    const explicitMatchingContext =
+      !activeBlockIsRange &&
+      !activeBlockHasMcqOptions &&
+      (parserState.currentSectionKind === 'matching' || activeBlockExplicitMatching);
 
-    if (pairOnLine && (parserState.currentSectionKind === 'matching' || activeBlockLooksMatching)) {
+    const pairOnLine = parseTwoColumnPair(line, {
+      allowArrowAndDash: explicitMatchingContext,
+      explicitMatchingContext,
+    });
+
+    if (pairOnLine && (explicitMatchingContext || pairOnLine.isExplicitNumberedLettered)) {
       const targetBlock =
-        parserState.activeBlock ??
-        pushNewBlock(
-          parserState.syntheticBlockNumber++,
-          parserState.pendingSectionInstruction ||
-            'Match each item in the left column with its corresponding match:',
-          'matching'
-        );
+        parserState.activeBlock && !activeBlockIsRange && !activeBlockHasMcqOptions
+          ? parserState.activeBlock
+          : pushNewBlock(
+              parserState.syntheticBlockNumber++,
+              parserState.pendingSectionInstruction ||
+                'Match each item in the left column with its corresponding match:',
+              'matching'
+            );
       targetBlock.lines.push(line);
       handleDetachedSection();
       continue;
     }
 
-    // Skip standalone table header rows inside a matching section so they don't pollute blocks
+    // Skip standalone table header rows inside an explicit matching section so they don't pollute blocks
     if (
-      (parserState.currentSectionKind === 'matching' || activeBlockLooksMatching) &&
+      explicitMatchingContext &&
       (line.includes('|') || /\s{2,}/.test(line) || line.includes('\t'))
     ) {
       const hdrCells = line
@@ -865,19 +1188,36 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
       }
     }
 
-    // 4. Numbered question start (`1.`, `1)`, `Q1.`, `Question 1:`)
+    // 4a. Combined range question start (`24-25.`, `24–25:`, `Questions 24-25.`)
+    const rangeMatch = line.match(qRangeStartRegex);
+    if (rangeMatch) {
+      const startNum = parseInt(rangeMatch[1], 10);
+      const endNum = parseInt(rangeMatch[2], 10);
+      const rest = rangeMatch[3].trim();
+      const lastRealNum = getLastRealQuestionNum();
+      if (
+        startNum >= 1 &&
+        endNum > startNum &&
+        endNum <= 300 &&
+        endNum - startNum <= 10 &&
+        (lastRealNum === 0 || startNum >= lastRealNum || startNum === 1)
+      ) {
+        pushNewBlock(startNum, rest, parserState.currentSectionKind, endNum);
+        handleDetachedSection();
+        continue;
+      }
+    }
+
+    // 4b. Standard numbered question start (`1.`, `1)`, `Q1.`, `Question 1:`)
     const match = line.match(qStartRegex);
     if (match) {
       const num = parseInt(match[1], 10);
       const rest = match[2].trim();
-      const lastRealNum = blocks
-        .filter((b) => b.number < 1000)
-        .reduce((max, b) => Math.max(max, b.number), 0);
+      const lastRealNum = getLastRealQuestionNum();
 
-      // Guard against numbered matching rows (`1. Amount of Substance | Mole`) starting separate blocks
       const isNumberedMatchingRow =
         pairOnLine !== null &&
-        (parserState.currentSectionKind === 'matching' || activeBlockLooksMatching);
+        (explicitMatchingContext || Boolean(pairOnLine.isExplicitNumberedLettered));
 
       if (
         !isNumberedMatchingRow &&
@@ -885,7 +1225,6 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
         num <= 300 &&
         (lastRealNum === 0 || num >= lastRealNum || num === 1)
       ) {
-        // Also strip any stray trailing question number from section bleed
         pushNewBlock(num, rest, parserState.currentSectionKind);
         handleDetachedSection();
         continue;
@@ -904,35 +1243,59 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
       if (!parserState.pendingSectionInstruction && line.length >= 6) {
         parserState.pendingSectionInstruction = line;
       }
-    } else if (pairOnLine) {
-      // Unnumbered standalone two-column matching table outside a named section
-      const created = pushNewBlock(
-        parserState.syntheticBlockNumber++,
-        parserState.pendingSectionInstruction || 'Match each item with its corresponding pair:',
-        'matching'
-      );
-      created.lines.push(line);
     }
 
     handleDetachedSection();
   }
 
-  const optionRegex = /^\(?([A-E])\)?[.):]\s+(.+)$/;
   const bulletOrStepRegex = /^(?:[-•*]|(?:\(?(\d{1,2}|[ivx]{1,4})\)?[.):]))\s+(.+)$/i;
   const inlineAnswerRegex = /^(?:Answer|Ans|Correct\s*Answer)\s*:\s*(.+)$/i;
+
+  const existingBlockNumbers = new Set<number>(
+    blocks.filter((b) => b.number < 1000).map((b) => b.number)
+  );
 
   const questions: ExamQuestion[] = [];
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const block = blocks[bIdx];
+
+    // Special path: Combined range item (`24-25.`) -> split into separate `fill_blank` questions
+    if (block.rangeEnd && block.rangeEnd > block.number) {
+      const cleanedRangeLines = block.lines
+        .map((l) => stripTrailingSectionHeaderFromContentLine(l.trim()).cleanedLine)
+        .filter((l) => l && !SECTION_HEADER_LINE_REGEX.test(l));
+      const rangePromptText = cleanedRangeLines.join('\n').trim();
+      if (rangePromptText) {
+        const splitQuestions = buildRangeFillBlankQuestions(
+          block.number,
+          block.rangeEnd,
+          rangePromptText,
+          answerKeyMap,
+          explanationMap,
+          questions.length
+        );
+        questions.push(...splitQuestions);
+      }
+      continue;
+    }
+
     const promptLines: string[] = [];
     const parsedOptions: Array<{ letter: string; text: string }> = [];
     const parsedTwoColRows: ParsedTwoColumnRow[] = [];
     const parsedSteps: Array<{ label?: string; text: string }> = [];
     let inlineAns: string | undefined;
+    let sawExplicitMatchingHeaderRow = false;
 
-    const allowDashMatching =
-      block.sectionKind === 'matching' || /\bmatch(?:ing)?\b/i.test(block.lines[0] || '');
+    const blockHasExplicitMatchingLabel =
+      block.sectionKind === 'matching' || /\bmatch(?:ing|es)?\b/i.test(block.lines[0] || '');
+
+    // Pre-scan whether this block contains standard A.-D. MCQ options so we NEVER misclassify
+    // an MCQ (even one with chemical arrows `→` or colons `:`) as `matching`.
+    const blockMcqOptionCount = block.lines.filter((l) =>
+      MCQ_OPTION_LINE_REGEX.test(l.trim())
+    ).length;
+    const blockIsStandardMcq = blockMcqOptionCount >= 2;
 
     for (let lIdx = 0; lIdx < block.lines.length; lIdx++) {
       const rawLine = block.lines[lIdx].trim();
@@ -949,18 +1312,22 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
         continue;
       }
 
-      // Check for two-column matching table row (after prompt line, or any line with pipe/tab/arrow/wide-gap)
-      const twoCol =
-        lIdx > 0 || block.sectionKind === 'matching'
-          ? parseTwoColumnPair(line, allowDashMatching)
-          : null;
-      if (twoCol) {
-        parsedTwoColRows.push(twoCol);
+      // Check standard MCQ options (`A.`, `B.`, `C.`, `D.`, `E.`) BEFORE matching detection!
+      const optMatch = line.match(MCQ_OPTION_LINE_REGEX);
+      if (optMatch) {
+        parsedOptions.push({
+          letter: optMatch[1].toUpperCase(),
+          text: optMatch[2].trim(),
+        });
         continue;
       }
 
-      // Skip table header rows inside a matching block
-      if (allowDashMatching && (line.includes('|') || /\s{2,}/.test(line) || line.includes('\t'))) {
+      // Check for matching table header row inside explicit matching context
+      if (
+        !blockIsStandardMcq &&
+        blockHasExplicitMatchingLabel &&
+        (line.includes('|') || /\s{2,}/.test(line) || line.includes('\t'))
+      ) {
         const hdrCells = line
           .replace(/^\|\s*/, '')
           .replace(/\s*\|$/, '')
@@ -968,17 +1335,25 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
           .map((s) => s.trim())
           .filter(Boolean);
         if (hdrCells.length === 2 && isMatchingTableHeaderRow(hdrCells[0], hdrCells[1])) {
+          sawExplicitMatchingHeaderRow = true;
           continue;
         }
       }
 
-      const optMatch = line.match(optionRegex);
-      if (optMatch) {
-        parsedOptions.push({
-          letter: optMatch[1].toUpperCase(),
-          text: optMatch[2].trim(),
-        });
-        continue;
+      // Only parse two-column matching rows when NOT a standard MCQ block
+      if (!blockIsStandardMcq) {
+        const explicitMatchCtx = blockHasExplicitMatchingLabel || sawExplicitMatchingHeaderRow;
+        const twoCol =
+          lIdx > 0 || block.sectionKind === 'matching'
+            ? parseTwoColumnPair(line, {
+                allowArrowAndDash: explicitMatchCtx,
+                explicitMatchingContext: explicitMatchCtx,
+              })
+            : null;
+        if (twoCol) {
+          parsedTwoColRows.push(twoCol);
+          continue;
+        }
       }
 
       if (lIdx > 0 && parsedOptions.length === 0) {
@@ -1006,16 +1381,62 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
     const rawPrompt = promptLines.join('\n').trim();
     // Strictly look up Answer Key by explicit question number `block.number` (NEVER bIdx)
     const explicitKey = block.number < 1000 ? answerKeyMap[block.number] : undefined;
+    const explicitExplanation = block.number < 1000 ? explanationMap[block.number] : undefined;
+    const isRubricKey = block.number < 1000 && rubricQuestionNums.has(block.number);
     const resolvedKey = (inlineAns || explicitKey || '').trim();
 
-    // 1. Matching detection (2+ two-column term/definition pairs)
-    if (parsedTwoColRows.length >= 2) {
+    // Check if an un-ranged numbered block (e.g. `24. Complete the table...`) contains bracketed
+    // placeholders `[24]` and `[25]` for consecutive items not present as separate blocks
+    if (
+      block.number < 1000 &&
+      parsedOptions.length === 0 &&
+      rawPrompt.includes(`[${block.number}]`) &&
+      rawPrompt.includes(`[${block.number + 1}]`) &&
+      !existingBlockNumbers.has(block.number + 1)
+    ) {
+      let inferredEnd = block.number + 1;
+      while (
+        inferredEnd - block.number < 10 &&
+        rawPrompt.includes(`[${inferredEnd + 1}]`) &&
+        !existingBlockNumbers.has(inferredEnd + 1)
+      ) {
+        inferredEnd++;
+      }
+      const splitQuestions = buildRangeFillBlankQuestions(
+        block.number,
+        inferredEnd,
+        rawPrompt,
+        answerKeyMap,
+        explanationMap,
+        questions.length
+      );
+      questions.push(...splitQuestions);
+      continue;
+    }
+
+    // 1. Strict Matching detection:
+    //    ONLY classify as `matching` when there are NO standard A.-D. MCQ options, NO `______`
+    //    fill-in-the-blank prompt, AND either an explicit "Match" table/section OR >= 2 explicit
+    //    numbered-left (`1., 2., 3.`) paired with lettered-right (`A., B., C.`) rows.
+    const explicitNumberedLetteredRows = parsedTwoColRows.filter(
+      (r) => r.isExplicitNumberedLettered
+    ).length;
+    const qualifiesAsMatching =
+      parsedOptions.length < 2 &&
+      !/_{3,}/.test(rawPrompt) &&
+      parsedTwoColRows.length >= 2 &&
+      (blockHasExplicitMatchingLabel ||
+        sawExplicitMatchingHeaderRow ||
+        explicitNumberedLetteredRows >= 2);
+
+    if (qualifiesAsMatching) {
       const matchingPairs = alignMatchingPairsWithAnswerKey(parsedTwoColRows, resolvedKey);
       questions.push({
-        id: makeId('q-pdf', bIdx),
+        id: makeId('q-pdf', questions.length),
         type: 'matching',
         prompt: rawPrompt || 'Match each item with its corresponding pair:',
         matchingPairs,
+        explanation: explicitExplanation,
         points: matchingPairs.length,
         tags: ['PDF Import'],
       });
@@ -1050,10 +1471,11 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
           resolvedKey
         );
         questions.push({
-          id: makeId('q-pdf', bIdx),
+          id: makeId('q-pdf', questions.length),
           type: 'sequence',
           prompt: rawPrompt,
           sequenceItems,
+          explanation: explicitExplanation,
           points: sequenceItems.length,
           tags: ['PDF Import'],
         });
@@ -1068,17 +1490,18 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
         resolvedKey
       );
       questions.push({
-        id: makeId('q-pdf', bIdx),
+        id: makeId('q-pdf', questions.length),
         type: 'sequence',
         prompt: rawPrompt,
         sequenceItems,
+        explanation: explicitExplanation,
         points: sequenceItems.length,
         tags: ['PDF Import'],
       });
       continue;
     }
 
-    // 3. MCQ detection (2+ lettered options)
+    // 3. MCQ detection (2+ standard A.-E. options — ALWAYS MCQ even with `→` or `:` inside options)
     if (parsedOptions.length >= 2) {
       const options: ExamOption[] = parsedOptions.map((o, idx) => ({
         id: makeId('opt', idx),
@@ -1108,42 +1531,28 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
       }
 
       questions.push({
-        id: makeId('q-pdf', bIdx),
+        id: makeId('q-pdf', questions.length),
         type: 'mcq',
         prompt: rawPrompt,
         options,
         correctOptionId,
+        explanation: explicitExplanation,
         points: 1,
         tags: ['PDF Import'],
       });
       continue;
     }
 
-    // 4. True / False detection
-    const isTfPrompt =
-      block.sectionKind === 'true_false' ||
-      /\btrue\s*(?:or|\/)\s*false\b|\(t\s*\/\s*f\)/i.test(rawPrompt) ||
-      /^(?:true|false|t|f)$/i.test(resolvedKey);
-    if (isTfPrompt) {
-      const isTrue = resolvedKey ? /^(?:true|t)$/i.test(resolvedKey) : true;
-      questions.push({
-        id: makeId('q-pdf', bIdx),
-        type: 'true_false',
-        prompt: rawPrompt,
-        correctBoolean: isTrue,
-        points: 1,
-        tags: ['PDF Import'],
-      });
-      continue;
-    }
-
-    // 5. Fill-in-the-Blank detection (`____`)
+    // 4. Fill-in-the-Blank detection (`___` 3+ underscores without A.-D. options)
     if (/_{3,}|\{\{[^}]+\}\}/.test(rawPrompt)) {
+      const blankCount = (rawPrompt.match(/_{3,}/g) || []).length;
       const blankParts = resolvedKey
-        ? resolvedKey
-            .split(/[;,|]/)
-            .map((s) => s.trim())
-            .filter(Boolean)
+        ? blankCount > 1
+          ? resolvedKey
+              .split(/[;,|]/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [resolvedKey]
         : [];
       let slotCounter = 0;
       const normalizedPrompt = rawPrompt.replace(/_{3,}/g, () => {
@@ -1151,42 +1560,70 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
         return ans ? `{{${ans}}}` : '{{blank}}';
       });
       questions.push({
-        id: makeId('q-pdf', bIdx),
+        id: makeId('q-pdf', questions.length),
         type: 'fill_blank',
         prompt: normalizedPrompt,
         blankAnswers: blankParts.length > 0 ? blankParts.map((a) => [a]) : [['']],
+        explanation: explicitExplanation,
         points: 1,
         tags: ['PDF Import'],
       });
       continue;
     }
 
-    // 6. Numeric detection (if answer key is a pure number / fraction / scientific notation)
-    if (resolvedKey && parseNumericValue(resolvedKey, true) !== null && resolvedKey.length <= 24) {
+    // 5. True / False detection
+    const isTfPrompt =
+      block.sectionKind === 'true_false' ||
+      /\btrue\s*(?:or|\/)\s*false\b|\(t\s*\/\s*f\)/i.test(rawPrompt) ||
+      /^(?:true|false|t|f)$/i.test(resolvedKey);
+    if (isTfPrompt) {
+      const isTrue = resolvedKey ? /^(?:true|t)$/i.test(resolvedKey) : true;
       questions.push({
-        id: makeId('q-pdf', bIdx),
+        id: makeId('q-pdf', questions.length),
+        type: 'true_false',
+        prompt: rawPrompt,
+        correctBoolean: isTrue,
+        explanation: explicitExplanation,
+        points: 1,
+        tags: ['PDF Import'],
+      });
+      continue;
+    }
+
+    // 6. Numeric detection (only when NOT a rubric/short_answer section and key is a concise number)
+    if (
+      !isRubricKey &&
+      block.sectionKind !== 'short_answer' &&
+      resolvedKey &&
+      parseNumericValue(resolvedKey, true) !== null &&
+      resolvedKey.length <= 24
+    ) {
+      questions.push({
+        id: makeId('q-pdf', questions.length),
         type: 'numeric',
         prompt: rawPrompt,
         numericAnswer: resolvedKey,
         numericTolerance: 0.01,
         stripNumericUnits: true,
+        explanation: explicitExplanation,
         points: 1,
         tags: ['PDF Import'],
       });
       continue;
     }
 
-    // 7. Fallback: Short Answer
+    // 7. Fallback: Short Answer (populates `modelAnswer` from Answer Key / Answer Rubric)
     const finalPrompt =
       parsedSteps.length > 0
         ? `${rawPrompt}\n${parsedSteps.map((s) => `- ${s.text}`).join('\n')}`
         : rawPrompt;
 
     questions.push({
-      id: makeId('q-pdf', bIdx),
+      id: makeId('q-pdf', questions.length),
       type: 'short_answer',
       prompt: finalPrompt,
       modelAnswer: resolvedKey || '',
+      explanation: explicitExplanation,
       points: 1,
       tags: ['PDF Import'],
     });
