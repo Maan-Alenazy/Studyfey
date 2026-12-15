@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist';
-import { openPdfDocumentFromBlob } from '../utils/pdfStreamLoader';
+import { cleanupPdfPageProxy, openPdfDocumentFromBlob } from '../utils/pdfStreamLoader';
 import {
   ChevronLeft,
   ChevronRight,
@@ -91,6 +91,83 @@ interface PinchGestureState {
   rectTop: number;
 }
 
+interface PageLogicalDims {
+  width: number;
+  height: number;
+}
+
+const DEFAULT_DOC_PAGE_DIMS: PageLogicalDims = { width: 820, height: 1060 };
+
+interface DocPageSlotProps {
+  pageNumber: number;
+  totalPages: number;
+  sourceFileType: 'pdf' | 'epub';
+  scaledWidth: number;
+  scaledHeight: number;
+  isHorizontal: boolean;
+  onRegisterSlot: (pageNumber: number, el: HTMLDivElement | null) => void;
+  children?: React.ReactNode;
+}
+
+/**
+ * Lightweight fixed-height slot rendered for every page (1..totalPages) in continuous mode.
+ * Off-window pages render a static placeholder at the exact zoomed page height so
+ * scrollHeight stays locked and never jumps as canvases mount/unmount in the ±2 sliding window.
+ */
+const DocPageSlot: React.FC<DocPageSlotProps> = React.memo(
+  ({
+    pageNumber,
+    totalPages,
+    sourceFileType,
+    scaledWidth,
+    scaledHeight,
+    isHorizontal,
+    onRegisterSlot,
+    children,
+  }) => {
+    const slotRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+      const el = slotRef.current;
+      onRegisterSlot(pageNumber, el);
+      return () => {
+        onRegisterSlot(pageNumber, null);
+      };
+    }, [pageNumber, onRegisterSlot]);
+
+    return (
+      <div
+        ref={slotRef}
+        data-doc-page={pageNumber}
+        style={{
+          width: `${scaledWidth}px`,
+          height: `${scaledHeight}px`,
+          minHeight: `${scaledHeight}px`,
+          overflowAnchor: 'none',
+        }}
+        className={`relative mx-auto flex-shrink-0 ${isHorizontal ? 'snap-center' : ''}`}
+      >
+        {children ?? (
+          <div
+            aria-hidden="true"
+            style={{
+              width: `${scaledWidth}px`,
+              height: `${scaledHeight}px`,
+              minHeight: `${scaledHeight}px`,
+              overflowAnchor: 'none',
+            }}
+            className="relative rounded-xl border border-zinc-800/80 bg-zinc-900/70 flex items-center justify-center select-none pointer-events-none"
+          >
+            <span className="text-xs font-mono text-zinc-500">
+              {sourceFileType === 'epub' ? 'Chapter' : 'Page'} {pageNumber} / {totalPages}
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+
 export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
   noteId,
   title,
@@ -135,16 +212,30 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
   const [parsedEpub, setParsedEpub] = useState<ParsedEpub | null>(null);
   const [epubPaper, setEpubPaper] = useState<EpubPaperMode>('light');
 
-  // Scroll container, page element registry, and two-finger pinch-to-zoom tracking
+  // Scroll container, page element registry, IntersectionObserver tracking, and two-finger pinch-to-zoom tracking
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageElMapRef = useRef<Map<number, HTMLDivElement>>(new Map());
-  const programmaticScrollRef = useRef<number>(0);
+  const activePageObserverRef = useRef<IntersectionObserver | null>(null);
+  const visiblePageMetricsRef = useRef<
+    Map<number, { ratio: number; coverage: number; centerDist: number }>
+  >(new Map());
+  const currentPageRef = useRef<number>(1);
+  const programmaticScrollUntilRef = useRef<number>(0);
   const touchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const isPinchingRef = useRef<boolean>(false);
   const pinchCooldownUntilRef = useRef<number>(0);
   const pinchGestureRef = useRef<PinchGestureState | null>(null);
   const pinchScrollRafRef = useRef<number | null>(null);
   const cancelTouchStrokeMapRef = useRef<Map<number, () => void>>(new Map());
+
+  // Exact 1x logical page dimensions (pre-calculated from Page 1 + per-page overrides for mixed orientations)
+  const [defaultPageDims, setDefaultPageDims] = useState<PageLogicalDims>(DEFAULT_DOC_PAGE_DIMS);
+  const defaultPageDimsRef = useRef<PageLogicalDims>(DEFAULT_DOC_PAGE_DIMS);
+  const [pageDimsOverrides, setPageDimsOverrides] = useState<Record<number, PageLogicalDims>>({});
+
+  useEffect(() => {
+    currentPageRef.current = currentPage;
+  }, [currentPage]);
 
   // Per-page ink stats + toolbar action dispatch signal
   const [activePageStats, setActivePageStats] = useState<{
@@ -197,6 +288,8 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
       setCurrentPage(1);
       setPdfDoc(null);
       setParsedEpub(null);
+      setPageDimsOverrides({});
+      visiblePageMetricsRef.current.clear();
 
       try {
         const record = await getFileBlob(sourceBlobId);
@@ -218,12 +311,38 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
             return;
           }
           loadedPdf = doc;
+
+          // Pre-calculate exact 1x logical aspect ratio from Page 1 BEFORE rendering slots
+          let initialDims = DEFAULT_DOC_PAGE_DIMS;
+          try {
+            const firstPage = await doc.getPage(1);
+            try {
+              const vp = firstPage.getViewport({ scale: 1 });
+              if (vp.width > 0 && vp.height > 0) {
+                const baseScale = 820 / Math.max(1, vp.width);
+                initialDims = {
+                  width: Math.round(vp.width * baseScale),
+                  height: Math.round(vp.height * baseScale),
+                };
+              }
+            } finally {
+              cleanupPdfPageProxy(firstPage);
+            }
+          } catch {
+            // fallback to default portrait page dimensions
+          }
+          if (cancelled) return;
+
+          defaultPageDimsRef.current = initialDims;
+          setDefaultPageDims(initialDims);
           setPdfDoc(doc);
           setTotalPages(doc.numPages);
           onPageCountResolved?.(doc.numPages);
         } else {
           const epub = await parseEpubFromBlob(record.blob, sourceBlobId);
           if (cancelled) return;
+          defaultPageDimsRef.current = DEFAULT_DOC_PAGE_DIMS;
+          setDefaultPageDims(DEFAULT_DOC_PAGE_DIMS);
           setParsedEpub(epub);
           const count = Math.max(1, epub.chapters.length);
           setTotalPages(count);
@@ -437,20 +556,48 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
     }
   };
 
+  const handleBaseDimsResolved = useCallback((pageNumber: number, dims: PageLogicalDims) => {
+    const base = defaultPageDimsRef.current;
+    if (Math.abs(dims.width - base.width) <= 2 && Math.abs(dims.height - base.height) <= 2) {
+      return;
+    }
+    setPageDimsOverrides((prev) => {
+      const existing = prev[pageNumber];
+      if (
+        existing &&
+        Math.abs(existing.width - dims.width) <= 2 &&
+        Math.abs(existing.height - dims.height) <= 2
+      ) {
+        return prev;
+      }
+      return { ...prev, [pageNumber]: dims };
+    });
+  }, []);
+
   const registerPageEl = useCallback((pageNum: number, el: HTMLDivElement | null) => {
-    if (el) pageElMapRef.current.set(pageNum, el);
-    else pageElMapRef.current.delete(pageNum);
+    const prevEl = pageElMapRef.current.get(pageNum);
+    if (prevEl && prevEl !== el) {
+      activePageObserverRef.current?.unobserve(prevEl);
+    }
+    if (el) {
+      pageElMapRef.current.set(pageNum, el);
+      activePageObserverRef.current?.observe(el);
+    } else {
+      pageElMapRef.current.delete(pageNum);
+      visiblePageMetricsRef.current.delete(pageNum);
+    }
   }, []);
 
   const scrollToPageEl = useCallback(
     (targetPage: number, smooth = true) => {
       if (navMode === 'floating') return;
       const el = pageElMapRef.current.get(targetPage);
-      const scroller = scrollContainerRef.current;
       if (!el) return;
-      programmaticScrollRef.current = Date.now();
-      if (scroller) {
-        if (navMode === 'horizontal') {
+      programmaticScrollUntilRef.current = Date.now() + (smooth ? 700 : 120);
+
+      if (navMode === 'horizontal') {
+        const scroller = scrollContainerRef.current;
+        if (scroller) {
           const targetLeft = Math.max(
             0,
             el.offsetLeft - Math.max(0, (scroller.clientWidth - el.offsetWidth) / 2)
@@ -460,15 +607,9 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
             behavior: smooth ? 'smooth' : 'auto',
           });
           return;
-        } else {
-          const targetTop = Math.max(0, el.offsetTop - 16);
-          scroller.scrollTo({
-            top: targetTop,
-            behavior: smooth ? 'smooth' : 'auto',
-          });
-          return;
         }
       }
+
       el.scrollIntoView({
         behavior: smooth ? 'smooth' : 'auto',
         block: navMode === 'vertical' ? 'start' : 'nearest',
@@ -481,6 +622,7 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
   const goToPage = useCallback(
     (target: number, smooth = true) => {
       const clamped = Math.min(Math.max(1, target), Math.max(1, totalPages));
+      currentPageRef.current = clamped;
       setCurrentPage(clamped);
       if (navMode !== 'floating') {
         window.requestAnimationFrame(() => scrollToPageEl(clamped, smooth));
@@ -489,10 +631,105 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
     [totalPages, navMode, scrollToPageEl]
   );
 
+  // Sync currentPage + right-hand Page Annotations sidebar smoothly via IntersectionObserver
+  // (threshold: 0.4 + high-zoom viewport coverage support) without ever resetting scrollTop.
+  useEffect(() => {
+    if (loadingDoc || navMode === 'floating') return;
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+
+    visiblePageMetricsRef.current.clear();
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const pNum = Number((entry.target as HTMLElement).dataset.docPage);
+          if (!Number.isFinite(pNum) || pNum < 1) continue;
+
+          if (entry.isIntersecting && entry.intersectionRatio > 0) {
+            const rootBounds = entry.rootBounds || scroller.getBoundingClientRect();
+            const isHoriz = navMode === 'horizontal';
+            const rootExtent = Math.max(1, isHoriz ? rootBounds.width : rootBounds.height);
+            const intersectExtent = isHoriz
+              ? entry.intersectionRect.width
+              : entry.intersectionRect.height;
+            const coverage = intersectExtent / rootExtent;
+            const rootMid = isHoriz
+              ? rootBounds.left + rootBounds.width / 2
+              : rootBounds.top + rootBounds.height / 2;
+            const entryMid = isHoriz
+              ? entry.intersectionRect.left + entry.intersectionRect.width / 2
+              : entry.intersectionRect.top + entry.intersectionRect.height / 2;
+            visiblePageMetricsRef.current.set(pNum, {
+              ratio: entry.intersectionRatio,
+              coverage,
+              centerDist: Math.abs(entryMid - rootMid),
+            });
+          } else {
+            visiblePageMetricsRef.current.delete(pNum);
+          }
+        }
+
+        if (Date.now() < programmaticScrollUntilRef.current) return;
+
+        let bestQualifiedPage = -1;
+        let bestQualifiedScore = -1;
+        let bestQualifiedDist = Infinity;
+
+        let fallbackPage = -1;
+        let fallbackScore = -1;
+        let fallbackDist = Infinity;
+
+        visiblePageMetricsRef.current.forEach((metric, pNum) => {
+          const score = Math.max(metric.ratio, metric.coverage);
+          if (metric.ratio >= 0.4 || metric.coverage >= 0.4) {
+            if (
+              score > bestQualifiedScore + 0.02 ||
+              (Math.abs(score - bestQualifiedScore) <= 0.02 &&
+                metric.centerDist < bestQualifiedDist)
+            ) {
+              bestQualifiedScore = score;
+              bestQualifiedDist = metric.centerDist;
+              bestQualifiedPage = pNum;
+            }
+          }
+          if (
+            score > fallbackScore + 0.02 ||
+            (Math.abs(score - fallbackScore) <= 0.02 && metric.centerDist < fallbackDist)
+          ) {
+            fallbackScore = score;
+            fallbackDist = metric.centerDist;
+            fallbackPage = pNum;
+          }
+        });
+
+        const nextPage = bestQualifiedPage >= 1 ? bestQualifiedPage : fallbackPage;
+        if (nextPage >= 1 && nextPage !== currentPageRef.current) {
+          currentPageRef.current = nextPage;
+          setCurrentPage(nextPage);
+        }
+      },
+      {
+        root: scroller,
+        threshold: [0.1, 0.25, 0.4, 0.6, 0.8],
+      }
+    );
+
+    activePageObserverRef.current = observer;
+    pageElMapRef.current.forEach((el) => observer.observe(el));
+
+    return () => {
+      observer.disconnect();
+      if (activePageObserverRef.current === observer) {
+        activePageObserverRef.current = null;
+      }
+    };
+  }, [loadingDoc, navMode, totalPages]);
+
   // Re-align scroll when navMode switches
   useEffect(() => {
     if (loadingDoc || navMode === 'floating') return;
-    const t = window.setTimeout(() => scrollToPageEl(currentPage, false), 80);
+    const t = window.setTimeout(() => scrollToPageEl(currentPageRef.current, false), 80);
     return () => window.clearTimeout(t);
   }, [navMode, loadingDoc, scrollToPageEl]);
 
@@ -503,6 +740,7 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
       Math.max(1, jumpHighlightRef.pageNumber || 1),
       Math.max(1, totalPages)
     );
+    currentPageRef.current = targetPage;
     setCurrentPage(targetPage);
     if (navMode !== 'floating') {
       window.setTimeout(() => scrollToPageEl(targetPage, true), 90);
@@ -514,34 +752,6 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
       setActiveJumpHighlight(null);
     }, 3000);
   }, [jumpHighlightRef, noteId, loadingDoc, totalPages, navMode, scrollToPageEl]);
-
-  // Track active page while scrolling in vertical or horizontal modes
-  const handleViewportScroll = () => {
-    if (navMode === 'floating') return;
-    if (Date.now() - programmaticScrollRef.current < 450) return;
-    const scroller = scrollContainerRef.current;
-    if (!scroller) return;
-    const sRect = scroller.getBoundingClientRect();
-    const midX = sRect.left + sRect.width / 2;
-    const midY = sRect.top + sRect.height * 0.35;
-
-    let bestPage = currentPage;
-    let bestDist = Infinity;
-    pageElMapRef.current.forEach((el, pNum) => {
-      const r = el.getBoundingClientRect();
-      const d =
-        navMode === 'horizontal'
-          ? Math.abs(r.left + r.width / 2 - midX)
-          : Math.abs(r.top + Math.min(r.height / 2, 260) - midY);
-      if (d < bestDist) {
-        bestDist = d;
-        bestPage = pNum;
-      }
-    });
-    if (bestPage !== currentPage) {
-      setCurrentPage(bestPage);
-    }
-  };
 
   const handleInkStatsChange = useCallback(
     (
@@ -592,16 +802,17 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
 
   const palette = activeTool === 'highlighter' ? HIGHLIGHTER_COLORS : PEN_COLORS;
   const activeColor = activeTool === 'highlighter' ? highlighterColor : penColor;
-  // Strict ±1 page buffer so massive 1,000+ page PDFs never mount hundreds of canvases
-  const pageNumbers = useMemo(() => {
-    const start = Math.max(1, currentPage - 1);
-    const end = Math.min(Math.max(1, totalPages), currentPage + 1);
-    const windowPages: number[] = [];
-    for (let p = start; p <= end; p++) {
-      windowPages.push(p);
+  // Render a lightweight fixed-height placeholder slot for EVERY page (1..totalPages) so the
+  // scrollbar represents the entire document accurately; only mount <AnnotatableDocPage>
+  // (canvas + S-Pen ink) within currentPage ± 2 (5-page sliding window).
+  const allPageNumbers = useMemo(() => {
+    const count = Math.max(1, totalPages);
+    const pages = new Array<number>(count);
+    for (let i = 0; i < count; i++) {
+      pages[i] = i + 1;
     }
-    return windowPages;
-  }, [currentPage, totalPages]);
+    return pages;
+  }, [totalPages]);
 
   return (
     <div className="flex flex-col h-full w-full bg-oled-bg overflow-hidden relative">
@@ -995,10 +1206,9 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
             </div>
           )}
 
-          {/* Scrollable Pages Viewport with Two-Finger Pinch-to-Zoom Tracking */}
+          {/* Scrollable Pages Viewport with Native Vertical Scrolling & Two-Finger Pinch-to-Zoom */}
           <div
             ref={scrollContainerRef}
-            onScroll={handleViewportScroll}
             onPointerDownCapture={handleViewportPointerDownCapture}
             onPointerMoveCapture={handleViewportPointerMoveCapture}
             onPointerUpCapture={handleViewportPointerEndCapture}
@@ -1095,6 +1305,8 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
               )}
               isPinchingRef={isPinchingRef}
               pinchCooldownUntilRef={pinchCooldownUntilRef}
+              initialDims={pageDimsOverrides[currentPage] || defaultPageDims}
+              onBaseDimsResolved={handleBaseDimsResolved}
               onRegisterCancelTouchStroke={registerCancelTouchStroke}
               onActivatePage={setCurrentPage}
               onInkStatsChange={handleInkStatsChange}
@@ -1104,55 +1316,77 @@ export const DocumentNoteAnnotator: React.FC<DocumentNoteAnnotatorProps> = ({
               }
             />
           ) : (
-            pageNumbers.map((pNum) => (
-              <AnnotatableDocPage
-                key={`doc-multi-${noteId}-${pNum}`}
-                noteId={noteId}
-                noteTitle={title}
-                pageNumber={pNum}
-                totalPages={totalPages}
-                sourceFileType={sourceFileType}
-                pdfDoc={pdfDoc}
-                epubChapter={
-                  sourceFileType === 'epub' && parsedEpub
-                    ? parsedEpub.chapters[pNum - 1] || null
-                    : null
-                }
-                epubPaper={epubPaper}
-                zoom={zoom}
-                activeTool={activeTool}
-                eraserKind={eraserKind}
-                penColor={penColor}
-                highlighterColor={highlighterColor}
-                strokeSize={strokeSize}
-                stylusOnly={stylusOnly}
-                eager={Math.abs(pNum - currentPage) <= 1}
-                isActivePage={pNum === currentPage}
-                inkActionSignal={inkActionSignal}
-                highlightBox={
-                  activeJumpHighlight &&
-                  activeJumpHighlight.pageNumber === pNum &&
-                  activeJumpHighlight.boundingBox
-                    ? activeJumpHighlight.boundingBox
-                    : null
-                }
-                pulseWholePage={Boolean(
-                  activeJumpHighlight &&
-                    activeJumpHighlight.pageNumber === pNum &&
-                    !activeJumpHighlight.boundingBox
-                )}
-                isPinchingRef={isPinchingRef}
-                pinchCooldownUntilRef={pinchCooldownUntilRef}
-                onRegisterCancelTouchStroke={registerCancelTouchStroke}
-                onActivatePage={setCurrentPage}
-                onRegisterEl={registerPageEl}
-                onInkStatsChange={handleInkStatsChange}
-                onCreateFlashcard={onCreateFlashcard}
-                onTextSelectionCapture={(text, pageNum) =>
-                  setSelectedDocText({ text, pageNumber: pageNum })
-                }
-              />
-            ))
+            allPageNumbers.map((pNum) => {
+              const baseDims = pageDimsOverrides[pNum] || defaultPageDims;
+              const scaledWidth = Math.max(1, Math.round(baseDims.width * zoom));
+              const scaledHeight = Math.max(1, Math.round(baseDims.height * zoom));
+              const isInSlidingWindow = Math.abs(pNum - currentPage) <= 2;
+
+              return (
+                <DocPageSlot
+                  key={`doc-slot-${noteId}-${pNum}`}
+                  pageNumber={pNum}
+                  totalPages={totalPages}
+                  sourceFileType={sourceFileType}
+                  scaledWidth={scaledWidth}
+                  scaledHeight={scaledHeight}
+                  isHorizontal={navMode === 'horizontal'}
+                  onRegisterSlot={registerPageEl}
+                >
+                  {isInSlidingWindow ? (
+                    <AnnotatableDocPage
+                      key={`doc-multi-${noteId}-${pNum}`}
+                      noteId={noteId}
+                      noteTitle={title}
+                      pageNumber={pNum}
+                      totalPages={totalPages}
+                      sourceFileType={sourceFileType}
+                      pdfDoc={pdfDoc}
+                      epubChapter={
+                        sourceFileType === 'epub' && parsedEpub
+                          ? parsedEpub.chapters[pNum - 1] || null
+                          : null
+                      }
+                      epubPaper={epubPaper}
+                      zoom={zoom}
+                      activeTool={activeTool}
+                      eraserKind={eraserKind}
+                      penColor={penColor}
+                      highlighterColor={highlighterColor}
+                      strokeSize={strokeSize}
+                      stylusOnly={stylusOnly}
+                      eager
+                      isActivePage={pNum === currentPage}
+                      inkActionSignal={inkActionSignal}
+                      highlightBox={
+                        activeJumpHighlight &&
+                        activeJumpHighlight.pageNumber === pNum &&
+                        activeJumpHighlight.boundingBox
+                          ? activeJumpHighlight.boundingBox
+                          : null
+                      }
+                      pulseWholePage={Boolean(
+                        activeJumpHighlight &&
+                          activeJumpHighlight.pageNumber === pNum &&
+                          !activeJumpHighlight.boundingBox
+                      )}
+                      isPinchingRef={isPinchingRef}
+                      pinchCooldownUntilRef={pinchCooldownUntilRef}
+                      initialDims={baseDims}
+                      snapCenter={navMode === 'horizontal'}
+                      onBaseDimsResolved={handleBaseDimsResolved}
+                      onRegisterCancelTouchStroke={registerCancelTouchStroke}
+                      onActivatePage={setCurrentPage}
+                      onInkStatsChange={handleInkStatsChange}
+                      onCreateFlashcard={onCreateFlashcard}
+                      onTextSelectionCapture={(text, pageNum) =>
+                        setSelectedDocText({ text, pageNumber: pageNum })
+                      }
+                    />
+                  ) : undefined}
+                </DocPageSlot>
+              );
+            })
           )}
           </div>
         </div>

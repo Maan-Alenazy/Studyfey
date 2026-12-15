@@ -133,6 +133,9 @@ interface AnnotatableDocPageProps {
   pulseWholePage: boolean;
   isPinchingRef?: React.MutableRefObject<boolean>;
   pinchCooldownUntilRef?: React.MutableRefObject<number>;
+  initialDims?: { width: number; height: number };
+  snapCenter?: boolean;
+  onBaseDimsResolved?: (pageNumber: number, dims: { width: number; height: number }) => void;
   onRegisterCancelTouchStroke?: (pageNumber: number, cancelFn: (() => void) | null) => void;
   onActivatePage: (pageNumber: number) => void;
   onRegisterEl?: (pageNumber: number, el: HTMLDivElement | null) => void;
@@ -184,6 +187,9 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   pulseWholePage,
   isPinchingRef,
   pinchCooldownUntilRef,
+  initialDims,
+  snapCenter = false,
+  onBaseDimsResolved,
   onRegisterCancelTouchStroke,
   onActivatePage,
   onRegisterEl,
@@ -204,10 +210,9 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   const activeStylusSettingsRef = useRef<StylusHandwritingSettings>(loadStylusSettings());
 
   const [inView, setInView] = useState(eager);
-  const [pageDims, setPageDims] = useState<{ width: number; height: number }>({
-    width: 820,
-    height: 1060,
-  });
+  const [pageDims, setPageDims] = useState<{ width: number; height: number }>(() =>
+    initialDims ? { width: initialDims.width, height: initialDims.height } : { width: 820, height: 1060 }
+  );
   // Debounced zoom for sharp PDF raster re-rendering after pinch-to-zoom settles (keeps live pinch 60fps)
   const [settledPdfZoom, setSettledPdfZoom] = useState<number>(zoom);
 
@@ -260,7 +265,11 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
   useEffect(() => {
     const el = wrapperRef.current;
     onRegisterEl?.(pageNumber, el);
-    if (!el) return;
+    if (!el || eager) {
+      return () => {
+        onRegisterEl?.(pageNumber, null);
+      };
+    }
 
     const io = new IntersectionObserver(
       (entries) => {
@@ -275,7 +284,7 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       io.disconnect();
       onRegisterEl?.(pageNumber, null);
     };
-  }, [pageNumber, onRegisterEl]);
+  }, [pageNumber, eager, onRegisterEl]);
 
   // Load saved per-page ink annotations from IndexedDB when entering view
   useEffect(() => {
@@ -388,7 +397,11 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
         const baseScale = 820 / Math.max(1, baseViewport.width);
         const logicalWidth = Math.round(baseViewport.width * baseScale);
         const logicalHeight = Math.round(baseViewport.height * baseScale);
-        setPageDims({ width: logicalWidth, height: logicalHeight });
+        const nextDims = { width: logicalWidth, height: logicalHeight };
+        setPageDims((prev) =>
+          prev.width === nextDims.width && prev.height === nextDims.height ? prev : nextDims
+        );
+        onBaseDimsResolved?.(pageNumber, nextDims);
 
         // Render PDF canvas at crisp settled DPI inside the 1x logical shared scaled container
         const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
@@ -451,18 +464,18 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
     const updateSize = () => {
       const unzoomedWidth = Math.max(600, Math.round(el.offsetWidth || 820));
       const unzoomedHeight = Math.max(880, Math.round(el.scrollHeight));
+      const nextDims = { width: unzoomedWidth, height: unzoomedHeight };
       setPageDims((prev) =>
-        prev.width === unzoomedWidth && prev.height === unzoomedHeight
-          ? prev
-          : { width: unzoomedWidth, height: unzoomedHeight }
+        prev.width === nextDims.width && prev.height === nextDims.height ? prev : nextDims
       );
+      onBaseDimsResolved?.(pageNumber, nextDims);
     };
 
     updateSize();
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [sourceFileType, epubChapter, inView]);
+  }, [sourceFileType, epubChapter, inView, pageNumber, onBaseDimsResolved]);
 
   const clearLiveLayer = useCallback(() => {
     lastDrawnIndexRef.current = 0;
@@ -1092,7 +1105,9 @@ export const AnnotatableDocPage: React.FC<AnnotatableDocPageProps> = ({
       data-doc-page={pageNumber}
       onPointerDown={() => onActivatePage(pageNumber)}
       style={{ overflowAnchor: 'none' }}
-      className={`relative mx-auto flex flex-col items-center flex-shrink-0 snap-center ${
+      className={`relative mx-auto flex flex-col items-center flex-shrink-0 ${
+        snapCenter ? 'snap-center' : ''
+      } ${
         pulseWholePage
           ? 'ring-4 ring-amber-400 rounded-2xl shadow-[0_0_32px_rgba(251,191,36,0.5)]'
           : ''

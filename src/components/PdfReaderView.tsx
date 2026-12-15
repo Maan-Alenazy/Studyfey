@@ -35,9 +35,7 @@ interface PageBaseDims {
 const MAX_OUTLINE_ENTRIES = 400;
 // Cap DPR to 1.5x so high-DPI Android WebView tablets stay sharp without allocating huge textures
 const MAX_PDF_DPR = 1.5;
-const INITIAL_WINDOW_PAGES = 30;
-const WINDOW_EXTEND_STEP = 30;
-const PAGE_COUNTER_THROTTLE_MS = 120;
+const PAGE_COUNTER_THROTTLE_MS = 100;
 const MIN_PDF_ZOOM = 0.5;
 const MAX_PDF_ZOOM = 3.0;
 const PDF_ZOOM_STEP = 0.2;
@@ -256,21 +254,18 @@ interface PdfPageSlotProps {
   renderScale: number;
   canvasFilter: string;
   isDarkBg: boolean;
-  alwaysMounted?: boolean;
+  shouldRenderCanvas: boolean;
+  isHorizontal?: boolean;
   onSelectionCapture: () => void;
   onBaseDimsResolved: (pageNumber: number, dims: PageBaseDims) => void;
-  onRegisterSlot?: (
-    pageNumber: number,
-    el: HTMLDivElement | null,
-    onVisibilityChange: (visible: boolean) => void
-  ) => void;
+  onRegisterSlot?: (pageNumber: number, el: HTMLDivElement | null) => void;
 }
 
 /**
- * Fixed-aspect-ratio page container.
+ * Fixed-aspect-ratio page container rendered for every page (`1..numPages`).
  * Always locks `height` and `minHeight` (multiplied by `zoom`) BEFORE canvas/textLayer renders
- * and wraps content inside a shared `transform: scale(zoom)` container so scrollbars stay exact
- * and pinch-to-zoom is 60fps smooth with zero scrollHeight jumps.
+ * and wraps content inside a shared `transform: scale(zoom)` container so scrollbars represent
+ * the full document accurately and never shift height as canvases mount/unmount in the ±2 window.
  */
 const PdfPageSlot: React.FC<PdfPageSlotProps> = React.memo(
   ({
@@ -282,30 +277,22 @@ const PdfPageSlot: React.FC<PdfPageSlotProps> = React.memo(
     renderScale,
     canvasFilter,
     isDarkBg,
-    alwaysMounted = false,
+    shouldRenderCanvas,
+    isHorizontal = false,
     onSelectionCapture,
     onBaseDimsResolved,
     onRegisterSlot,
   }) => {
     const slotRef = useRef<HTMLDivElement | null>(null);
-    const [shouldRenderCanvas, setShouldRenderCanvas] = useState<boolean>(alwaysMounted);
 
     useEffect(() => {
-      if (alwaysMounted) {
-        setShouldRenderCanvas(true);
-        return;
-      }
       const el = slotRef.current;
       if (!el || !onRegisterSlot) return;
-
-      const handleVisibility = (visible: boolean) => {
-        setShouldRenderCanvas((prev) => (prev === visible ? prev : visible));
-      };
-      onRegisterSlot(pageNumber, el, handleVisibility);
+      onRegisterSlot(pageNumber, el);
       return () => {
-        onRegisterSlot(pageNumber, null, handleVisibility);
+        onRegisterSlot(pageNumber, null);
       };
-    }, [alwaysMounted, pageNumber, onRegisterSlot]);
+    }, [pageNumber, onRegisterSlot]);
 
     const scaledWidth = Math.max(1, Math.round(slotWidth * zoom));
     const scaledHeight = Math.max(1, Math.round(slotHeight * zoom));
@@ -315,7 +302,9 @@ const PdfPageSlot: React.FC<PdfPageSlotProps> = React.memo(
         ref={slotRef}
         data-pdf-page={pageNumber}
         style={{ overflowAnchor: 'none' }}
-        className="relative mx-auto flex flex-col items-center flex-shrink-0 snap-center"
+        className={`relative mx-auto flex flex-col items-center flex-shrink-0 ${
+          isHorizontal ? 'snap-center' : ''
+        }`}
       >
         <div
           className={`relative shadow-2xl rounded-lg overflow-hidden border ${
@@ -386,33 +375,33 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   currentPage,
   readerTheme,
   fontSize,
-  navMode = 'horizontal',
+  navMode = 'vertical',
   onPageChange,
   onOutlineLoaded,
   onSelectionCapture,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const horizontalStripRef = useRef<HTMLDivElement | null>(null);
-  const sentinelRef = useRef<HTMLDivElement | null>(null);
   const loadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
 
-  // Slot DOM registry & per-slot IntersectionObserver callbacks (avoids parent re-renders on scroll)
+  // Slot DOM registry & IntersectionObserver metrics (all 1..numPages fixed-height slots)
   const pageElMapRef = useRef<Map<number, HTMLDivElement>>(new Map());
-  const slotVisibilityListenersRef = useRef<Map<number, (visible: boolean) => void>>(new Map());
-  const preRenderObserverRef = useRef<IntersectionObserver | null>(null);
   const activePageObserverRef = useRef<IntersectionObserver | null>(null);
-  const visibleRatiosRef = useRef<Map<number, number>>(new Map());
+  const visibleMetricsRef = useRef<
+    Map<number, { ratio: number; coverage: number; centerDist: number }>
+  >(new Map());
   const pageCounterThrottleRef = useRef<number | null>(null);
   const lastCounterEmitRef = useRef<number>(0);
 
-  // Suppress scroll-counter updates during programmatic jumps (TOC / bookmark / input)
+  // Suppress observer counter updates during programmatic smooth jumps (TOC / bookmark / input)
   const programmaticScrollUntilRef = useRef<number>(0);
   // Tracks the last page reported BY scroll/observer so parent prop round-trip never jumps scrollTop
   const lastReportedPageRef = useRef<number>(currentPage || 1);
-  const pendingScrollTargetRef = useRef<{ page: number; smooth: boolean } | null>(null);
+  const pendingInitialScrollRef = useRef<number | null>(null);
 
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(1);
+  const [activeVisiblePage, setActiveVisiblePage] = useState<number>(Math.max(1, currentPage || 1));
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pageInput, setPageInput] = useState(String(currentPage || 1));
@@ -428,9 +417,6 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   const touchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const isPinchingRef = useRef(false);
   const pinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
-
-  // Continuous auto-extending slot count (extended seamlessly by bottom/right sentinel IntersectionObserver)
-  const [renderedPageCount, setRenderedPageCount] = useState(INITIAL_WINDOW_PAGES);
 
   // Exact base (scale=1) viewport dimensions: default from Page 1 + per-page overrides for mixed orientations
   const [defaultPageDims, setDefaultPageDims] = useState<PageBaseDims>(FALLBACK_PAGE_DIMS);
@@ -515,8 +501,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       setPdfDoc(null);
       setPageDimsOverrides({});
       pageElMapRef.current.clear();
-      slotVisibilityListenersRef.current.clear();
-      visibleRatiosRef.current.clear();
+      visibleMetricsRef.current.clear();
 
       try {
         let task: PDFDocumentLoadingTask;
@@ -571,16 +556,12 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         setNumPages(doc.numPages);
 
         const clampedInitial = Math.min(Math.max(1, currentPageRef.current || 1), doc.numPages);
-        const initialCount = Math.min(
-          doc.numPages,
-          Math.max(INITIAL_WINDOW_PAGES, clampedInitial + 15)
-        );
-        setRenderedPageCount(initialCount);
+        setActiveVisiblePage(clampedInitial);
         lastReportedPageRef.current = clampedInitial;
         onPageChangeRef.current(clampedInitial, doc.numPages);
 
         if (clampedInitial > 1) {
-          pendingScrollTargetRef.current = { page: clampedInitial, smooth: false };
+          pendingInitialScrollRef.current = clampedInitial;
         }
         setLoading(false);
 
@@ -748,7 +729,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     }
   };
 
-  // Throttled emitter for active page counter (updates top toolbar without re-rendering page list)
+  // Throttled emitter for active page counter & ±2 sliding window center without resetting scrollTop
   const schedulePageCounterUpdate = useCallback(() => {
     if (Date.now() < programmaticScrollUntilRef.current) return;
 
@@ -757,18 +738,42 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       lastCounterEmitRef.current = Date.now();
       if (Date.now() < programmaticScrollUntilRef.current) return;
 
-      let bestPage = -1;
-      let bestRatio = 0;
-      visibleRatiosRef.current.forEach((ratio, pNum) => {
-        if (ratio > bestRatio || (ratio === bestRatio && bestPage !== -1 && pNum < bestPage)) {
-          bestRatio = ratio;
-          bestPage = pNum;
+      let bestQualifiedPage = -1;
+      let bestQualifiedScore = -1;
+      let bestQualifiedDist = Infinity;
+
+      let fallbackPage = -1;
+      let fallbackScore = -1;
+      let fallbackDist = Infinity;
+
+      visibleMetricsRef.current.forEach((metric, pNum) => {
+        const score = Math.max(metric.ratio, metric.coverage);
+        if (metric.ratio >= 0.4 || metric.coverage >= 0.4) {
+          if (
+            score > bestQualifiedScore + 0.02 ||
+            (Math.abs(score - bestQualifiedScore) <= 0.02 &&
+              metric.centerDist < bestQualifiedDist)
+          ) {
+            bestQualifiedScore = score;
+            bestQualifiedDist = metric.centerDist;
+            bestQualifiedPage = pNum;
+          }
+        }
+        if (
+          score > fallbackScore + 0.02 ||
+          (Math.abs(score - fallbackScore) <= 0.02 && metric.centerDist < fallbackDist)
+        ) {
+          fallbackScore = score;
+          fallbackDist = metric.centerDist;
+          fallbackPage = pNum;
         }
       });
 
+      const bestPage = bestQualifiedPage >= 1 ? bestQualifiedPage : fallbackPage;
       if (bestPage >= 1 && bestPage !== currentPageRef.current) {
         lastReportedPageRef.current = bestPage;
         currentPageRef.current = bestPage;
+        setActiveVisiblePage(bestPage);
         setPageInput(String(bestPage));
         onPageChangeRef.current(bestPage, numPagesRef.current);
       }
@@ -788,48 +793,54 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     }
   }, []);
 
-  // Setup shared IntersectionObservers for:
-  // 1) Pre-rendering canvases ~2 screens ahead/behind (`rootMargin: '600px 0px'`) & unloading off-screen canvases
-  // 2) Updating the top toolbar page counter without any `onScroll` pixel listener
+  // Setup IntersectionObserver (threshold: 0.4 + high-zoom coverage) on all 1..numPages slots
+  // to update currentPage & the ±2 sliding canvas window smoothly without touching scrollTop.
   useEffect(() => {
     if (loading || !pdfDoc || navMode === 'floating') return;
 
     const scrollRoot =
       navMode === 'horizontal' ? horizontalStripRef.current : getVerticalScrollParent();
-    visibleRatiosRef.current.clear();
+    visibleMetricsRef.current.clear();
 
-    const preRenderMargin = navMode === 'horizontal' ? '0px 600px' : '600px 0px';
-    const preRenderObserver = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          const pNum = Number((entry.target as HTMLElement).dataset.pdfPage);
-          if (!Number.isFinite(pNum) || pNum < 1) continue;
-          const listener = slotVisibilityListenersRef.current.get(pNum);
-          if (listener) {
-            listener(entry.isIntersecting);
-          }
-        }
-      },
-      {
-        root: scrollRoot,
-        rootMargin: preRenderMargin,
-        threshold: 0,
-      }
-    );
-
-    const activeMargin =
-      navMode === 'horizontal' ? '0px -20% 0px -20%' : '-20% 0px -20% 0px';
     const activePageObserver = new IntersectionObserver(
       (entries) => {
         let changed = false;
         for (const entry of entries) {
           const pNum = Number((entry.target as HTMLElement).dataset.pdfPage);
           if (!Number.isFinite(pNum) || pNum < 1) continue;
+
           if (entry.isIntersecting && entry.intersectionRatio > 0) {
-            visibleRatiosRef.current.set(pNum, entry.intersectionRatio);
+            const rootBounds =
+              entry.rootBounds ||
+              (scrollRoot
+                ? scrollRoot.getBoundingClientRect()
+                : {
+                    left: 0,
+                    top: 0,
+                    width: window.innerWidth,
+                    height: window.innerHeight,
+                  });
+            const isHoriz = navMode === 'horizontal';
+            const rootExtent = Math.max(1, isHoriz ? rootBounds.width : rootBounds.height);
+            const intersectExtent = isHoriz
+              ? entry.intersectionRect.width
+              : entry.intersectionRect.height;
+            const coverage = intersectExtent / rootExtent;
+            const rootMid = isHoriz
+              ? rootBounds.left + rootBounds.width / 2
+              : rootBounds.top + rootBounds.height / 2;
+            const entryMid = isHoriz
+              ? entry.intersectionRect.left + entry.intersectionRect.width / 2
+              : entry.intersectionRect.top + entry.intersectionRect.height / 2;
+
+            visibleMetricsRef.current.set(pNum, {
+              ratio: entry.intersectionRatio,
+              coverage,
+              centerDist: Math.abs(entryMid - rootMid),
+            });
             changed = true;
-          } else if (visibleRatiosRef.current.has(pNum)) {
-            visibleRatiosRef.current.delete(pNum);
+          } else if (visibleMetricsRef.current.has(pNum)) {
+            visibleMetricsRef.current.delete(pNum);
             changed = true;
           }
         }
@@ -839,97 +850,48 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       },
       {
         root: scrollRoot,
-        rootMargin: activeMargin,
-        threshold: [0, 0.15, 0.4, 0.75],
+        threshold: [0.1, 0.25, 0.4, 0.6, 0.8],
       }
     );
 
-    preRenderObserverRef.current = preRenderObserver;
     activePageObserverRef.current = activePageObserver;
 
-    // Observe all currently registered page slots
+    // Observe all registered 1..numPages fixed-height placeholder slots
     pageElMapRef.current.forEach((el) => {
-      preRenderObserver.observe(el);
       activePageObserver.observe(el);
     });
 
     return () => {
-      preRenderObserver.disconnect();
       activePageObserver.disconnect();
-      preRenderObserverRef.current = null;
       activePageObserverRef.current = null;
       if (pageCounterThrottleRef.current !== null) {
         window.clearTimeout(pageCounterThrottleRef.current);
         pageCounterThrottleRef.current = null;
       }
     };
-  }, [loading, pdfDoc, navMode, getVerticalScrollParent, schedulePageCounterUpdate]);
+  }, [loading, pdfDoc, navMode, numPages, getVerticalScrollParent, schedulePageCounterUpdate]);
 
-  // Auto-extend rendered slot window smoothly via IntersectionObserver on the bottom/right sentinel
-  useEffect(() => {
-    if (loading || !pdfDoc || navMode === 'floating') return;
-    if (renderedPageCount >= numPages) return;
-    const sentinelEl = sentinelRef.current;
-    if (!sentinelEl) return;
+  const registerSlot = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
+    const prevEl = pageElMapRef.current.get(pageNumber);
+    if (prevEl && prevEl !== el) {
+      activePageObserverRef.current?.unobserve(prevEl);
+    }
 
-    const scrollRoot =
-      navMode === 'horizontal' ? horizontalStripRef.current : getVerticalScrollParent();
-    const sentinelMargin = navMode === 'horizontal' ? '0px 1200px' : '1200px 0px';
-
-    const sentinelObserver = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setRenderedPageCount((prev) =>
-              prev >= numPages ? prev : Math.min(numPages, prev + WINDOW_EXTEND_STEP)
-            );
-            break;
-          }
-        }
-      },
-      {
-        root: scrollRoot,
-        rootMargin: sentinelMargin,
-        threshold: 0,
-      }
-    );
-
-    sentinelObserver.observe(sentinelEl);
-    return () => sentinelObserver.disconnect();
-  }, [loading, pdfDoc, navMode, renderedPageCount, numPages, getVerticalScrollParent]);
-
-  const registerSlot = useCallback(
-    (
-      pageNumber: number,
-      el: HTMLDivElement | null,
-      onVisibilityChange: (visible: boolean) => void
-    ) => {
-      const prevEl = pageElMapRef.current.get(pageNumber);
-      if (prevEl) {
-        preRenderObserverRef.current?.unobserve(prevEl);
-        activePageObserverRef.current?.unobserve(prevEl);
-      }
-
-      if (el) {
-        pageElMapRef.current.set(pageNumber, el);
-        slotVisibilityListenersRef.current.set(pageNumber, onVisibilityChange);
-        preRenderObserverRef.current?.observe(el);
-        activePageObserverRef.current?.observe(el);
-      } else {
-        pageElMapRef.current.delete(pageNumber);
-        slotVisibilityListenersRef.current.delete(pageNumber);
-        visibleRatiosRef.current.delete(pageNumber);
-      }
-    },
-    []
-  );
+    if (el) {
+      pageElMapRef.current.set(pageNumber, el);
+      activePageObserverRef.current?.observe(el);
+    } else {
+      pageElMapRef.current.delete(pageNumber);
+      visibleMetricsRef.current.delete(pageNumber);
+    }
+  }, []);
 
   const scrollToPageSlot = useCallback(
     (targetPage: number, smooth: boolean) => {
       if (navMode === 'floating') return;
       const el = pageElMapRef.current.get(targetPage);
       if (!el) return;
-      programmaticScrollUntilRef.current = Date.now() + 450;
+      programmaticScrollUntilRef.current = Date.now() + (smooth ? 700 : 120);
 
       if (navMode === 'horizontal') {
         const strip = horizontalStripRef.current;
@@ -944,44 +906,27 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
           });
           return;
         }
-      } else {
-        const scroller = getVerticalScrollParent();
-        if (scroller) {
-          const sRect = scroller.getBoundingClientRect();
-          const eRect = el.getBoundingClientRect();
-          const targetTop = Math.max(0, scroller.scrollTop + (eRect.top - sRect.top) - 16);
-          scroller.scrollTo({
-            top: targetTop,
-            behavior: smooth ? 'smooth' : 'auto',
-          });
-          return;
-        }
       }
+
       el.scrollIntoView({
         behavior: smooth ? 'smooth' : 'auto',
         block: navMode === 'vertical' ? 'start' : 'nearest',
         inline: navMode === 'horizontal' ? 'center' : 'nearest',
       });
     },
-    [navMode, getVerticalScrollParent]
+    [navMode]
   );
 
-  // Flush any pending programmatic jump once the target slot is mounted in the continuous window
+  // Restore saved reading page immediately once all 1..numPages slots mount
   useEffect(() => {
-    const pending = pendingScrollTargetRef.current;
-    if (!pending || loading || !pdfDoc || navMode === 'floating') return;
-    if (pending.page > renderedPageCount) {
-      setRenderedPageCount((prev) =>
-        Math.max(prev, Math.min(numPages, pending.page + 15))
-      );
-      return;
-    }
-    pendingScrollTargetRef.current = null;
+    const target = pendingInitialScrollRef.current;
+    if (!target || loading || !pdfDoc || navMode === 'floating') return;
+    pendingInitialScrollRef.current = null;
     const raf = window.requestAnimationFrame(() => {
-      scrollToPageSlot(pending.page, pending.smooth);
+      scrollToPageSlot(target, false);
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [renderedPageCount, loading, pdfDoc, navMode, numPages, scrollToPageSlot]);
+  }, [loading, pdfDoc, navMode, scrollToPageSlot]);
 
   // Sync ONLY genuine external currentPage jumps (TOC / bookmarks / toolbar jump) into scroll position
   useEffect(() => {
@@ -990,37 +935,24 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
     if (safeTarget === lastReportedPageRef.current) {
       return;
     }
-    const delta = Math.abs(safeTarget - lastReportedPageRef.current);
     lastReportedPageRef.current = safeTarget;
-    const smooth = delta <= 2;
-
-    if (safeTarget > renderedPageCount) {
-      pendingScrollTargetRef.current = { page: safeTarget, smooth: false };
-      setRenderedPageCount((prev) =>
-        Math.max(prev, Math.min(numPages, safeTarget + 15))
-      );
-    } else {
-      scrollToPageSlot(safeTarget, smooth);
-    }
-  }, [currentPage, loading, pdfDoc, navMode, numPages, renderedPageCount, scrollToPageSlot]);
+    setActiveVisiblePage(safeTarget);
+    scrollToPageSlot(safeTarget, true);
+  }, [currentPage, loading, pdfDoc, navMode, numPages, scrollToPageSlot]);
 
   // Align active page cleanly when switching between floating / horizontal / vertical modes
   useEffect(() => {
     if (loading || !pdfDoc || navMode === 'floating') return;
     const target = Math.min(Math.max(1, currentPageRef.current || 1), numPages);
     lastReportedPageRef.current = target;
-    if (target > renderedPageCount) {
-      pendingScrollTargetRef.current = { page: target, smooth: false };
-      setRenderedPageCount((prev) => Math.max(prev, Math.min(numPages, target + 15)));
-      return;
-    }
+    setActiveVisiblePage(target);
     const raf = window.requestAnimationFrame(() => {
       scrollToPageSlot(target, false);
     });
     return () => window.cancelAnimationFrame(raf);
   }, [navMode, loading, pdfDoc, numPages, scrollToPageSlot]);
 
-  // Allow mouse wheel / trackpad vertical scroll to glide horizontally in Side Scroll mode
+  // Allow mouse wheel / trackpad vertical scroll to glide horizontally in Side Scroll mode only
   const handleHorizontalWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const strip = horizontalStripRef.current;
     if (!strip || numPages <= 1) return;
@@ -1035,34 +967,29 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
 
   const goToPage = (target: number) => {
     const clamped = Math.min(Math.max(1, target), numPages);
-    const delta = Math.abs(clamped - currentPageRef.current);
     lastReportedPageRef.current = clamped;
     currentPageRef.current = clamped;
+    setActiveVisiblePage(clamped);
     setPageInput(String(clamped));
     onPageChangeRef.current(clamped, numPages);
 
     if (navMode !== 'floating') {
-      const smooth = delta <= 2;
-      if (clamped > renderedPageCount) {
-        pendingScrollTargetRef.current = { page: clamped, smooth: false };
-        setRenderedPageCount((prev) => Math.max(prev, Math.min(numPages, clamped + 15)));
-      } else {
-        scrollToPageSlot(clamped, smooth);
-      }
+      scrollToPageSlot(clamped, true);
     }
   };
 
-  const safeCurrent = Math.min(Math.max(1, currentPage || 1), numPages);
+  const safeCurrent = Math.min(Math.max(1, activeVisiblePage || currentPage || 1), numPages);
 
-  // Build stable list of fixed-height page slot numbers `1..renderedPageCount`
-  const visibleWindowPages = useMemo(() => {
-    const count = Math.min(numPages, Math.max(1, renderedPageCount));
+  // Full list of all pages `1..numPages` so every page has an exact fixed-height placeholder slot
+  // while actual <PdfPageCanvas> only mounts within `safeCurrent ± 2` (5-page sliding window).
+  const allPages = useMemo(() => {
+    const count = Math.max(1, numPages);
     const arr: number[] = new Array(count);
     for (let i = 0; i < count; i++) {
       arr[i] = i + 1;
     }
     return arr;
-  }, [numPages, renderedPageCount]);
+  }, [numPages]);
 
   // Pre-calculated default slot geometry (vertical & horizontal)
   const effectiveSlotContainerWidth =
@@ -1235,7 +1162,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
                 renderScale={box.scale}
                 canvasFilter={canvasFilter}
                 isDarkBg={isDarkBg}
-                alwaysMounted
+                shouldRenderCanvas
                 onSelectionCapture={onSelectionCapture}
                 onBaseDimsResolved={handleBaseDimsResolved}
               />
@@ -1253,7 +1180,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
           }}
           className="w-full min-w-0 flex flex-row items-start gap-6 overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain pb-6 px-4"
         >
-          {visibleWindowPages.map((pNum) => {
+          {allPages.map((pNum) => {
             const box = getBoxForPage(pNum);
             return (
               <PdfPageSlot
@@ -1266,26 +1193,21 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
                 renderScale={box.scale}
                 canvasFilter={canvasFilter}
                 isDarkBg={isDarkBg}
+                shouldRenderCanvas={Math.abs(pNum - safeCurrent) <= 2}
+                isHorizontal
                 onSelectionCapture={onSelectionCapture}
                 onBaseDimsResolved={handleBaseDimsResolved}
                 onRegisterSlot={registerSlot}
               />
             );
           })}
-          {renderedPageCount < numPages && (
-            <div
-              ref={sentinelRef}
-              aria-hidden="true"
-              className="flex-shrink-0 w-4 h-4 self-center"
-            />
-          )}
         </div>
       ) : (
         <div
           style={{ overflowAnchor: 'none' }}
           className="w-full overflow-x-auto flex flex-col items-start gap-6 pb-8"
         >
-          {visibleWindowPages.map((pNum) => {
+          {allPages.map((pNum) => {
             const box = getBoxForPage(pNum);
             return (
               <PdfPageSlot
@@ -1298,19 +1220,14 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
                 renderScale={box.scale}
                 canvasFilter={canvasFilter}
                 isDarkBg={isDarkBg}
+                shouldRenderCanvas={Math.abs(pNum - safeCurrent) <= 2}
+                isHorizontal={false}
                 onSelectionCapture={onSelectionCapture}
                 onBaseDimsResolved={handleBaseDimsResolved}
                 onRegisterSlot={registerSlot}
               />
             );
           })}
-          {renderedPageCount < numPages && (
-            <div
-              ref={sentinelRef}
-              aria-hidden="true"
-              className="w-full h-1"
-            />
-          )}
         </div>
       )}
     </div>
