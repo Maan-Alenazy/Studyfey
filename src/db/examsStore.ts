@@ -13,6 +13,10 @@ class StudyFeyExamsDatabase extends Dexie {
       exams: 'id, title, subject, createdAt, updatedAt',
       attempts: 'id, examId, status, mode, startedAt, updatedAt, submittedAt',
     });
+    this.version(2).stores({
+      exams: 'id, folderId, title, subject, createdAt, updatedAt',
+      attempts: 'id, examId, status, mode, startedAt, updatedAt, submittedAt',
+    });
   }
 }
 
@@ -39,6 +43,20 @@ export async function saveExam(exam: Exam): Promise<Exam> {
   };
   await examsDb.exams.put(stamped);
   return stamped;
+}
+
+export async function updateExamFolder(
+  examId: string,
+  folderId: string | null
+): Promise<void> {
+  if (!examId) return;
+  const existing = await examsDb.exams.get(examId);
+  if (!existing) return;
+  await examsDb.exams.put({
+    ...existing,
+    folderId,
+    updatedAt: Date.now(),
+  });
 }
 
 export async function deleteExam(examId: string): Promise<void> {

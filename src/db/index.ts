@@ -55,6 +55,20 @@ export class StudyFeyDatabase extends Dexie {
       tasks: 'id, status, priority, order, createdAt',
       feynmanSessions: 'id, status, createdAt, updatedAt',
     });
+
+    this.version(3).stores({
+      folders: 'id, parentId, name, createdAt',
+      taskFolders: 'id, name, createdAt',
+      notes: 'id, folderId, title, updatedAt, createdAt',
+      strokes: 'id, noteId, createdAt',
+      mindNodes: 'id, mastery',
+      mindEdges: 'id, source, target',
+      books: 'id, folderId, title, createdAt',
+      decks: 'id, folderId, title, createdAt',
+      cards: 'id, deckId, dueDate',
+      tasks: 'id, status, priority, order, createdAt',
+      feynmanSessions: 'id, status, createdAt, updatedAt',
+    });
   }
 }
 

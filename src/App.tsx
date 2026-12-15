@@ -4,6 +4,7 @@ import type {
   FlashcardSourceRef,
   ImportDestinationChoice,
   MascotCelebrationReason,
+  MindMapAttachment,
   PendingLassoCard,
   QuickCardDraft,
   WorkspaceTab,
@@ -60,6 +61,8 @@ import {
   Maximize2,
   Minimize2,
   HelpCircle,
+  ArrowLeft,
+  Brain,
 } from 'lucide-react';
 import {
   isAppFullscreen,
@@ -107,6 +110,13 @@ export const App: React.FC = () => {
   const [targetBookPage, setTargetBookPage] = useState<number | undefined>(undefined);
   const [targetDeckId, setTargetDeckId] = useState<string | undefined>(undefined);
   const [targetCardId, setTargetCardId] = useState<string | undefined>(undefined);
+  const [targetExamId, setTargetExamId] = useState<string | undefined>(undefined);
+  const [targetMindNodeId, setTargetMindNodeId] = useState<string | undefined>(undefined);
+  const [mindMapReturnContext, setMindMapReturnContext] = useState<{
+    nodeId: string;
+    nodeLabel: string;
+    resourceTitle: string;
+  } | null>(null);
   const [autoStartStudyToken, setAutoStartStudyToken] = useState<number>(0);
   const [targetFeynmanSessionId, setTargetFeynmanSessionId] = useState<string | undefined>(undefined);
 
@@ -907,6 +917,39 @@ export const App: React.FC = () => {
     handleSelectTab('books');
   };
 
+  const handleNavigateToExam = (examId: string) => {
+    setTargetExamId(examId);
+    handleSelectTab('exams');
+  };
+
+  const handleOpenMindAttachment = (
+    attachment: MindMapAttachment,
+    sourceNode: { id: string; label: string }
+  ) => {
+    setMindMapReturnContext({
+      nodeId: sourceNode.id,
+      nodeLabel: sourceNode.label,
+      resourceTitle: attachment.title,
+    });
+    if (attachment.type === 'note') {
+      handleNavigateToNote(attachment.targetId);
+    } else if (attachment.type === 'deck') {
+      handleNavigateToCards(attachment.targetId);
+    } else if (attachment.type === 'book') {
+      handleNavigateToBook(attachment.targetId, attachment.pageNumber);
+    } else if (attachment.type === 'exam') {
+      handleNavigateToExam(attachment.targetId);
+    }
+  };
+
+  const handleReturnToMindMap = () => {
+    if (mindMapReturnContext) {
+      setTargetMindNodeId(mindMapReturnContext.nodeId);
+    }
+    setMindMapReturnContext(null);
+    handleSelectTab('mind');
+  };
+
   const handleOpenNoteInStylusCanvas = (noteId: string) => {
     setAttachmentRefreshTick((t) => t + 1);
     setTargetNoteId(noteId);
@@ -1252,6 +1295,7 @@ export const App: React.FC = () => {
               onNavigateToFeynman={handleNavigateToFeynman}
               onNavigateToCards={handleNavigateToCards}
               onNavigateToBook={handleNavigateToBook}
+              onNavigateToExam={handleNavigateToExam}
               onActiveNoteChange={setActiveNoteId}
               onRequestImportFile={handleRequestImportFile}
               onCreateFlashcard={handleOpenQuickCardDraft}
@@ -1270,8 +1314,11 @@ export const App: React.FC = () => {
 
           {currentTab === 'mind' && (
             <MindWorkspace
+              initialSelectedNodeId={targetMindNodeId}
+              onConsumeInitialNode={() => setTargetMindNodeId(undefined)}
               onOpenNote={handleNavigateToNote}
               onOpenDeck={handleNavigateToCards}
+              onOpenAttachment={handleOpenMindAttachment}
             />
           )}
 
@@ -1311,6 +1358,8 @@ export const App: React.FC = () => {
 
           {currentTab === 'exams' && (
             <ExamsWorkspace
+              initialExamId={targetExamId}
+              onConsumeInitialExam={() => setTargetExamId(undefined)}
               refreshTick={attachmentRefreshTick}
               onNavigateToDeck={handleNavigateToCards}
             />
@@ -1357,6 +1406,31 @@ export const App: React.FC = () => {
               onOpenCommandGuide={() => setIsCommandGuideOpen(true)}
               onOpenTour={() => setIsTourOpen(true)}
             />
+          )}
+          {/* Floating "Back to Mind Map" return pill after jumping from a Mind Map attachment */}
+          {mindMapReturnContext && currentTab !== 'mind' && (
+            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 pl-3 pr-2 py-1.5 rounded-full bg-oled-panel/95 backdrop-blur-md border border-brand-500/50 shadow-2xl shadow-brand-500/20 max-w-[92vw]">
+              <button
+                type="button"
+                onClick={handleReturnToMindMap}
+                className="flex items-center gap-2 text-xs font-semibold text-brand-200 hover:text-white transition min-w-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 text-brand-400 flex-shrink-0" />
+                <Brain className="w-3.5 h-3.5 text-accent-400 flex-shrink-0" />
+                <span className="truncate">
+                  Back to Mind Map
+                  {mindMapReturnContext.nodeLabel ? ` (${mindMapReturnContext.nodeLabel})` : ''}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMindMapReturnContext(null)}
+                className="p-1 rounded-full text-oled-muted hover:text-white hover:bg-oled-hover transition flex-shrink-0"
+                aria-label="Dismiss Back to Mind Map pill"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
           )}
         </main>
       </div>

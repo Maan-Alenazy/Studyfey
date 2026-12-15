@@ -43,6 +43,8 @@ import { ExamAnalyticsView } from '../components/exams/ExamAnalyticsView';
 import { PdfExamImporterModal } from '../components/exams/PdfExamImporterModal';
 
 export interface ExamsWorkspaceProps {
+  initialExamId?: string;
+  onConsumeInitialExam?: () => void;
   refreshTick?: number;
   onNavigateToDeck?: (deckId: string) => void;
 }
@@ -54,6 +56,8 @@ type ActiveSubView =
   | { kind: 'analytics'; exam: Exam; attempt: ExamAttempt };
 
 export const ExamsWorkspace: React.FC<ExamsWorkspaceProps> = ({
+  initialExamId,
+  onConsumeInitialExam,
   refreshTick = 0,
   onNavigateToDeck,
 }) => {
@@ -88,6 +92,46 @@ export const ExamsWorkspace: React.FC<ExamsWorkspaceProps> = ({
   useEffect(() => {
     void refreshAll();
   }, [refreshAll, refreshTick]);
+
+  // Deep-link into a specific exam when navigated from File Vault or a Mind Map attachment pill
+  useEffect(() => {
+    if (!initialExamId || exams.length === 0) return;
+    const target = exams.find((ex) => ex.id === initialExamId);
+    if (!target) return;
+    onConsumeInitialExam?.();
+    if (target.questions.length === 0) {
+      setView({ kind: 'builder', exam: target });
+      return;
+    }
+    void (async () => {
+      const existing = await getInProgressAttemptForExam(target.id);
+      if (existing) {
+        setView({ kind: 'runner', exam: target, attempt: existing });
+        return;
+      }
+      const now = Date.now();
+      const fresh: ExamAttempt = {
+        id: `att-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        examId: target.id,
+        examTitle: target.title,
+        mode: target.defaultMode || 'practice',
+        status: 'in_progress',
+        seed: Math.floor(Math.random() * 1_000_000_000),
+        startedAt: now,
+        updatedAt: now,
+        remainingSeconds: Math.max(60, (target.timeLimitMinutes || 30) * 60),
+        elapsedSeconds: 0,
+        currentQuestionIndex: 0,
+        answers: {},
+        flaggedIds: [],
+        checkedIds: [],
+        audioPlayCounts: {},
+        canvasStrokes: {},
+      };
+      await saveAttempt(fresh);
+      setView({ kind: 'runner', exam: target, attempt: fresh });
+    })();
+  }, [initialExamId, exams, onConsumeInitialExam]);
 
   const inProgressAttempts = attempts.filter((a) => a.status === 'in_progress');
   const submittedAttempts = attempts.filter((a) => a.status === 'submitted');

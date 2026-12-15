@@ -43,11 +43,20 @@ import {
   Slash,
   Image as ImageIcon,
   Mic,
+  GripVertical,
+  Home,
+  FolderInput,
+  FolderOpen,
+  GraduationCap,
 } from 'lucide-react';
 import { db } from '../db';
+import { deleteExam, listExams, updateExamFolder } from '../db/examsStore';
 import { deleteNotePageAnnotations } from '../db/mediaAndTemplatesDb';
 import type {
+  Book,
   BookNavMode,
+  Deck,
+  Exam,
   FlashcardSourceRef,
   Folder as FolderType,
   Note as NoteType,
@@ -58,6 +67,20 @@ import type {
   NotePaperType,
   QuickCardDraft,
 } from '../types';
+import {
+  canMoveFolder,
+  getDescendantFolderIds,
+  getFolderAncestors,
+  type VaultDragItem,
+} from '../utils/folderTree';
+import { DeleteFolderModal, MoveToFolderModal } from '../components/vault/VaultModals';
+import {
+  useVaultDragAndDrop,
+  VAULT_DROP_ROOT_TOKEN,
+  VaultDragGhost,
+} from '../components/vault/useVaultDragAndDrop';
+import { VaultFolderSidebarTree } from '../components/vault/VaultFolderSidebarTree';
+import { VaultFolderBrowser } from '../components/vault/VaultFolderBrowser';
 import { StylusCanvas } from './StylusCanvas';
 import {
   downloadFeyFile,
@@ -154,8 +177,9 @@ function splitNoteIntoPages(content: string): string[] {
 interface FilesWorkspaceProps {
   initialNoteId?: string;
   onNavigateToFeynman?: (noteId: string) => void;
-  onNavigateToCards?: (noteId: string) => void;
+  onNavigateToCards?: (deckId: string) => void;
   onNavigateToBook?: (bookId: string) => void;
+  onNavigateToExam?: (examId: string) => void;
   onActiveNoteChange?: (noteId: string | undefined) => void;
   onRequestImportFile?: (
     file: File,
@@ -182,6 +206,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   onNavigateToFeynman,
   onNavigateToCards,
   onNavigateToBook,
+  onNavigateToExam,
   onActiveNoteChange,
   onRequestImportFile,
   onCreateFlashcard,
@@ -199,7 +224,13 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
 }) => {
   const [folders, setFolders] = useState<FolderType[]>([]);
   const [notes, setNotes] = useState<NoteType[]>([]);
+  const [books, setBooks] = useState<Book[]>([]);
+  const [decks, setDecks] = useState<Deck[]>([]);
+  const [exams, setExams] = useState<Exam[]>([]);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
+  const [vaultViewMode, setVaultViewMode] = useState<'browser' | 'note'>(
+    initialNoteId ? 'note' : 'note'
+  );
   const [selectedNote, setSelectedNote] = useState<NoteType | null>(null);
   const [mobileSplitPane, setMobileSplitPane] = useState<'write' | 'preview'>('write');
 
@@ -207,11 +238,14 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [editorMode, setEditorMode] = useState<EditorMode>('split');
 
-  // Inline folder creation / rename state
+  // Inline folder creation / rename + Move/Delete modals state
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);
+  const [createFolderParentId, setCreateFolderParentId] = useState<string | null>(null);
   const [newFolderName, setNewFolderName] = useState('');
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
   const [editFolderName, setEditFolderName] = useState('');
+  const [moveModalItem, setMoveModalItem] = useState<VaultDragItem | null>(null);
+  const [deleteFolderTarget, setDeleteFolderTarget] = useState<FolderType | null>(null);
 
   // Note editing & canvas state
   const [noteTitle, setNoteTitle] = useState('');
@@ -516,17 +550,23 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     onJumpHandled?.();
   }, [jumpSourceRef, notes]);
 
-  // Load folders & notes from IndexedDB (with immediate # H1 sync + empty Untitled Note deduplication)
+  // Load folders, notes, books, decks & exams from IndexedDB (with immediate # H1 sync + empty Untitled Note deduplication)
   const refreshData = async () => {
     try {
-      const [fList, synced] = await Promise.all([
+      const [fList, synced, bList, dList, eList] = await Promise.all([
         db.folders.toArray(),
         syncNoteH1TitlesAndDeduplicateEmpty(),
+        db.books.toArray(),
+        db.decks.toArray(),
+        listExams().catch(() => [] as Exam[]),
       ]);
       const nList = synced.notes;
 
       setFolders(fList);
       setNotes(nList);
+      setBooks(bList);
+      setDecks(dList);
+      setExams(eList);
 
       if (initialNoteId) {
         const target = nList.find((n) => n.id === initialNoteId);
@@ -548,6 +588,9 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           }
         } else if (nList.length > 0) {
           selectNote(nList[0]);
+        } else {
+          setSelectedNote(null);
+          setVaultViewMode('browser');
         }
       }
     } catch (err) {
@@ -598,6 +641,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
         : note;
 
     setSelectedNote(resolvedNote);
+    setVaultViewMode('note');
     setNoteTitle(effectiveTitle);
     isTitleAutoSyncEnabledRef.current = isDefault;
     setNoteContent(note.content);
@@ -714,40 +758,174 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     };
   }, []);
 
-  // Create folder
-  const handleCreateFolder = async () => {
-    if (!newFolderName.trim()) return;
+  // Create folder (supports arbitrary nesting via parentId)
+  const handleCreateFolder = async (
+    nameOverride?: string,
+    parentIdOverride?: string | null
+  ) => {
+    const resolvedName = (nameOverride ?? newFolderName).trim();
+    if (!resolvedName) return;
+    const parentId =
+      parentIdOverride !== undefined ? parentIdOverride : createFolderParentId;
     const newFolder: FolderType = {
-      id: `folder-${Date.now()}`,
-      name: newFolderName.trim(),
-      parentId: selectedFolderId,
+      id: `folder-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: resolvedName,
+      parentId: parentId ?? null,
       createdAt: Date.now(),
     };
     await db.folders.add(newFolder);
+    if (parentId) {
+      setExpandedFolders((prev) => ({ ...prev, [parentId]: true }));
+    }
     setNewFolderName('');
     setIsCreatingFolder(false);
-    refreshData();
+    setCreateFolderParentId(null);
+    await refreshData();
   };
 
   // Rename folder
-  const handleRenameFolder = async (id: string) => {
-    if (!editFolderName.trim()) return;
-    await db.folders.update(id, { name: editFolderName.trim() });
+  const handleRenameFolder = async (id: string, nameOverride?: string) => {
+    const resolvedName = (nameOverride ?? editFolderName).trim();
+    if (!resolvedName) return;
+    await db.folders.update(id, { name: resolvedName });
     setEditingFolderId(null);
     setEditFolderName('');
-    refreshData();
+    await refreshData();
   };
 
-  // Delete folder & its contents
-  const handleDeleteFolder = async (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (window.confirm('Delete this folder and all notes inside it?')) {
-      await db.notes.where('folderId').equals(id).delete();
-      await db.folders.delete(id);
-      if (selectedFolderId === id) setSelectedFolderId(null);
-      refreshData();
+  // Move any vault item (folder, note, book, deck, exam) to targetFolderId (null = Root)
+  const handleMoveVaultItem = async (
+    item: VaultDragItem,
+    targetFolderId: string | null
+  ) => {
+    const normalizedTarget = targetFolderId ?? null;
+    if (normalizedTarget === item.currentParentId) return;
+
+    if (item.kind === 'folder') {
+      if (!canMoveFolder(item.id, normalizedTarget, folders)) {
+        showFeyNotice('Cannot move a folder into itself or one of its own subfolders.', 'error');
+        return;
+      }
+      await db.folders.update(item.id, { parentId: normalizedTarget });
+    } else if (item.kind === 'note') {
+      await db.notes.update(item.id, { folderId: normalizedTarget, updatedAt: Date.now() });
+      if (selectedNote?.id === item.id) {
+        setSelectedNote((prev) => (prev ? { ...prev, folderId: normalizedTarget } : prev));
+      }
+    } else if (item.kind === 'book') {
+      await db.books.update(item.id, { folderId: normalizedTarget });
+    } else if (item.kind === 'deck') {
+      await db.decks.update(item.id, { folderId: normalizedTarget });
+    } else if (item.kind === 'exam') {
+      await updateExamFolder(item.id, normalizedTarget);
     }
+
+    if (normalizedTarget) {
+      setExpandedFolders((prev) => ({ ...prev, [normalizedTarget]: true }));
+    }
+    const targetLabel = normalizedTarget
+      ? folders.find((f) => f.id === normalizedTarget)?.name || 'Folder'
+      : 'Vault (Root)';
+    showFeyNotice(`Moved "${item.title}" to ${targetLabel}.`, 'success');
+    await refreshData();
   };
+
+  // Delete folder with either "move-to-parent" or "recursive" strategy
+  const handleConfirmDeleteFolder = async (
+    folderId: string,
+    mode: 'move-to-parent' | 'recursive'
+  ) => {
+    const folder = folders.find((f) => f.id === folderId);
+    if (!folder) {
+      setDeleteFolderTarget(null);
+      return;
+    }
+
+    if (mode === 'move-to-parent') {
+      const parentId = folder.parentId ?? null;
+      const directChildFolders = folders.filter((f) => (f.parentId ?? null) === folderId);
+      const directNotes = notes.filter((n) => (n.folderId ?? null) === folderId);
+      const directBooks = books.filter((b) => (b.folderId ?? null) === folderId);
+      const directDecks = decks.filter((d) => (d.folderId ?? null) === folderId);
+      const directExams = exams.filter((ex) => (ex.folderId ?? null) === folderId);
+
+      await Promise.all([
+        ...directChildFolders.map((f) => db.folders.update(f.id, { parentId })),
+        ...directNotes.map((n) => db.notes.update(n.id, { folderId: parentId })),
+        ...directBooks.map((b) => db.books.update(b.id, { folderId: parentId })),
+        ...directDecks.map((d) => db.decks.update(d.id, { folderId: parentId })),
+        ...directExams.map((ex) => updateExamFolder(ex.id, parentId)),
+      ]);
+      await db.folders.delete(folderId);
+      if (selectedFolderId === folderId) {
+        setSelectedFolderId(parentId);
+      }
+      showFeyNotice(`Deleted "${folder.name}" and moved its contents to parent.`, 'success');
+    } else {
+      const descendants = getDescendantFolderIds(folderId, folders);
+      const subtreeIds = new Set<string>([folderId, ...descendants]);
+
+      const notesToDelete = notes.filter((n) => n.folderId && subtreeIds.has(n.folderId));
+      const booksToDelete = books.filter((b) => b.folderId && subtreeIds.has(b.folderId));
+      const decksToDelete = decks.filter((d) => d.folderId && subtreeIds.has(d.folderId));
+      const examsToDelete = exams.filter((ex) => ex.folderId && subtreeIds.has(ex.folderId));
+
+      await Promise.all([
+        ...notesToDelete.map(async (n) => {
+          await db.notes.delete(n.id);
+          await db.strokes.where('noteId').equals(n.id).delete();
+          await deleteNotePageAnnotations(n.id).catch(() => {});
+        }),
+        ...booksToDelete.map((b) => db.books.delete(b.id)),
+        ...decksToDelete.map(async (d) => {
+          await db.decks.delete(d.id);
+          await db.cards.where('deckId').equals(d.id).delete();
+        }),
+        ...examsToDelete.map((ex) => deleteExam(ex.id)),
+        ...[...subtreeIds].map((fid) => db.folders.delete(fid)),
+      ]);
+
+      if (selectedNote?.folderId && subtreeIds.has(selectedNote.folderId)) {
+        setSelectedNote(null);
+        setNoteTitle('');
+        setNoteContent('');
+        setVaultViewMode('browser');
+      }
+      if (selectedFolderId && subtreeIds.has(selectedFolderId)) {
+        setSelectedFolderId(folder.parentId ?? null);
+      }
+      showFeyNotice(`Deleted "${folder.name}" and all nested contents.`, 'success');
+    }
+
+    setDeleteFolderTarget(null);
+    await refreshData();
+  };
+
+  const handleDeleteBookFromVault = async (bookId: string) => {
+    if (!window.confirm('Delete this imported book/PDF from StudyFey?')) return;
+    await db.books.delete(bookId);
+    await refreshData();
+  };
+
+  const handleDeleteDeckFromVault = async (deckId: string) => {
+    if (!window.confirm('Delete this flashcard deck and all its cards?')) return;
+    await db.decks.delete(deckId);
+    await db.cards.where('deckId').equals(deckId).delete();
+    await refreshData();
+  };
+
+  const handleDeleteExamFromVault = async (examId: string) => {
+    if (!window.confirm('Delete this exam and its attempt history?')) return;
+    await deleteExam(examId);
+    await refreshData();
+  };
+
+  const vaultDrag = useVaultDragAndDrop({
+    folders,
+    onDropItem: (item, targetFolderId) => {
+      void handleMoveVaultItem(item, targetFolderId);
+    },
+  });
 
   // Open New Note chooser modal (Infinite Canvas vs Normal Paged Notes)
   const openNewNoteModal = (defaultOpenIn: 'stylus' | 'split' = editorMode === 'stylus' ? 'stylus' : 'split') => {
@@ -1169,13 +1347,15 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
     ? folders.find((f) => f.id === selectedNote.folderId)?.name
     : undefined;
 
-  // Filter notes by search query
+  const activeNoteAncestors = getFolderAncestors(selectedNote?.folderId ?? null, folders);
+
+  // Filter notes in sidebar by search query & selected folder
   const filteredNotes = notes.filter((n) => {
     const matchesSearch =
       n.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
       n.content.toLowerCase().includes(searchQuery.toLowerCase());
     if (selectedFolderId) {
-      return matchesSearch && n.folderId === selectedFolderId;
+      return matchesSearch && (n.folderId ?? null) === selectedFolderId;
     }
     return matchesSearch;
   });
@@ -1235,9 +1415,19 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           </div>
 
           <div className="flex items-center justify-between pt-1">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-oled-muted">
-              File Vault
-            </span>
+            <button
+              type="button"
+              onClick={() => setVaultViewMode('browser')}
+              className={`flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider transition ${
+                vaultViewMode === 'browser'
+                  ? 'text-brand-300'
+                  : 'text-oled-muted hover:text-white'
+              }`}
+              title="Open Full Folder Browser View"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-brand-400" />
+              <span>File Vault</span>
+            </button>
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -1248,13 +1438,18 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
                 <Upload className="w-4 h-4" />
               </button>
               <button
-                onClick={() => setIsCreatingFolder(true)}
+                type="button"
+                onClick={() => {
+                  setCreateFolderParentId(selectedFolderId);
+                  setIsCreatingFolder(true);
+                }}
                 className="p-1 rounded-lg text-oled-muted hover:text-white hover:bg-oled-hover transition"
-                title="New Folder"
+                title={selectedFolderId ? 'New Subfolder' : 'New Folder'}
               >
                 <FolderPlus className="w-4 h-4" />
               </button>
               <button
+                type="button"
                 onClick={() => openNewNoteModal()}
                 className="p-1 rounded-lg bg-brand-500/20 text-brand-300 hover:bg-brand-500/30 transition"
                 title="New Note (Choose Paged or Infinite Canvas)"
@@ -1274,152 +1469,183 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Inline Folder Creation */}
+        {/* Inline Folder / Subfolder Creation */}
         {isCreatingFolder && (
-          <div className="p-2 border-b border-oled-border bg-oled-card/50 flex items-center gap-1">
-            <input
-              type="text"
-              placeholder="Folder name..."
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleCreateFolder()}
-              autoFocus
-              className="flex-1 bg-oled-bg border border-oled-border rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-brand-500"
-            />
-            <button
-              onClick={handleCreateFolder}
-              className="p-1 rounded text-emerald-400 hover:bg-emerald-500/20"
-            >
-              <Check className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={() => setIsCreatingFolder(false)}
-              className="p-1 rounded text-oled-muted hover:bg-oled-hover"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+          <div className="p-2 border-b border-oled-border bg-oled-card/50 space-y-1">
+            <div className="text-[10px] text-oled-muted px-1 truncate">
+              Inside:{' '}
+              <span className="text-brand-300 font-semibold">
+                {createFolderParentId
+                  ? folders.find((f) => f.id === createFolderParentId)?.name || 'Folder'
+                  : 'Vault (Root)'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                placeholder="Subfolder name..."
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleCreateFolder();
+                  if (e.key === 'Escape') setIsCreatingFolder(false);
+                }}
+                autoFocus
+                className="flex-1 bg-oled-bg border border-oled-border rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-brand-500"
+              />
+              <button
+                type="button"
+                onClick={() => void handleCreateFolder()}
+                className="p-1 rounded text-emerald-400 hover:bg-emerald-500/20"
+                aria-label="Create folder"
+              >
+                <Check className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsCreatingFolder(false)}
+                className="p-1 rounded text-oled-muted hover:bg-oled-hover"
+                aria-label="Cancel folder creation"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
-        {/* Folder & Notes Tree List */}
+        {/* Collapsible Nested Folder Tree + Notes List */}
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {/* "All Notes" Root Tab */}
-          <button
-            onClick={() => setSelectedFolderId(null)}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs font-medium transition ${
-              selectedFolderId === null
-                ? 'bg-brand-500/15 text-brand-300'
-                : 'text-oled-muted hover:text-white hover:bg-oled-hover'
-            }`}
-          >
-            <div className="flex items-center gap-2">
-              <Folder className="w-3.5 h-3.5" />
-              <span>All Vault Notes</span>
-            </div>
-            <span className="text-[10px] text-zinc-500 font-mono">{notes.length}</span>
-          </button>
+          <VaultFolderSidebarTree
+            folders={folders}
+            notes={notes}
+            books={books}
+            decks={decks}
+            exams={exams}
+            selectedFolderId={selectedFolderId}
+            expandedFolders={expandedFolders}
+            onToggleExpand={(fid) =>
+              setExpandedFolders((prev) => ({ ...prev, [fid]: !(prev[fid] ?? false) }))
+            }
+            onSelectFolder={(fid) => {
+              setSelectedFolderId(fid);
+              setVaultViewMode('browser');
+              if (typeof window !== 'undefined' && window.innerWidth < 640) {
+                setIsSidebarCollapsed(true);
+              }
+            }}
+            onStartCreateSubfolder={(parentId) => {
+              setCreateFolderParentId(parentId);
+              setNewFolderName('');
+              setIsCreatingFolder(true);
+              if (parentId) {
+                setExpandedFolders((prev) => ({ ...prev, [parentId]: true }));
+              }
+            }}
+            editingFolderId={editingFolderId}
+            editFolderName={editFolderName}
+            onEditFolderNameChange={setEditFolderName}
+            onStartRenameFolder={(folder) => {
+              setEditingFolderId(folder.id);
+              setEditFolderName(folder.name);
+            }}
+            onCommitRenameFolder={(fid) => void handleRenameFolder(fid)}
+            onCancelRenameFolder={() => {
+              setEditingFolderId(null);
+              setEditFolderName('');
+            }}
+            onRequestMoveFolder={(folder) =>
+              setMoveModalItem({
+                kind: 'folder',
+                id: folder.id,
+                title: folder.name,
+                currentParentId: folder.parentId ?? null,
+              })
+            }
+            onRequestDeleteFolder={(folder) => setDeleteFolderTarget(folder)}
+            drag={vaultDrag}
+          />
 
-          {/* Folders List */}
-          {folders.map((folder) => {
-            const isSelected = selectedFolderId === folder.id;
-            const isEditing = editingFolderId === folder.id;
-            const folderNotesCount = notes.filter((n) => n.folderId === folder.id).length;
-
-            return (
-              <div key={folder.id} className="group relative">
-                {isEditing ? (
-                  <div className="flex items-center gap-1 p-1 bg-oled-card rounded-lg">
-                    <input
-                      type="text"
-                      value={editFolderName}
-                      onChange={(e) => setEditFolderName(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && handleRenameFolder(folder.id)}
-                      autoFocus
-                      className="flex-1 bg-oled-bg border border-oled-border rounded px-2 py-0.5 text-xs text-white"
-                    />
-                    <button
-                      onClick={() => handleRenameFolder(folder.id)}
-                      className="p-1 text-emerald-400"
-                    >
-                      <Check className="w-3 h-3" />
-                    </button>
-                  </div>
-                ) : (
-                  <div
-                    onClick={() => setSelectedFolderId(folder.id)}
-                    className={`flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs font-medium cursor-pointer transition ${
-                      isSelected
-                        ? 'bg-brand-500/15 text-brand-300'
-                        : 'text-oled-muted hover:text-white hover:bg-oled-hover'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 truncate">
-                      <Folder className="w-3.5 h-3.5 text-brand-400 flex-shrink-0" />
-                      <span className="truncate">{folder.name}</span>
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                      <span className="text-[10px] text-zinc-500 font-mono">{folderNotesCount}</span>
-                      <div className="hidden group-hover:flex items-center gap-0.5">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setEditingFolderId(folder.id);
-                            setEditFolderName(folder.name);
-                          }}
-                          className="p-1 hover:text-white"
-                        >
-                          <Edit2 className="w-3 h-3" />
-                        </button>
-                        <button
-                          onClick={(e) => handleDeleteFolder(folder.id, e)}
-                          className="p-1 hover:text-red-400"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-
-          <div className="pt-2 pb-1 px-2 text-[10px] uppercase font-bold tracking-wider text-zinc-500">
-            Notes ({filteredNotes.length})
+          <div className="pt-2.5 pb-1 px-2 flex items-center justify-between text-[10px] uppercase font-bold tracking-wider text-zinc-500">
+            <span>Notes ({filteredNotes.length})</span>
+            <button
+              type="button"
+              onClick={() => setVaultViewMode('browser')}
+              className="text-[10px] font-semibold text-brand-400 hover:text-brand-300 normal-case"
+            >
+              Browse All
+            </button>
           </div>
 
-          {/* Notes list under current selection */}
+          {/* Notes list under current selection (draggable onto any folder in tree!) */}
           {filteredNotes.map((note) => {
-            const isSelected = selectedNote?.id === note.id;
+            const isSelected = selectedNote?.id === note.id && vaultViewMode === 'note';
+            const displayTitle =
+              selectedNote?.id === note.id
+                ? noteTitle || 'Untitled Note'
+                : note.title || 'Untitled Note';
+            const dragItem: VaultDragItem = {
+              kind: 'note',
+              id: note.id,
+              title: displayTitle,
+              currentParentId: note.folderId ?? null,
+            };
+            const isDraggingThis =
+              vaultDrag.draggingItem?.kind === 'note' && vaultDrag.draggingItem.id === note.id;
+
             return (
               <div
                 key={note.id}
-                onClick={() => selectNote(note)}
-                className={`group flex items-center justify-between px-2.5 py-2 rounded-xl text-xs cursor-pointer transition ${
+                onPointerDown={(e) => vaultDrag.startHoldDrag(dragItem, e)}
+                onClick={() => {
+                  if (vaultDrag.wasRecentDrag()) return;
+                  selectNote(note);
+                }}
+                style={{ touchAction: 'pan-y' }}
+                className={`group flex items-center justify-between px-1.5 py-1.5 rounded-xl text-xs cursor-pointer transition ${
                   isSelected
                     ? 'bg-zinc-800 text-white font-medium border border-oled-border shadow-sm'
                     : 'text-zinc-400 hover:text-zinc-200 hover:bg-oled-hover'
-                }`}
+                } ${isDraggingThis ? 'opacity-40' : ''}`}
               >
-                <div className="flex items-center gap-2 truncate min-w-0">
+                <div className="flex items-center gap-1.5 truncate min-w-0">
+                  <span
+                    data-vault-drag-handle="true"
+                    onPointerDown={(e) => vaultDrag.startImmediateDrag(dragItem, e)}
+                    style={{ touchAction: 'none' }}
+                    className="p-0.5 text-zinc-600 hover:text-zinc-300 cursor-grab active:cursor-grabbing flex-shrink-0"
+                    title="Drag note to move into a folder"
+                  >
+                    <GripVertical className="w-3 h-3" />
+                  </span>
                   {note.canvasMode === 'paged' ? (
                     <FileText className={`w-3.5 h-3.5 flex-shrink-0 ${isSelected ? 'text-brand-400' : 'text-zinc-500'}`} />
                   ) : (
                     <InfinityIcon className={`w-3.5 h-3.5 flex-shrink-0 ${isSelected ? 'text-accent-400' : 'text-zinc-500'}`} />
                   )}
-                  <span className="truncate">
-                    {isSelected ? noteTitle || 'Untitled Note' : note.title || 'Untitled Note'}
-                  </span>
+                  <span className="truncate">{displayTitle}</span>
                 </div>
 
-                <div className="flex items-center gap-1 flex-shrink-0">
+                <div className="flex items-center gap-0.5 flex-shrink-0">
                   {note.canvasMode === 'paged' && (
-                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-brand-500/15 text-brand-300 font-mono">
+                    <span className="text-[9px] px-1 py-0.5 rounded bg-brand-500/15 text-brand-300 font-mono">
                       {note.pageCount || 1}p
                     </span>
                   )}
                   <button
+                    type="button"
+                    data-vault-no-hold-drag="true"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMoveModalItem(dragItem);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-brand-300 transition"
+                    title="Move Note to Folder"
+                  >
+                    <FolderInput className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    data-vault-no-hold-drag="true"
                     onClick={(e) => handleDeleteNote(note.id, e)}
                     className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition"
                     title="Delete Note"
@@ -1433,7 +1659,7 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
 
           {filteredNotes.length === 0 && (
             <div className="p-4 text-center text-xs text-oled-muted">
-              No notes found. Click <span className="text-brand-400 font-semibold">+</span> to create one!
+              No notes here. Click <span className="text-brand-400 font-semibold">+</span> to create one or open the Folder Browser.
             </div>
           )}
         </div>
@@ -1456,9 +1682,91 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
       </>
       )}
 
-      {/* Main Studio Area */}
-      {selectedNote ? (
+      {/* Main Studio Area vs Nested Folder Browser */}
+      {vaultViewMode === 'note' && selectedNote ? (
         <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-oled-bg">
+          {/* Compact Breadcrumb Bar (always clickable back to folder browser & drop-enabled) */}
+          <div className="px-4 py-1.5 bg-oled-bg border-b border-oled-border/80 flex items-center justify-between gap-2 text-[11px] flex-shrink-0">
+            <nav
+              aria-label="Note folder breadcrumbs"
+              className="flex items-center flex-wrap gap-1 min-w-0"
+            >
+              <button
+                type="button"
+                data-vault-drop-folder={VAULT_DROP_ROOT_TOKEN}
+                data-vault-drop-label="Vault (Root)"
+                onClick={() => {
+                  setSelectedFolderId(null);
+                  setVaultViewMode('browser');
+                }}
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md transition ${
+                  vaultDrag.draggingItem !== null && vaultDrag.hoveredTargetId === null
+                    ? 'bg-brand-500/25 text-white ring-1 ring-brand-400'
+                    : 'text-oled-muted hover:text-white hover:bg-oled-hover'
+                }`}
+              >
+                <Home className="w-3 h-3 text-brand-400" />
+                <span>Vault</span>
+              </button>
+              {activeNoteAncestors.map((crumb) => (
+                <React.Fragment key={crumb.id}>
+                  <ChevronRight className="w-3 h-3 text-zinc-600 flex-shrink-0" />
+                  <button
+                    type="button"
+                    data-vault-drop-folder={crumb.id}
+                    data-vault-drop-label={crumb.name}
+                    onClick={() => {
+                      setSelectedFolderId(crumb.id);
+                      setVaultViewMode('browser');
+                    }}
+                    className={`px-1.5 py-0.5 rounded-md max-w-[140px] truncate transition ${
+                      vaultDrag.draggingItem !== null && vaultDrag.hoveredTargetId === crumb.id
+                        ? 'bg-brand-500/25 text-white ring-1 ring-brand-400'
+                        : 'text-oled-muted hover:text-white hover:bg-oled-hover'
+                    }`}
+                  >
+                    {crumb.name}
+                  </button>
+                </React.Fragment>
+              ))}
+              <ChevronRight className="w-3 h-3 text-zinc-600 flex-shrink-0" />
+              <span className="text-zinc-300 font-medium truncate max-w-[160px]">
+                {noteTitle || selectedNote.title || 'Untitled Note'}
+              </span>
+            </nav>
+
+            <div className="flex items-center gap-1.5 flex-shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setMoveModalItem({
+                    kind: 'note',
+                    id: selectedNote.id,
+                    title: noteTitle || selectedNote.title || 'Untitled Note',
+                    currentParentId: selectedNote.folderId ?? null,
+                  })
+                }
+                className="flex items-center gap-1 px-2 py-0.5 rounded-md text-oled-muted hover:text-brand-300 hover:bg-brand-500/10 transition"
+                title="Move this note to another folder"
+              >
+                <FolderInput className="w-3 h-3" />
+                <span className="hidden sm:inline">Move</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFolderId(selectedNote.folderId ?? null);
+                  setVaultViewMode('browser');
+                }}
+                className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-brand-500/10 border border-brand-500/25 text-brand-300 hover:bg-brand-500/20 font-medium transition"
+                title="Open Folder Browser"
+              >
+                <FolderOpen className="w-3 h-3" />
+                <span>Folders</span>
+              </button>
+            </div>
+          </div>
+
           {/* Top Note Studio Header */}
           <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-oled-panel border-b border-oled-border">
             {/* Sidebar Collapse / Expand Toggle + Note Title Input */}
@@ -2669,30 +2977,53 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           </div>
         </main>
       ) : (
-        <main className="flex-1 flex flex-col items-center justify-center text-center p-8 text-oled-muted relative">
-          {isSidebarCollapsed && (
-            <button
-              type="button"
-              onClick={() => setIsSidebarCollapsed(false)}
-              className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-oled-panel border border-oled-border text-xs text-brand-300 hover:bg-oled-hover transition"
-              title="Show File Vault Sidebar"
-            >
-              <PanelLeftOpen className="w-4 h-4" />
-              <span>Show Vault</span>
-            </button>
-          )}
-          <FileText className="w-12 h-12 text-zinc-700 mb-3" />
-          <h3 className="text-base font-semibold text-zinc-400">No Note Selected</h3>
-          <p className="text-xs text-zinc-500 mt-1 max-w-xs">
-            Select a note from the left sidebar or create a new paged or infinite canvas note to begin.
-          </p>
-          <button
-            onClick={() => openNewNoteModal('stylus')}
-            className="mt-4 px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-medium text-xs transition"
-          >
-            Create New Note
-          </button>
-        </main>
+        <VaultFolderBrowser
+          folders={folders}
+          notes={notes}
+          books={books}
+          decks={decks}
+          exams={exams}
+          currentFolderId={selectedFolderId}
+          searchQuery={searchQuery}
+          onSearchQueryChange={setSearchQuery}
+          isSidebarCollapsed={isSidebarCollapsed}
+          onExpandSidebar={() => setIsSidebarCollapsed(false)}
+          onNavigateFolder={(fid) => setSelectedFolderId(fid)}
+          onCreateSubfolder={async (name, parentId) => {
+            await handleCreateFolder(name, parentId);
+          }}
+          onRenameFolder={async (fid, nextName) => {
+            await handleRenameFolder(fid, nextName);
+          }}
+          onRequestMoveItem={(item) => setMoveModalItem(item)}
+          onRequestDeleteFolder={(folder) => setDeleteFolderTarget(folder)}
+          onOpenNote={(note) => selectNote(note)}
+          onOpenBook={onNavigateToBook}
+          onOpenDeck={onNavigateToCards}
+          onOpenExam={onNavigateToExam}
+          onDeleteNote={(noteId) => {
+            void (async () => {
+              if (!window.confirm('Delete this note permanently?')) return;
+              await db.notes.delete(noteId);
+              await db.strokes.where('noteId').equals(noteId).delete();
+              await deleteNotePageAnnotations(noteId).catch(() => {});
+              if (selectedNote?.id === noteId) {
+                setSelectedNote(null);
+                setNoteTitle('');
+                setNoteContent('');
+              }
+              await refreshData();
+            })();
+          }}
+          onDeleteBook={(bookId) => void handleDeleteBookFromVault(bookId)}
+          onDeleteDeck={(deckId) => void handleDeleteDeckFromVault(deckId)}
+          onDeleteExam={(examId) => void handleDeleteExamFromVault(examId)}
+          onNewNote={() => openNewNoteModal()}
+          onImportFile={() => void triggerStudioImport()}
+          activeNoteTitle={selectedNote ? noteTitle || selectedNote.title : undefined}
+          onReturnToActiveNote={selectedNote ? () => setVaultViewMode('note') : undefined}
+          drag={vaultDrag}
+        />
       )}
 
       {/* Template Picker & New Note Chooser Modal */}
@@ -2730,6 +3061,34 @@ export const FilesWorkspace: React.FC<FilesWorkspaceProps> = ({
           onClose={noteCommands.closeEmbedModal}
         />
       )}
+
+      {/* Move to Folder Modal (instant alternative to drag-and-drop) */}
+      <MoveToFolderModal
+        item={moveModalItem}
+        folders={folders}
+        onClose={() => setMoveModalItem(null)}
+        onConfirm={(targetFolderId) => {
+          if (moveModalItem) {
+            void handleMoveVaultItem(moveModalItem, targetFolderId);
+          }
+          setMoveModalItem(null);
+        }}
+      />
+
+      {/* Delete Folder Modal (Move contents to parent vs Recursive delete) */}
+      <DeleteFolderModal
+        folder={deleteFolderTarget}
+        folders={folders}
+        notes={notes}
+        books={books}
+        decks={decks}
+        exams={exams}
+        onClose={() => setDeleteFolderTarget(null)}
+        onConfirm={(folderId, mode) => void handleConfirmDeleteFolder(folderId, mode)}
+      />
+
+      {/* Floating Drag Ghost Preview */}
+      <VaultDragGhost drag={vaultDrag} />
     </div>
   );
 };

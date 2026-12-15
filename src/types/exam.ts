@@ -119,6 +119,7 @@ export interface ExamQuestion {
 
 export interface Exam {
   id: string;
+  folderId?: string | null;
   title: string;
   description: string;
   subject?: string;

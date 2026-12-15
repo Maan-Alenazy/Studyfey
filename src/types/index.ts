@@ -218,6 +218,16 @@ export interface Stroke {
   createdAt: number;
 }
 
+export type MindMapAttachmentType = 'note' | 'deck' | 'book' | 'exam';
+
+export interface MindMapAttachment {
+  id: string;
+  type: MindMapAttachmentType;
+  targetId: string;
+  title: string;
+  pageNumber?: number;
+}
+
 export interface MindNode {
   id: string;
   label: string;
@@ -227,6 +237,7 @@ export interface MindNode {
   notes: string;
   linkedNoteId?: string;
   linkedDeckId?: string;
+  attachments?: MindMapAttachment[];
   color?: string;
 }
 
@@ -256,6 +267,7 @@ export interface BookVoiceNote {
 
 export interface Book {
   id: string;
+  folderId?: string | null;
   title: string;
   author?: string;
   type: 'pdf' | 'epub' | 'txt' | 'md';
@@ -274,6 +286,7 @@ export interface Book {
 
 export interface Deck {
   id: string;
+  folderId?: string | null;
   title: string;
   description: string;
   createdAt: number;

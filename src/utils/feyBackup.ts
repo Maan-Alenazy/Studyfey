@@ -59,9 +59,14 @@ export async function serializeNotebookToFey(noteId: string): Promise<FeyNoteboo
     db.cards.toArray(),
   ]);
 
-  // Feynman sessions & MindNodes linked to this notebook
+  // Feynman sessions & MindNodes linked to this notebook (via legacy linkedNoteId or attachments)
   const linkedSessions = allSessions.filter((s) => s.linkedNoteId === noteId);
-  const linkedMindNodes = allMindNodes.filter((n) => n.linkedNoteId === noteId);
+  const linkedMindNodes = allMindNodes.filter(
+    (n) =>
+      n.linkedNoteId === noteId ||
+      (Array.isArray(n.attachments) &&
+        n.attachments.some((a) => a.type === 'note' && a.targetId === noteId))
+  );
   const linkedNodeIds = new Set(linkedMindNodes.map((n) => n.id));
   const linkedMindEdges = allMindEdges.filter(
     (e) => linkedNodeIds.has(e.source) && linkedNodeIds.has(e.target)
@@ -100,6 +105,9 @@ export async function serializeNotebookToFey(noteId: string): Promise<FeyNoteboo
   const linkedDeckIds = new Set<string>();
   linkedMindNodes.forEach((n) => {
     if (n.linkedDeckId) linkedDeckIds.add(n.linkedDeckId);
+    (n.attachments || []).forEach((a) => {
+      if (a.type === 'deck') linkedDeckIds.add(a.targetId);
+    });
   });
 
   const matchingCards = allCards.filter(
@@ -352,6 +360,18 @@ async function restoreSingleNotebookBundle(bundle: FeyNotebookBackup): Promise<N
         const newNodeId = existingNode || isCollision ? makeUniqueId('node') : node.id;
         nodeIdMap.set(node.id, newNodeId);
 
+        const restoredAttachments = Array.isArray(node.attachments)
+          ? node.attachments.map((att) => {
+              if (att.type === 'note' && att.targetId === sourceNote.id) {
+                return { ...att, targetId: newNoteId };
+              }
+              if (att.type === 'deck' && deckIdMap.has(att.targetId)) {
+                return { ...att, targetId: deckIdMap.get(att.targetId)! };
+              }
+              return att;
+            })
+          : undefined;
+
         const restoredNode: MindNode = {
           ...node,
           id: newNodeId,
@@ -359,6 +379,7 @@ async function restoreSingleNotebookBundle(bundle: FeyNotebookBackup): Promise<N
           linkedDeckId: node.linkedDeckId
             ? deckIdMap.get(node.linkedDeckId) || node.linkedDeckId
             : undefined,
+          ...(restoredAttachments ? { attachments: restoredAttachments } : {}),
         };
         await db.mindNodes.add(restoredNode);
       }

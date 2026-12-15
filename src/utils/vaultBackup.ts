@@ -24,6 +24,7 @@ import {
   saveBlobToDevice,
 } from './nativeBridge';
 import { restoreNotebookFromFey } from './feyBackup';
+import { sanitizeFoldersHierarchy } from './folderTree';
 import type {
   Book,
   Deck,
@@ -35,6 +36,7 @@ import type {
   FlashcardMediaRecord,
   Folder,
   MindEdge,
+  MindMapAttachment,
   MindNode,
   Note,
   NoteTemplate,
@@ -80,11 +82,13 @@ export interface StudyFeyVaultSnapshot {
   schemaVersion: number;
   includesBinaries: boolean;
   metadata: {
+    folderCount?: number;
     noteCount: number;
     strokeCount: number;
     cardCount: number;
     deckCount: number;
     bookCount: number;
+    examCount?: number;
     templateCount: number;
     pageAnnotationCount: number;
     taskCount: number;
@@ -378,11 +382,13 @@ export async function buildVaultSnapshot(options?: {
     schemaVersion: APP_SCHEMA_VERSION,
     includesBinaries: includeBinaries,
     metadata: {
+      folderCount: folders.length,
       noteCount: notes.length,
       strokeCount: strokes.length,
       cardCount: cards.length,
       deckCount: decks.length,
       bookCount: books.length,
+      examCount: exams.length,
       templateCount: templates.length,
       pageAnnotationCount: pageAnnotations.length,
       taskCount: tasks.length,
@@ -390,7 +396,7 @@ export async function buildVaultSnapshot(options?: {
       blobCount: (serializedBlobs?.length ?? 0) + (serializedFlashcardMedia?.length ?? 0),
     },
     data: {
-      folders,
+      folders: sanitizeFoldersHierarchy(folders),
       taskFolders,
       notes,
       strokes,
@@ -922,16 +928,33 @@ export async function restoreVaultSnapshot(
       ? (preview.raw.data as Record<string, unknown>)
       : preview.raw;
 
-  const folders = Array.isArray(payload.folders) ? (payload.folders as Folder[]) : null;
+  const rawFolders = Array.isArray(payload.folders) ? (payload.folders as Folder[]) : null;
+  const folders = rawFolders ? sanitizeFoldersHierarchy(rawFolders) : null;
   const taskFolders = Array.isArray(payload.taskFolders)
     ? (payload.taskFolders as TaskFolder[])
     : null;
-  const notes = Array.isArray(payload.notes) ? (payload.notes as Note[]) : null;
+  const notes = Array.isArray(payload.notes)
+    ? (payload.notes as Note[]).map((n) => ({ ...n, folderId: n.folderId ?? null }))
+    : null;
   const strokes = Array.isArray(payload.strokes) ? (payload.strokes as Stroke[]) : null;
-  const mindNodes = Array.isArray(payload.mindNodes) ? (payload.mindNodes as MindNode[]) : null;
+  const mindNodes = Array.isArray(payload.mindNodes)
+    ? (payload.mindNodes as MindNode[]).map((node) => ({
+        ...node,
+        attachments: Array.isArray(node.attachments)
+          ? node.attachments.filter(
+              (a): a is MindMapAttachment =>
+                Boolean(a && typeof a.id === 'string' && typeof a.targetId === 'string' && a.type)
+            )
+          : undefined,
+      }))
+    : null;
   const mindEdges = Array.isArray(payload.mindEdges) ? (payload.mindEdges as MindEdge[]) : null;
-  const incomingBooks = Array.isArray(payload.books) ? (payload.books as Book[]) : null;
-  const decks = Array.isArray(payload.decks) ? (payload.decks as Deck[]) : null;
+  const incomingBooks = Array.isArray(payload.books)
+    ? (payload.books as Book[]).map((b) => ({ ...b, folderId: b.folderId ?? null }))
+    : null;
+  const decks = Array.isArray(payload.decks)
+    ? (payload.decks as Deck[]).map((d) => ({ ...d, folderId: d.folderId ?? null }))
+    : null;
   const cards = Array.isArray(payload.cards) ? (payload.cards as Flashcard[]) : null;
   const tasks = Array.isArray(payload.tasks) ? (payload.tasks as Task[]) : null;
   const feynmanSessions = Array.isArray(payload.feynmanSessions)
@@ -943,7 +966,9 @@ export async function restoreVaultSnapshot(
   const pageAnnotations = Array.isArray(payload.pageAnnotations)
     ? (payload.pageAnnotations as PageAnnotationRecord[])
     : null;
-  const exams = Array.isArray(payload.exams) ? (payload.exams as Exam[]) : null;
+  const exams = Array.isArray(payload.exams)
+    ? (payload.exams as Exam[]).map((ex) => ({ ...ex, folderId: ex.folderId ?? null }))
+    : null;
   const examAttempts = Array.isArray(payload.examAttempts)
     ? (payload.examAttempts as ExamAttempt[])
     : null;
