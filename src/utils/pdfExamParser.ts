@@ -158,16 +158,50 @@ export async function extractPdfPagesWithLayout(
 }
 
 const RUNNING_HEADER_FOOTER_REGEXES: RegExp[] = [
-  /^.*Examination\s*(?:[-–—|•·]\s*Page\s+\d+(?:\s+of\s+\d+)?)?\s*$/i,
+  /^Module\s+\d+,\s*Lesson\s+\d+.*Examination\s*$/i,
+  /^(?!(?:[A-E][.)]\s|\d{1,3}[.):]\s)).*Examination\s*(?:[-–—|•·]\s*Page\s+\d+(?:\s+of\s+\d+)?)?\s*$/i,
   /^Page\s+\d+\s+of\s+\d+\s*$/i,
   /^Page\s+\d+\s*$/i,
 ];
+
+const INLINE_EXAM_HEADER_FOOTER_REGEXES: RegExp[] = [
+  /(?:^|\s+)Module\s+\d+,\s*Lesson\s+\d+[^\n]*?Examination(?=\s|$)/gi,
+  /(?:^|\s+)Page\s+\d+\s+of\s+\d+(?=\s|$)/gi,
+];
+
+function stripInlineHeadersAndFootersFromLine(rawLine: string): string {
+  let line = rawLine.trim();
+  if (!line) return '';
+  for (const inlineRx of INLINE_EXAM_HEADER_FOOTER_REGEXES) {
+    line = line.replace(inlineRx, ' ');
+  }
+  return line.replace(/[ \t]{2,}/g, (m) => (m.length >= 3 ? '   ' : ' ')).trim();
+}
 
 function isRunningHeaderOrFooter(line: string, isPageEdge = false): boolean {
   const trimmed = line.trim();
   if (!trimmed) return true;
   if (isPageEdge && /^\d{1,4}$/.test(trimmed)) return true;
   return RUNNING_HEADER_FOOTER_REGEXES.some((rx) => rx.test(trimmed));
+}
+
+/**
+ * Strips running exam headers (`Module X, Lesson Y ... Examination`) and page footers
+ * (`Page X of Y`) anywhere inside extracted stems, options, and model answers.
+ */
+function stripExamHeadersAndFooters(text: string): string {
+  if (!text) return '';
+  const cleanedLines = text
+    .split(/\r?\n/)
+    .map((rawLine) => {
+      const stripped = stripInlineHeadersAndFootersFromLine(rawLine);
+      if (!stripped || RUNNING_HEADER_FOOTER_REGEXES.some((rx) => rx.test(stripped))) {
+        return '';
+      }
+      return stripped;
+    })
+    .filter(Boolean);
+  return cleanedLines.join('\n').trim();
 }
 
 const ANSWER_KEY_HEADER_REGEX =
@@ -956,9 +990,9 @@ interface ParsedQuestionBlock {
 }
 
 /**
- * Builds individual `fill_blank` ExamQuestions for a combined-range block (e.g. `24-25.`)
- * containing bracketed placeholders `[24]` and `[25]` or table blanks, mapping each question
- * strictly to its corresponding Answer Key entry (`answerKeyMap[24]`, `answerKeyMap[25]`).
+ * Builds ONE clean multi-blank `fill_blank` ExamQuestion for a combined-range block (e.g. `24-25.`)
+ * keeping a single copy of the shared stem/table text while replacing every placeholder (`[24]`, `[25]`,
+ * `(24)`, `(25)`, or `___`) strictly with its corresponding Answer Key entry (`answerKeyMap[24]`, `answerKeyMap[25]`).
  */
 function buildRangeFillBlankQuestions(
   startNum: number,
@@ -968,65 +1002,90 @@ function buildRangeFillBlankQuestions(
   explanationMap: Record<number, string>,
   idStartIdx: number
 ): ExamQuestion[] {
-  const results: ExamQuestion[] = [];
+  const cleanedPrompt = stripExamHeadersAndFooters(rawPromptText);
+  if (!cleanedPrompt) return [];
+
   const rangeCount = endNum - startNum + 1;
+  const replacedNums = new Set<number>();
 
-  for (let offset = 0; offset < rangeCount; offset++) {
-    const qNum = startNum + offset;
-    const keyVal = (answerKeyMap[qNum] || '').trim();
-    const explVal = explanationMap[qNum];
-    const tokenReplacement = `{{${keyVal || 'blank'}}}`;
-
-    // Match `[24]`, `___ [24]`, `[24] ___`, or `(24)` when used as a fill-in placeholder
-    const bracketPlaceholderRegex = new RegExp(
-      `(?:_{2,}\\s*)?\\[${qNum}\\](?:\\s*_{2,})?`,
-      'g'
-    );
-    const parenPlaceholderRegex = new RegExp(
-      `(?:_{2,}\\s*)?\\(${qNum}\\)(?:\\s*_{2,})?`,
-      'g'
-    );
-
-    let itemPrompt = rawPromptText;
-    if (bracketPlaceholderRegex.test(itemPrompt)) {
-      bracketPlaceholderRegex.lastIndex = 0;
-      itemPrompt = itemPrompt.replace(bracketPlaceholderRegex, tokenReplacement);
-    } else if (parenPlaceholderRegex.test(itemPrompt)) {
-      parenPlaceholderRegex.lastIndex = 0;
-      itemPrompt = itemPrompt.replace(parenPlaceholderRegex, tokenReplacement);
-    } else if (/_{3,}/.test(itemPrompt)) {
-      let blankIdx = 0;
-      let replaced = false;
-      itemPrompt = itemPrompt.replace(/_{3,}/g, (matchStr) => {
-        const currentIdx = blankIdx++;
-        if (currentIdx === offset) {
-          replaced = true;
-          return tokenReplacement;
-        }
-        return matchStr;
-      });
-      if (!replaced) {
-        itemPrompt = itemPrompt.replace(/_{3,}/, tokenReplacement);
-      }
-    } else {
-      itemPrompt = `${itemPrompt}\n\nItem ${qNum}: ${tokenReplacement}`;
+  // 1. Replace bracketed `[24]` / `[25]` or parenthesized `(24)` / `(25)` placeholders in visual order
+  let mergedPrompt = cleanedPrompt.replace(
+    /(?:_{2,}\s*)?(\[(\d{1,3})\]|\((\d{1,3})\))(?:\s*_{2,})?/g,
+    (fullMatch, _group, bracketDigits: string | undefined, parenDigits: string | undefined) => {
+      const digits = bracketDigits ?? parenDigits;
+      if (!digits) return fullMatch;
+      const qNum = parseInt(digits, 10);
+      if (qNum < startNum || qNum > endNum) return fullMatch;
+      const keyVal = stripExamHeadersAndFooters(answerKeyMap[qNum] || '');
+      replacedNums.add(qNum);
+      return `{{${keyVal || 'blank'}}}`;
     }
+  );
 
-    // Prefix clear item context when multiple questions share the same stem/table
-    const finalPrompt = `[Question ${qNum}] ${itemPrompt.trim()}`;
+  // 2. For any remaining items in `startNum..endNum` without `[N]`/`(N)`, fill existing `___` blanks in order
+  const unreplacedNums: number[] = [];
+  for (let qNum = startNum; qNum <= endNum; qNum++) {
+    if (!replacedNums.has(qNum)) unreplacedNums.push(qNum);
+  }
 
-    results.push({
-      id: makeId('q-pdf', idStartIdx + offset),
-      type: 'fill_blank',
-      prompt: finalPrompt,
-      blankAnswers: keyVal ? [[keyVal]] : [['']],
-      explanation: explVal,
-      points: 1,
-      tags: ['PDF Import'],
+  if (unreplacedNums.length > 0 && /_{3,}/.test(mergedPrompt)) {
+    let idx = 0;
+    mergedPrompt = mergedPrompt.replace(/_{3,}/g, (matchStr) => {
+      if (idx >= unreplacedNums.length) return matchStr;
+      const qNum = unreplacedNums[idx++];
+      const keyVal = stripExamHeadersAndFooters(answerKeyMap[qNum] || '');
+      replacedNums.add(qNum);
+      return `{{${keyVal || 'blank'}}}`;
     });
   }
 
-  return results;
+  // 3. If any range item still had no placeholder anywhere in the stem/table, append a compact slot line (never duplicating the stem)
+  const missingLines: string[] = [];
+  for (let qNum = startNum; qNum <= endNum; qNum++) {
+    if (!replacedNums.has(qNum)) {
+      const keyVal = stripExamHeadersAndFooters(answerKeyMap[qNum] || '');
+      replacedNums.add(qNum);
+      missingLines.push(`(${qNum}) {{${keyVal || 'blank'}}}`);
+    }
+  }
+  if (missingLines.length > 0) {
+    mergedPrompt = `${mergedPrompt}\n${missingLines.join('   ')}`;
+  }
+
+  // Re-collect blankAnswers in exact visual order of `{{...}}` tokens so grading aligns 1:1
+  const finalBlankAnswers: string[][] = [];
+  const tokenRx = /\{\{([^}]+)\}\}/g;
+  let tokenMatch: RegExpExecArray | null;
+  while ((tokenMatch = tokenRx.exec(mergedPrompt)) !== null) {
+    const val = tokenMatch[1].trim();
+    finalBlankAnswers.push(val && val.toLowerCase() !== 'blank' ? [val] : ['']);
+  }
+  if (finalBlankAnswers.length === 0) {
+    for (let qNum = startNum; qNum <= endNum; qNum++) {
+      const keyVal = stripExamHeadersAndFooters(answerKeyMap[qNum] || '');
+      finalBlankAnswers.push(keyVal ? [keyVal] : ['']);
+    }
+  }
+
+  const mergedExplanations: string[] = [];
+  for (let qNum = startNum; qNum <= endNum; qNum++) {
+    const expl = stripExamHeadersAndFooters(explanationMap[qNum] || '');
+    if (expl && !mergedExplanations.includes(expl)) {
+      mergedExplanations.push(expl);
+    }
+  }
+
+  return [
+    {
+      id: makeId('q-pdf', idStartIdx),
+      type: 'fill_blank',
+      prompt: mergedPrompt.trim(),
+      blankAnswers: finalBlankAnswers,
+      explanation: mergedExplanations.length > 0 ? mergedExplanations.join('\n') : undefined,
+      points: Math.max(1, rangeCount),
+      tags: ['PDF Import'],
+    },
+  ];
 }
 
 /**
@@ -1035,10 +1094,10 @@ function buildRangeFillBlankQuestions(
  * any detected Answer Key & Rubrics strictly by explicit question number.
  */
 export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseResult {
-  // 1. Strip running page headers/footers (e.g. `...Examination`, `Page X of Y`) before splitting
+  // 1. Strip running page headers/footers (e.g. `Module X, Lesson Y ... Examination`, `Page X of Y`) before splitting
   const allLines = pages.flatMap((p) =>
     p.lines
-      .map((l) => l.trim())
+      .map((l) => stripInlineHeadersAndFootersFromLine(l))
       .filter((l, idx, arr) => !isRunningHeaderOrFooter(l, idx === 0 || idx === arr.length - 1))
   );
 
@@ -1629,10 +1688,51 @@ export function parseQuestionsFromPdfPages(pages: PdfExtractedPage[]): PdfParseR
     });
   }
 
+  // Final pass: strip any running `Module X, Lesson Y ... Examination` headers or `Page X of Y` footers
+  // anywhere inside extracted stems, options, model answers, explanations, and answer key values.
+  const sanitizedQuestions: ExamQuestion[] = questions.map((q) => ({
+    ...q,
+    prompt: stripExamHeadersAndFooters(q.prompt),
+    options: q.options?.map((o) => ({
+      ...o,
+      text: stripExamHeadersAndFooters(o.text),
+    })),
+    modelAnswer:
+      typeof q.modelAnswer === 'string'
+        ? stripExamHeadersAndFooters(q.modelAnswer)
+        : q.modelAnswer,
+    explanation:
+      typeof q.explanation === 'string'
+        ? stripExamHeadersAndFooters(q.explanation) || undefined
+        : q.explanation,
+    numericAnswer:
+      typeof q.numericAnswer === 'string'
+        ? stripExamHeadersAndFooters(q.numericAnswer)
+        : q.numericAnswer,
+    blankAnswers: q.blankAnswers?.map((slot) =>
+      slot.map((ans) => stripExamHeadersAndFooters(ans))
+    ),
+    matchingPairs: q.matchingPairs?.map((p) => ({
+      ...p,
+      left: stripExamHeadersAndFooters(p.left),
+      right: stripExamHeadersAndFooters(p.right),
+    })),
+    sequenceItems: q.sequenceItems?.map((s) => ({
+      ...s,
+      text: stripExamHeadersAndFooters(s.text),
+    })),
+  }));
+
+  const sanitizedAnswerKeyMap: Record<number, string> = {};
+  for (const [k, v] of Object.entries(answerKeyMap)) {
+    const cleaned = stripExamHeadersAndFooters(v);
+    if (cleaned) sanitizedAnswerKeyMap[Number(k)] = cleaned;
+  }
+
   return {
     pages,
-    questions,
-    answerKeyMap,
-    detectedAnswerKeyCount: Object.keys(answerKeyMap).length,
+    questions: sanitizedQuestions,
+    answerKeyMap: sanitizedAnswerKeyMap,
+    detectedAnswerKeyCount: Object.keys(sanitizedAnswerKeyMap).length,
   };
 }
